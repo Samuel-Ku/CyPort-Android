@@ -54,9 +54,9 @@ class VirtualGamepadView(ctx: Context, layout: ControlLayout) : EditableControls
         PadButton("options", "⧉", NEON_CYAN, Shape.CHAMFER_RECT, BTN_OPTIONS),
         PadButton("menu", "≡", NEON_CYAN, Shape.CHAMFER_RECT, BTN_MENU),
     )
-    private val gear = Item("gear", tr("Settings", "Настройки"), NEON_YELLOW, Shape.GEAR)
-    private val leftStick = StickItem("lstick", tr("Left stick", "Левый стик"), NEON_CYAN)
-    private val rightStick = StickItem("rstick", tr("Right stick", "Правый стик"), NEON_YELLOW)
+    private val gear = Item("gear", tr("Settings", "Налаштування"), NEON_YELLOW, Shape.GEAR)
+    private val leftStick = StickItem("lstick", tr("Left stick", "Лівий стік"), NEON_CYAN)
+    private val rightStick = StickItem("rstick", tr("Right stick", "Правий стік"), NEON_YELLOW)
     private val sticks = arrayOf(leftStick, rightStick)
     private val pointerControl = HashMap<Int, PadButton>()
     private var gearPointer = -1

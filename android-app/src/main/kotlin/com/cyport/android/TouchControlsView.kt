@@ -66,26 +66,26 @@ class TouchControlsView(ctx: Context, layout: ControlLayout) : EditableControlsV
         var pointer = -1
     }
 
-    private val move = StickItem("move", tr("Move (WASD)", "Движение (WASD)"), NEON_CYAN)
+    private val move = StickItem("move", tr("Move (WASD)", "Рух (WASD)"), NEON_CYAN)
     private val buttons = listOf(
-        TButton("fire", tr("FIRE", "ОГОНЬ"), tr("LMB", "ЛКМ"), NEON_RED, Shape.CHAMFER_CIRCLE, MODE_GAME, Act.MOUSE_HOLD, 0),
-        TButton("aim", tr("AIM", "ПРИЦЕЛ"), tr("RMB", "ПКМ"), NEON_CYAN, Shape.CHAMFER_CIRCLE, MODE_GAME, Act.MOUSE_LATCH, 1),
-        TButton("jump", tr("JUMP", "ПРЫЖОК"), "SPACE", NEON_YELLOW, Shape.CHAMFER_CIRCLE, MODE_GAME, Act.KEY_HOLD, MacKeys.SPACE),
-        TButton("crouch", tr("CROUCH", "ПРИСЕД"), "C", NEON_YELLOW, Shape.CHAMFER_CIRCLE, MODE_GAME, Act.KEY_HOLD, MacKeys.C),
-        TButton("sprint", tr("SPRINT", "БЕГ"), "SHIFT", NEON_YELLOW, Shape.CHAMFER_CIRCLE, MODE_GAME, Act.KEY_LATCH, MacKeys.SHIFT),
+        TButton("fire", tr("FIRE", "ВОГОНЬ"), tr("LMB", "ЛКМ"), NEON_RED, Shape.CHAMFER_CIRCLE, MODE_GAME, Act.MOUSE_HOLD, 0),
+        TButton("aim", tr("AIM", "ПРИЦІЛ"), tr("RMB", "ПКМ"), NEON_CYAN, Shape.CHAMFER_CIRCLE, MODE_GAME, Act.MOUSE_LATCH, 1),
+        TButton("jump", tr("JUMP", "СТРИБОК"), "SPACE", NEON_YELLOW, Shape.CHAMFER_CIRCLE, MODE_GAME, Act.KEY_HOLD, MacKeys.SPACE),
+        TButton("crouch", tr("CROUCH", "ПРИСІД"), "C", NEON_YELLOW, Shape.CHAMFER_CIRCLE, MODE_GAME, Act.KEY_HOLD, MacKeys.C),
+        TButton("sprint", tr("SPRINT", "БІГ"), "SHIFT", NEON_YELLOW, Shape.CHAMFER_CIRCLE, MODE_GAME, Act.KEY_LATCH, MacKeys.SHIFT),
         TButton("reload", tr("RELOAD", "ПЕРЕЗАР."), "R", NEON_CYAN, Shape.CHAMFER_CIRCLE, MODE_GAME, Act.KEY_HOLD, MacKeys.R),
-        TButton("use", tr("ACTION", "ДЕЙСТВИЕ"), "F", NEON_YELLOW, Shape.CHAMFER_RECT, MODE_GAME, Act.KEY_HOLD, MacKeys.F),
+        TButton("use", tr("ACTION", "ДІЯ"), "F", NEON_YELLOW, Shape.CHAMFER_RECT, MODE_GAME, Act.KEY_HOLD, MacKeys.F),
         TButton("scan", tr("SCANNER", "СКАНЕР"), "TAB", NEON_CYAN, Shape.CHAMFER_RECT, MODE_GAME, Act.KEY_HOLD, MacKeys.TAB),
-        TButton("weapon", tr("WEAPON", "ОРУЖИЕ"), tr("WHEEL", "КОЛЕСО"), NEON_CYAN, Shape.CHAMFER_RECT, MODE_GAME, Act.WHEEL_STEP),
-        TButton("heal", tr("HEAL", "ЛЕЧЕНИЕ"), "X", NEON_CYAN, Shape.CHAMFER_RECT, MODE_GAME, Act.KEY_HOLD, MacKeys.X),
+        TButton("weapon", tr("WEAPON", "ЗБРОЯ"), tr("WHEEL", "КОЛЕСО"), NEON_CYAN, Shape.CHAMFER_RECT, MODE_GAME, Act.WHEEL_STEP),
+        TButton("heal", tr("HEAL", "ЛІКУВАННЯ"), "X", NEON_CYAN, Shape.CHAMFER_RECT, MODE_GAME, Act.KEY_HOLD, MacKeys.X),
         TButton("gadget", tr("GRENADE", "ГРАНАТА"), "Q", NEON_CYAN, Shape.CHAMFER_RECT, MODE_GAME, Act.KEY_HOLD, MacKeys.Q),
         TButton("car", tr("CAR", "МАШИНА"), "V", NEON_CYAN, Shape.CHAMFER_RECT, MODE_GAME, Act.KEY_HOLD, MacKeys.V),
         TButton("map", tr("MAP", "КАРТА"), "M", 0xFFD3D1C7.toInt(), Shape.CHAMFER_RECT, MODE_GAME, Act.KEY_HOLD, MacKeys.M),
-        TButton("inv", tr("ITEMS", "ВЕЩИ"), "I", 0xFFD3D1C7.toInt(), Shape.CHAMFER_RECT, MODE_GAME, Act.KEY_HOLD, MacKeys.I),
+        TButton("inv", tr("ITEMS", "РЕЧІ"), "I", 0xFFD3D1C7.toInt(), Shape.CHAMFER_RECT, MODE_GAME, Act.KEY_HOLD, MacKeys.I),
         TButton("phone", tr("PHONE", "ТЕЛЕФОН"), "T", 0xFFD3D1C7.toInt(), Shape.CHAMFER_RECT, MODE_GAME, Act.KEY_HOLD, MacKeys.T),
         TButton("esc", tr("MENU", "МЕНЮ"), "ESC", 0xFFD3D1C7.toInt(), Shape.CHAMFER_RECT, MODE_BOTH, Act.KEY_HOLD, MacKeys.ESCAPE),
-        TButton("rmb", tr("RIGHT", "ПРАВЫЙ"), tr("CLICK", "КЛИК"), NEON_CYAN, Shape.CHAMFER_RECT, MODE_MENU, Act.RMB_ARM),
-        TButton("gear", tr("Settings", "Настройки"), "", NEON_YELLOW, Shape.GEAR, MODE_BOTH, Act.GEAR),
+        TButton("rmb", tr("RIGHT", "ПРАВИЙ"), tr("CLICK", "КЛІК"), NEON_CYAN, Shape.CHAMFER_RECT, MODE_MENU, Act.RMB_ARM),
+        TButton("gear", tr("Settings", "Налаштування"), "", NEON_YELLOW, Shape.GEAR, MODE_BOTH, Act.GEAR),
     )
     private fun btn(id: String) = buttons.first { it.id == id }
     private val sprint by lazy { btn("sprint") }

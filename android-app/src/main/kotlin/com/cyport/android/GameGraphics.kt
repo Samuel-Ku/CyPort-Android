@@ -26,8 +26,7 @@ object GameGraphics {
 
     /**
      * One level of a group. [key] (the English label) is what LiveSettings saves, so a saved choice survives a change
-     * of the interface language; [ru] is the Russian label, also accepted when read back (builds before 0.1.207 saved
-     * the Russian one).
+     * of the interface language; the second label is Ukrainian (older builds saved Russian labels).
      */
     class Level(val key: String, private val ru: String, private val hintEn: String, private val hintRu: String,
                 val ops: List<Op>) {
@@ -59,22 +58,22 @@ object GameGraphics {
         "CascadesHeuristicMinMeshSizeInCascade0", "CascadesHeuristicMinMeshSizeInCascade1",
         "CascadesHeuristicMinMeshSizeInCascade2", "CascadesHeuristicMinMeshSizeInCascade3",
     )
-    private val ULTRA = Level("ULTRA", "УЛЬТРА", "as the game set it", "как задала игра", emptyList())
+    private val ULTRA = Level("ULTRA", "УЛЬТРА", "as the game set it", "як задала гра", emptyList())
 
     val groups: List<Group> = listOf(
-        Group("shadows", "Shadows", "Тени", listOf(
-            Level("OFF", "ВЫКЛ", "no shadows: sun, lamps, distant, contact",
-                "без теней: солнце, лампы, дальние, контактные",
+        Group("shadows", "Shadows", "Тіні", listOf(
+            Level("OFF", "ВИМК", "no shadows: sun, lamps, distant, contact",
+                "без тіней: сонце, лампи, далекі, контактні",
                 off("CascadeShadows", "LocalShadows", "DistantShadows", "ContactShadows")),
-            Level("LOW", "НИЗКО", "sun only: cascades half as far, small objects cast none, no filtering",
-                "только солнце: каскады вдвое ближе, мелкие объекты тени не дают, без фильтра",
+            Level("LOW", "НИЗЬКО", "sun only: cascades half as far, small objects cast none, no filtering",
+                "лише сонце: каскади вдвічі ближче, дрібні об’єкти тіней не дають, без фільтра",
                 off("LocalShadows", "DistantShadows", "ContactShadows") + on("MacUseUnfilteredShadows") +
                     scale(SH, 0.5f, *cascadeRanges) + scale(SH, 3f, *cascadeMeshSizes)),
-            Level("MEDIUM", "СРЕДНЕ", "sun and lamps: cascades at 3/4 range, no distant or contact shadows",
-                "солнце и лампы: каскады на 3/4 дальности, без дальних и контактных",
+            Level("MEDIUM", "СЕРЕДНЄ", "sun and lamps: cascades at 3/4 range, no distant or contact shadows",
+                "сонце й лампи: каскади на 3/4 дальності, без далеких і контактних",
                 off("DistantShadows", "ContactShadows") +
                     scale(SH, 0.75f, *cascadeRanges) + scale(SH, 2f, *cascadeMeshSizes)),
-            Level("HIGH", "ВЫСОКО", "everything but contact shadows", "всё, кроме контактных теней",
+            Level("HIGH", "ВИСОКО", "everything but contact shadows", "все, крім контактних тіней",
                 off("ContactShadows")),
             ULTRA,
         )),
@@ -85,51 +84,51 @@ object GameGraphics {
         // dispatch costs about 0.3 ms of GPU time per frame at 720p, the TAA pass about 0.4 ms. Both flags are read
         // every frame by the function that builds the frame's feature mask (docs/game-cvars.md), so a write while
         // the game runs takes effect.
-        Group("aa", "Anti-aliasing", "Сглаживание", listOf(
-            Level("OFF", "ВЫКЛ", "no TAA and no sharpening: fastest, but with jaggies and shimmering fine detail",
-                "без TAA и резкости: быстрее всего, но с лесенками и мерцанием мелких деталей",
+        Group("aa", "Anti-aliasing", "Згладжування", listOf(
+            Level("OFF", "ВИМК", "no TAA and no sharpening: fastest, but with jaggies and shimmering fine detail",
+                "без TAA і різкості: найшвидше, але з драбинками й мерехтінням дрібних деталей",
                 off("Antialiasing", "ConstrastAdaptiveSharpening")),
             Level("TAA NO CAS", "TAA БЕЗ CAS", "TAA without the game's sharpening pass: about −0.3 ms of GPU time " +
                 "per frame at 720p; sharpening is left to the upscaler",
-                "TAA без прохода резкости игры: около −0,3 мс GPU на кадр при 720p; резкость остаётся за апскейлером",
+                "TAA без проходу різкості гри: близько −0,3 мс GPU на кадр при 720p; різкість залишається за апскейлером",
                 off("ConstrastAdaptiveSharpening")),
             Level("TAA", "TAA", "the game's temporal anti-aliasing and its sharpening (its variables offer no other mode)",
-                "временное сглаживание игры и её резкость (другого режима среди её переменных нет)",
+                "темпоральне згладжування гри та її різкість (іншого режиму серед її змінних немає)",
                 emptyList()),
         )),
         // The groups below are ordered by what switching them off saved in the measured scene.
-        Group("fog", "Fog and clouds", "Туман и облака", listOf(
-            Level("OFF", "ВЫКЛ", "no fog or clouds at all: about −6.7 ms of GPU time per frame",
-                "без тумана и облаков вообще: около −6,7 мс GPU на кадр",
+        Group("fog", "Fog and clouds", "Туман і хмари", listOf(
+            Level("OFF", "ВИМК", "no fog or clouds at all: about −6.7 ms of GPU time per frame",
+                "без туману й хмар узагалі: близько −6,7 мс GPU на кадр",
                 off("VolumetricFog", "DistantVolFog", "VolumetricClouds", "DistantFog")),
-            Level("LOW", "НИЗКО", "only the simple distant fog (it costs nothing): about −6.5 ms",
-                "только простой дальний туман (он бесплатный): около −6,5 мс",
+            Level("LOW", "НИЗЬКО", "only the simple distant fog (it costs nothing): about −6.5 ms",
+                "лише простий далекий туман (він безкоштовний): близько −6,5 мс",
                 off("VolumetricFog", "DistantVolFog", "VolumetricClouds")),
-            Level("MEDIUM", "СРЕДНЕ", "no volumetric fog, clouds stay: about −4.3 ms",
-                "без объёмного тумана, облака остаются: около −4,3 мс", off("VolumetricFog")),
+            Level("MEDIUM", "СЕРЕДНЄ", "no volumetric fog, clouds stay: about −4.3 ms",
+                "без об’ємного туману, хмари залишаються: близько −4,3 мс", off("VolumetricFog")),
             ULTRA,
         )),
-        Group("lighting", "Lighting", "Освещение", listOf(
-            Level("OFF", "ВЫКЛ", "no ambient occlusion and no bounced light, a flat image: about −4.7 ms",
-                "без затенения в углах и без отражённого света, картинка плоская: около −4,7 мс",
+        Group("lighting", "Lighting", "Освітлення", listOf(
+            Level("OFF", "ВИМК", "no ambient occlusion and no bounced light, a flat image: about −4.7 ms",
+                "без затінення в кутах і без відбитого світла, картинка плоска: близько −4,7 мс",
                 off("SSAO", "DistantGI", "GlobalIllumination")),
-            Level("LOW", "НИЗКО", "no ambient occlusion (SSAO) and no distant bounced light: about −3.2 ms",
-                "без затенения в углах (SSAO) и дальнего отражённого света: около −3,2 мс",
+            Level("LOW", "НИЗЬКО", "no ambient occlusion (SSAO) and no distant bounced light: about −3.2 ms",
+                "без затінення в кутах (SSAO) і далекого відбитого світла: близько −3,2 мс",
                 off("SSAO", "DistantGI")),
-            Level("MEDIUM", "СРЕДНЕ", "no ambient occlusion (SSAO): about −2.7 ms",
-                "без затенения в углах (SSAO): около −2,7 мс", off("SSAO")),
+            Level("MEDIUM", "СЕРЕДНЄ", "no ambient occlusion (SSAO): about −2.7 ms",
+                "без затінення в кутах (SSAO): близько −2,7 мс", off("SSAO")),
             ULTRA,
         )),
-        Group("post", "Post-processing", "Постобработка", listOf(
-            Level("OFF", "ВЫКЛ", "no bloom, blur, flares, grain or distortion: about −1.2 ms",
-                "без свечения, размытия, бликов, зерна и искажений: около −1,2 мс",
+        Group("post", "Post-processing", "Постобробка", listOf(
+            Level("OFF", "ВИМК", "no bloom, blur, flares, grain or distortion: about −1.2 ms",
+                "без світіння, розмиття, відблисків, зерна й викривлень: близько −1,2 мс",
                 off("Bloom", "DepthOfField", "MotionBlur", "ChromaticAberration", "FilmGrain", "Vignette",
                     "ImageBasedFlares", "Distortion", "ScreenSpaceHeatHaze", "ScreenSpaceRain")),
             ULTRA,
         )),
-        Group("reflections", "Reflections", "Отражения", listOf(
-            Level("OFF", "ВЫКЛ", "no screen-space reflections: about −1 ms (can be more on wet streets)",
-                "без экранных отражений: около −1 мс (на мокрых улицах может быть больше)",
+        Group("reflections", "Reflections", "Відбиття", listOf(
+            Level("OFF", "ВИМК", "no screen-space reflections: about −1 ms (can be more on wet streets)",
+                "без екранних відбиттів: близько −1 мс (на мокрих вулицях може бути більше)",
                 off("ScreenSpaceReflection", "ScreenSpacePlanarReflection")),
             ULTRA,
         )),
@@ -139,23 +138,23 @@ object GameGraphics {
         // Editor/MipBias/EnableCustomMipBias the frame uses ForceCustomMipBias instead (read every frame, so the
         // level applies live). Coarser mips mean fewer texture bytes read per pixel and better cache hits; on a phone
         // screen the difference in sharpness is small. Unmeasured (2026-12-04): fps / picture to be checked.
-        Group("mipbias", "Texture sharpness", "Резкость текстур", listOf(
+        Group("mipbias", "Texture sharpness", "Різкість текстур", listOf(
             Level("+1", "+1", "textures one mip level coarser than the screen needs: least memory traffic, " +
                 "visibly softer up close",
-                "текстуры на уровень грубее, чем нужно экрану: меньше всего чтений памяти, вблизи заметно мягче",
+                "текстури на рівень грубіші, ніж потрібно екрану: найменше читань пам’яті, зблизька помітно м’якше",
                 mipBias(1f)),
             Level("+0.5", "+0,5", "half a mip level coarser: a little softer",
-                "на полуровня грубее: чуть мягче", mipBias(0.5f)),
+                "на піврівня грубіше: трохи м’якше", mipBias(0.5f)),
             Level("0", "0", "mips that fit the screen: without the extra sharpening the game adds with its " +
                 "upscaler (up to 2-3 levels finer); no change without an upscaler",
-                "мипы по экрану: без лишней резкости, которую игра добавляет с апскейлером (до 2–3 уровней " +
-                    "мельче); без апскейлера ничего не меняет",
+                "міпи під екран: без зайвої різкості, яку гра додає з апскейлером (до 2–3 рівнів " +
+                    "дрібніше); без апскейлера нічого не змінює",
                 mipBias(0f)),
-            Level("GAME", "ИГРА", "as the game set it", "как задала игра", emptyList()),
+            Level("GAME", "ГРА", "as the game set it", "як задала гра", emptyList()),
         )),
-        Group("world", "World detail", "Детали мира", listOf(
-            Level("OFF", "ВЫКЛ", "no hair, decals or weather: about −0.9 ms in an empty scene",
-                "без волос, декалей и погоды: около −0,9 мс в пустой сцене",
+        Group("world", "World detail", "Деталі світу", listOf(
+            Level("OFF", "ВИМК", "no hair, decals or weather: about −0.9 ms in an empty scene",
+                "без волосся, декалів і погоди: близько −0,9 мс у порожній сцені",
                 off("Hair", "DynamicDecals", "RainMap", "Weather", "RuntimeTangentUpdate")),
             ULTRA,
         )),
