@@ -26,15 +26,111 @@ macOS build on iOS. CyPort-Android is a separate implementation for Android: see
 
 ## Status
 
-Experimental, and developed and tested on a single phone: **OPPO K13 Turbo Pro** (Snapdragon 8s Gen 4, Adreno 825,
-Android 16, 12 GB RAM, not rooted). On that phone:
+Experimental. The reference phone is an **OPPO K13 Turbo Pro** (Snapdragon 8s Gen 4, Adreno 825, Android 16,
+12 GB RAM, not rooted). On that phone:
 
 - the base game and **Phantom Liberty** start, saves load, and the world is playable, at roughly 15-30 fps depending
   on settings, resolution and heat;
 - it works on Qualcomm's own Vulkan driver and on Mesa Turnip drivers installed through the launcher.
 
+The launcher, the game-file check and a full game run were also verified on a **POCO F8 Ultra** (Snapdragon 8
+Elite Gen 5 / SM8850, Adreno 840, 12 GB RAM, Android 17 / HyperOS 4). The test configuration is a user-installed
+patched `Turnip_Gen8_V39-patched` driver (Mesa 27.0.0-devel) with `TU_DEBUG=sysmem` and LSFG x2: the game held
+**60 FPS for 22 minutes**, GPU busy about 90 %, `thermal status none`, with no `DEVICE_LOST`. See
+[Adreno 840 / Snapdragon 8 Elite Gen 5](#adreno-840--snapdragon-8-elite-gen-5) for the driver/API differences and
+caveats.
+
 Other Snapdragon / Adreno phones may work. Other GPUs (Mali, Xclipse, PowerVR) have not been tried. Expect bugs,
 long first starts while shaders compile, and heat.
+
+## Adreno 840 / Snapdragon 8 Elite Gen 5
+
+Tested on a **POCO F8 Ultra** (model 25102PCBEG, SM8850, Adreno 840, 12 GB RAM, Android 17 / HyperOS 4). The
+launcher starts, the game-file check accepts the installed voice packs, and a full run was made:
+
+- driver: **Turnip_Gen8_V39-patched** (Mesa 27.0.0-devel, `TU_DEBUG=sysmem`), Vulkan **1.4.367**, device ID
+  `0x44050a31`;
+- 60 FPS guest frames, LSFG x2 to the 120 Hz panel (37 200 generated frames on 37 691 game frames), GPU busy
+  about 90 %, `thermal status none`, no `DEVICE_LOST` in 22 minutes;
+- Qualcomm's system driver on the same phone reports Vulkan **1.4.295**, **190 device extensions** and the full
+  `VK_KHR_ray_tracing_pipeline`; it was checked with device init and a PSO warm-up pass (the PSO library was empty at that point), not with a long run.
+
+The runtime needs no Adreno 840-specific code path to boot: the GPU is identified from the Vulkan device name
+(`Adreno (TM) 840` -> model code `0x840`), and the generic Adreno paths handle it.
+
+### What is actually new compared with Adreno 830
+
+On paper the 840 is a faster 830, not a new architecture: both are 3 nm A8xx parts with LPDDR5X-5300; the 840 runs
+at 1200 MHz instead of 1100 MHz (3686.4 vs 3379.2 GFLOPS FP32, about +9 %). The bigger difference is the software
+stack:
+
+- **Vulkan 1.4** on the 840 (system 1.4.295, Turnip 1.4.367) against **Vulkan 1.3.284** in the Adreno 830 log.
+- The 840 **system driver exposes 190 extensions; the 830 one 165**, and 25 are absent from the 830 log:
+  `VK_KHR_ray_tracing_pipeline` (the 830 exposes ray query only), `VK_EXT_mesh_shader`,
+  `VK_KHR_cooperative_matrix`, `VK_ARM_data_graph` / `VK_ARM_tensors` / `VK_QCOM_data_graph_model`,
+  `VK_QCOM_tile_shading` / `VK_QCOM_tile_memory_heap`, `VK_QCOM_queue_perf_hint`,
+  `VK_KHR_pipeline_binary` / `VK_EXT_graphics_pipeline_library`,
+  `VK_KHR_present_id2` / `VK_KHR_present_wait2` / `VK_EXT_present_timing`, `VK_KHR_maintenance7`.
+- Turnip on the 840 exposes mesh shaders, `VK_EXT_present_timing`, `VK_KHR_present_id2` / `present_wait2` and
+  maintenance7, but not the Qualcomm tile/AI/RT-pipeline extensions.
+
+Caveat: the 830 log is from a different (older) Qualcomm driver build, so part of the 25-extension gap is driver
+version, not silicon. The full RT pipeline, mesh shader, cooperative matrix, data graph/tensors and tile-shading
+extensions are the ones most likely to be 840-generation capabilities.
+
+### Driver choice
+
+- **Tested: patched Turnip.** `Turnip_Gen8_V39-patched` (Mesa 27.0.0-devel) reports device ID `0x44050a31` and
+  runs. Unpatched upstream Mesa lists `0x44050A31` only, while some retail SM8850 units report the v2 ID
+  `0x44050A21`; such a build refuses the GPU. Use a patched build (Mesa MR, or `butilly/mesa-turnip` PR #17/#18)
+  or the system driver.
+- **System Qualcomm driver:** Vulkan 1.4.295, 190 extensions, full RT pipeline; checked here with device init and
+  PSO warm-up. It is the safer choice for RT experiments and exposes the QCOM tile/AI extensions Turnip lacks.
+
+### Ray tracing: keep it off for now
+
+The runtime requests `VK_KHR_ray_query` from every driver that exposes it (the game's own Ray Tracing setting then
+decides whether it traces). On Adreno 8xx an RT pipeline can link a function whose `functionHandleWithFunction` is
+`0`; the runtime builds the pipeline with that invalid handle and the GPU can be lost (`read-invalid addr=0x0`,
+reported on Adreno 830). The 840 system driver now exposes the full RT pipeline, which makes RT more tempting, but
+the invalid-handle bug is in the port's translation, not in the driver. Leave Ray Tracing off until the handle
+check lands.
+
+### Memory and clocks
+
+- Leave **Memory for the game = AUTO** on the 12 GB phone: the log shows 11 083 MiB, the game's low-memory mode
+  off and the Metal working set at 3 GiB. The 3 GiB cap is deliberate: the game sizes its heaps from it, and
+  Adreno's maximum single allocation is 1 GiB. Forcing 8 / 6 / 4 GB turns on low-memory mode and lowers texture
+  quality; it is a small-RAM workaround, not an upgrade.
+- **GPU Turbo worked on this phone:** the log shows `MAX CLOCK: KGSL context 85` and `GPU turbo: max clock`
+  (PWR_MAX power constraint refreshed every 40 ms). The GPU clock itself is not readable on this firmware
+  (`GPU clock n/a`), so compare FPS with Turbo off if in doubt.
+
+### Settings that work well on this class of phone
+
+- The tested run used 1280x720 render resolution and LSFG x2: 60 FPS guest frames, 120 Hz panel, GPU about 90 %.
+- 1080p for sharper output (720p for more headroom), FSR 3 Quality, a 60 FPS limit with LSFG x2 if the panel
+  supports 120 Hz.
+- Ray tracing off; GPU Turbo max-clock; ADPF on; big cores for game threads.
+- PSO warm-up on; shader pre-translation (0.1.293+) once, about 850 MB of cache.
+- `TU_DEBUG` flags (`sysmem`, `nolrz`, `syncdraw`, `nocb`) apply to Turnip runs only; the system driver ignores
+  them.
+
+### What could be improved (research; not implemented here)
+
+1. **Turnip A840 v2 detection.** A patched Turnip works, but an unpatched one refuses the GPU. The launcher should
+   detect that and say so instead of a generic start failure.
+2. **RT handle guard.** Check every linked-function handle before creating an RT pipeline; if one is `0`, skip that
+   pipeline, log it, and hide/disable the game's Ray Tracing setting rather than losing the device.
+3. **Use the 840 presentation and pipeline extensions.** `VK_KHR_present_id2` / `present_wait2` /
+   `VK_EXT_present_timing` could tighten LSFG pacing (223 generated frames were left out in the test run), and
+   `VK_KHR_pipeline_binary` / `VK_EXT_graphics_pipeline_library` could cut shader-compile stutter.
+4. **Tile memory control.** `VK_QCOM_tile_shading` / `VK_QCOM_tile_memory_heap` are exposed by the system driver
+   (not Turnip); they could give the Metal->Vulkan layer explicit GMEM/tile control for render passes.
+5. **A840 profile.** A launcher profile with the tested driver, 720p/1080p, LSFG x2, RT off, Turbo max-clock, Auto
+   memory and PSO warm-up, with the reasons shown in the UI.
+6. **Logging.** Print the raw Vulkan `deviceID` and the A840 v2/v3 variant in the device banner, so Turnip and
+   system-driver reports are unambiguous.
 
 ## Features
 
@@ -49,13 +145,16 @@ long first starts while shaders compile, and heat.
   - the game's own **MetalFX Frame Interpolation** option, reimplemented on Vulkan;
   - **LSFG** (Lossless Scaling frame generation), using the shaders from *your own* `Lossless.dll`;
   - while any of them runs, the app asks the display for its fastest refresh rate.
-- Custom Vulkan drivers: install Mesa Turnip or Qualcomm driver packages (adrenotools `.zip`) from the launcher.
-- Optional ray tracing through Vulkan ray query, on drivers that expose it (experimental).
+- Custom Vulkan drivers: install Mesa Turnip or Qualcomm driver packages (adrenotools `.zip`) from the launcher. On
+  SM8850 / Adreno 840, an unpatched Turnip can refuse the v2 chip ID; a patched build works (see the Adreno 840
+  section).
+- Optional ray tracing through Vulkan ray query, on drivers that expose it (experimental; keep it off on Adreno 8xx
+  for now, see the Adreno 840 section).
 - In-game overlay: HUD (FPS, temperatures, CPU / GPU / RAM load), per-group graphics presets, upscaler, frame
   generation, FPS limit, CPU core selection, GPU Turbo, low latency, Android ADPF hints.
 - On-screen gamepad, plus USB / Bluetooth controllers.
 - An offline GOG Galaxy shim, so the game and its DLC start without the GOG client.
-- English interface by default, Russian available (the EN / RU switch at the top of the launcher).
+- English interface by default, Ukrainian available (the EN / UA switch at the top of the launcher).
 
 ## Requirements
 
@@ -63,8 +162,8 @@ long first starts while shaders compile, and heat.
 
 - Android 12 or newer (API 31+), 64-bit ARM (arm64-v8a).
 - A Snapdragon SoC with an Adreno GPU. This is the only tested hardware.
-- RAM: 12 GB is the only tested size. The launcher can tell the game that the phone has less (SYSTEM tab, "Memory for
-  the game"), in case the system closes it for lack of memory.
+- RAM: 12 GB is the tested size (OPPO K13 Turbo Pro and POCO F8 Ultra). The launcher can tell the game that the
+  phone has less (SYSTEM tab, "Memory for the game"), in case the system closes it for lack of memory.
 - Free storage for the installed game, plus room for the shader cache.
 
 **Game files** (yours)
@@ -94,8 +193,9 @@ Before a start, the launcher checks the game folder against the files of a compl
 not contents. It also checks again each time you return to the launcher. If a file is missing or has the wrong size
 (a copy cut short, or another game version), a red box above **Start** says so, and the game does not start. Tap the
 box to see the list of files, grouped by folder. **Check** on the **SYSTEM** tab runs the same check. Phantom Liberty
-and the voice-over languages are optional: only those that are installed are checked, and the game needs at least
-one voice-over language. `tools/game_manifest.py` writes the list from a complete game folder.
+and the voice-over languages are optional: any installed `lang_*_voice.archive` is accepted (Polish, Russian,
+English, whatever the copy has), and a missing voice pack never blocks a start. `tools/game_manifest.py` writes the
+list from a complete game folder.
 
 Logs go to the `logs` subfolder of the game folder, for example `/sdcard/cyport-android/game/logs`. The **LOGS** tab
 shows the latest one and can share it. Please attach the log when you report a problem.
@@ -148,9 +248,11 @@ These are used if found, and downloaded into `.deps/` if not:
 |---|---|---|
 | Python 3.9+ (Windows only) | `py -3`, `python` | python.org embeddable package (SHA-256 checked) |
 | JDK 17+ | `JAVA_HOME`, Android Studio's bundled JBR, common JDK folders, `PATH` | Eclipse Temurin 21 (Adoptium, SHA-256 checked) |
-| Kotlin compiler 2.x | `KOTLIN_HOME`, Android Studio's Kotlin plugin, `PATH` | JetBrains GitHub release 2.3.10 (SHA-256 checked) |
+| Kotlin compiler 2.x | `KOTLIN_HOME`, Android Studio's Kotlin plugin, `PATH` | JetBrains GitHub release 2.2.21 (SHA-256 checked) |
 | Android SDK: platform-tools, build-tools 36.0.0, platform android-36, NDK r26d | `ANDROID_HOME`, `ANDROID_SDK_ROOT`, the default Android Studio SDK folder | Google's command-line tools (SHA-1 checked), then Google's SDK installer |
 
+- **Kotlin version.** The build pins Kotlin 2.2.21: build-tools 36.0.0's D8 reads Kotlin metadata up to 2.2.0, and a
+  2.3 compiler produces 2.3 metadata that D8 rejects. Set `KOTLIN_HOME` to override the compiler.
 - **Android SDK licence.** Before any SDK package is installed, the build shows the
   [Android SDK terms](https://developer.android.com/studio/terms) and asks you to accept them. Pass `--accept-licenses`
   only if you have read and accept them, for example on CI. The NDK alone is about 700 MB.

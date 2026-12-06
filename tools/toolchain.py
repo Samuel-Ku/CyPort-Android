@@ -44,7 +44,7 @@ DEPS = Path(os.environ.get("CYPORT_DEPS_DIR", ROOT / ".deps")).resolve()
 NDK_VERSION = "26.3.11579264"  # NDK r26d
 BUILD_TOOLS_VERSION = "36.0.0"
 PLATFORM = "android-36"
-KOTLIN_VERSION = "2.3.10"
+KOTLIN_VERSION = "2.2.21"  # 2.3 metadata is newer than build-tools 36.0.0's D8 understands (max 2.2.0)
 JDK_FEATURE = 21  # version downloaded when no JDK is found; any JDK >= JDK_MIN works
 JDK_MIN = 17
 SDK_PACKAGES = ["platform-tools", f"build-tools;{BUILD_TOOLS_VERSION}", f"platforms;{PLATFORM}", f"ndk;{NDK_VERSION}"]

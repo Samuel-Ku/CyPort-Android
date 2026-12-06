@@ -7,7 +7,7 @@ package com.cyport.android
  * drivers ignore TU_DEBUG entirely.
  *
  * Descriptions are short paraphrases of what the flag name controls; see Mesa's freedreno docs for details.
- * Each is given in English and Russian; [Flag.hint] / [Group.title] follow the interface language (L10n).
+ * Each is given in English and Ukrainian; [Flag.hint] / [Group.title] follow the interface language (L10n).
  */
 object TuDebugFlags {
     data class Flag(val name: String, private val en: String, private val ru: String = en) {
@@ -20,68 +20,68 @@ object TuDebugFlags {
 
     val GROUPS = listOf(
         Group(
-            "Rendering / compatibility", "Рендер / совместимость",
+            "Rendering / compatibility", "Рендер / сумісність",
             listOf(
                 Flag("sysmem", "Force rendering to system memory (no tiled GMEM)",
-                    "Принудительный рендер в системную память (без тайлового GMEM)"),
-                Flag("gmem", "Force tiled rendering through GMEM", "Принудительный тайловый рендер через GMEM"),
-                Flag("nobin", "Disable the binning pass", "Отключить binning-проход"),
-                Flag("forcebin", "Force the binning pass", "Принудительный binning-проход"),
-                Flag("nobinmerging", "Do not merge bins", "Не объединять бины"),
-                Flag("nocb", "Disable concurrent binning", "Отключить concurrent binning"),
-                Flag("forcecb", "Force concurrent binning", "Принудительный concurrent binning"),
-                Flag("noubwc", "Disable UBWC image compression", "Отключить UBWC-сжатие изображений"),
-                Flag("nolrz", "Disable LRZ (early Z test)", "Отключить LRZ (ранний Z-тест)"),
-                Flag("nolrzfc", "Disable LRZ fast clear", "Отключить fast-clear для LRZ"),
-                Flag("nomultipos", "Disable multi-position output", "Отключить multi-position вывод"),
-                Flag("nofdm", "Disable the fragment density map", "Отключить fragment density map"),
-                Flag("noconcurrentresolves", "Disable concurrent resolves", "Отключить параллельные resolve"),
-                Flag("noconcurrentunresolves", "Disable concurrent unresolves", "Отключить параллельные unresolve"),
-                Flag("3d_load", "Load attachments through the 3D path", "Загрузка вложений через 3D-путь"),
+                    "Примусовий рендер у системну пам’ять (без тайлового GMEM)"),
+                Flag("gmem", "Force tiled rendering through GMEM", "Примусовий тайловий рендер через GMEM"),
+                Flag("nobin", "Disable the binning pass", "Вимкнути binning-прохід"),
+                Flag("forcebin", "Force the binning pass", "Примусовий binning-прохід"),
+                Flag("nobinmerging", "Do not merge bins", "Не об’єднувати біни"),
+                Flag("nocb", "Disable concurrent binning", "Вимкнути concurrent binning"),
+                Flag("forcecb", "Force concurrent binning", "Примусовий concurrent binning"),
+                Flag("noubwc", "Disable UBWC image compression", "Вимкнути UBWC-стиснення зображень"),
+                Flag("nolrz", "Disable LRZ (early Z test)", "Вимкнути LRZ (ранній Z-тест)"),
+                Flag("nolrzfc", "Disable LRZ fast clear", "Вимкнути fast-clear для LRZ"),
+                Flag("nomultipos", "Disable multi-position output", "Вимкнути multi-position вивід"),
+                Flag("nofdm", "Disable the fragment density map", "Вимкнути fragment density map"),
+                Flag("noconcurrentresolves", "Disable concurrent resolves", "Вимкнути паралельні resolve"),
+                Flag("noconcurrentunresolves", "Disable concurrent unresolves", "Вимкнути паралельні unresolve"),
+                Flag("3d_load", "Load attachments through the 3D path", "Завантаження вкладень через 3D-шлях"),
                 Flag("unaligned_store", "Unaligned store mode", "Режим unaligned store"),
-                Flag("rast_order", "Enable rasterization-order access", "Включить rasterization order доступ"),
+                Flag("rast_order", "Enable rasterization-order access", "Увімкнути доступ rasterization order"),
                 Flag("push_consts_per_stage", "Push constants per shader stage",
-                    "Push-константы отдельно для каждой стадии"),
-                Flag("dynamic", "Force dynamic state", "Принудительно динамическое состояние"),
-                Flag("hiprio", "High GPU queue priority", "Высокий приоритет GPU-очереди"),
+                    "Push-константи окремо для кожної стадії"),
+                Flag("dynamic", "Force dynamic state", "Примусово динамічний стан"),
+                Flag("hiprio", "High GPU queue priority", "Високий пріоритет GPU-черги"),
                 Flag("computeroundrobin", "Round-robin for compute", "Round-robin для compute"),
                 Flag("gmem_warmup", "GMEM warm-up", "GMEM warmup"),
-                Flag("fdm", "Fragment density map (debugging)", "Fragment density map (отладка)"),
-                Flag("fdmoffset", "Fragment density map offset (debugging)", "Fragment density map offset (отладка)"),
+                Flag("fdm", "Fragment density map (debugging)", "Fragment density map (налагодження)"),
+                Flag("fdmoffset", "Fragment density map offset (debugging)", "Fragment density map offset (налагодження)"),
             ),
         ),
         Group(
-            "Crash hunting (slow)", "Поиск падений (медленно)",
+            "Crash hunting (slow)", "Пошук падінь (повільно)",
             listOf(
-                Flag("flushall", "Flush caches after every command", "Сбрасывать кэши после каждой команды"),
-                Flag("syncdraw", "Wait for the GPU after every draw", "Ждать GPU после каждого draw"),
-                Flag("check_cmd_buffer_status", "Check command buffer status", "Проверять статус командных буферов"),
+                Flag("flushall", "Flush caches after every command", "Скидати кеші після кожної команди"),
+                Flag("syncdraw", "Wait for the GPU after every draw", "Чекати на GPU після кожного draw"),
+                Flag("check_cmd_buffer_status", "Check command buffer status", "Перевіряти статус командних буферів"),
             ),
         ),
         Group(
-            "Logs and dumps", "Логи и дампы",
+            "Logs and dumps", "Логи та дампи",
             listOf(
-                Flag("startup", "Driver initialisation log", "Лог инициализации драйвера"),
-                Flag("perf", "Performance warnings", "Предупреждения о производительности"),
-                Flag("perfc", "Performance counters", "Счётчики производительности"),
-                Flag("perfcraw", "Raw performance counters", "Сырые счётчики производительности"),
-                Flag("nir", "Dump shader NIR", "Дамп NIR шейдеров"),
-                Flag("dumpas", "Dump shader assembly", "Дамп ассемблера шейдеров"),
-                Flag("layout", "Image layout log", "Лог раскладки изображений"),
-                Flag("bos", "Buffer object log", "Лог буферных объектов"),
-                Flag("log_skip_gmem_ops", "Log skipped GMEM operations", "Лог пропущенных GMEM-операций"),
-                Flag("rd", "Dump the command stream (RD)", "Дамп командного потока (RD)"),
-                Flag("comm", "comm debugging", "Отладка comm"),
+                Flag("startup", "Driver initialisation log", "Лог ініціалізації драйвера"),
+                Flag("perf", "Performance warnings", "Попередження про продуктивність"),
+                Flag("perfc", "Performance counters", "Лічильники продуктивності"),
+                Flag("perfcraw", "Raw performance counters", "Сирі лічильники продуктивності"),
+                Flag("nir", "Dump shader NIR", "Дамп NIR шейдерів"),
+                Flag("dumpas", "Dump shader assembly", "Дамп асемблера шейдерів"),
+                Flag("layout", "Image layout log", "Лог розкладки зображень"),
+                Flag("bos", "Buffer object log", "Лог буферних об’єктів"),
+                Flag("log_skip_gmem_ops", "Log skipped GMEM operations", "Лог пропущених GMEM-операцій"),
+                Flag("rd", "Dump the command stream (RD)", "Дамп командного потоку (RD)"),
+                Flag("comm", "comm debugging", "Налагодження comm"),
             ),
         ),
         // Present in Bannerlator's TU_DEBUG list (The412Banner/Bannerlator, EnvVarsEditor.kt) but no longer
         // in Mesa main's tu_debug_options[]: only Turnip builds on an older Mesa base / forks read them.
         Group(
-            "Old Turnip builds (from Bannerlator)", "Старые сборки Turnip (из Bannerlator)",
+            "Old Turnip builds (from Bannerlator)", "Старі збірки Turnip (з Bannerlator)",
             listOf(
                 Flag("noconform", "Expose features that did not pass conformance (old builds)",
-                    "Открывать возможности, не прошедшие conformance (старые сборки)"),
-                Flag("deck_emu", "Steam Deck emulation (old builds)", "Эмуляция Steam Deck (старые сборки)"),
+                    "Відкривати можливості, що не пройшли conformance (старі збірки)"),
+                Flag("deck_emu", "Steam Deck emulation (old builds)", "Емуляція Steam Deck (старі збірки)"),
             ),
         ),
     )
@@ -97,17 +97,17 @@ object TuDebugFlags {
      * without the variable ignore it; unknown values make Turnip warn and keep its default.
      */
     val AUTOTUNE_ALGOS: List<Flag> = listOf(
-        Flag("", "Driver default (bandwidth)", "По умолчанию драйвера (bandwidth)"),
+        Flag("", "Driver default (bandwidth)", "За замовчуванням драйвера (bandwidth)"),
         Flag("bandwidth", "Estimate memory traffic from the number of draws and attachments",
-            "Оценка трафика памяти по числу draw и вложений"),
+            "Оцінка трафіку пам’яті за кількістю draw і вкладень"),
         Flag("profiled", "Time every pass on the GPU in both modes and pick the faster",
-            "Замер времени GPU каждого пасса в обоих режимах, выбор быстрого"),
+            "Вимірювання часу GPU кожного проходу в обох режимах, вибір швидшого"),
         Flag("profiled_imm", "Like profiled, but decide right after measuring",
-            "Как profiled, но решение принимается сразу после замера"),
+            "Як profiled, але рішення приймається одразу після вимірювання"),
         Flag("prefer_sysmem", "Always sysmem until GMEM is clearly faster",
-            "Всегда sysmem, пока GMEM не окажется явно быстрее"),
+            "Завжди sysmem, доки GMEM не виявиться явно швидшим"),
         Flag("prefer_gmem", "Always GMEM until sysmem is clearly faster",
-            "Всегда GMEM, пока sysmem не окажется явно быстрее"),
+            "Завжди GMEM, доки sysmem не виявиться явно швидшим"),
     )
 
     fun autotuneLabel(value: String): String =
@@ -119,11 +119,11 @@ object TuDebugFlags {
      * the first launch), so binaries built without the flag are not reused.
      */
     val IR3_DEBUG_OPTIONS: List<Flag> = listOf(
-        Flag("", "Not set (normal compilation)", "Не задано (обычная компиляция)"),
+        Flag("", "Not set (normal compilation)", "Не задано (звичайна компіляція)"),
         Flag("nopreamble", "No preamble: uniform loads stay in the shader body (tests the cost of a draw)",
-            "Без preamble: uniform-загрузки остаются в теле шейдера (тест стоимости draw)"),
-        Flag("noearlypreamble", "Late preamble only, no early one", "Preamble только поздний, без раннего"),
-        Flag("nodescprefetch", "No descriptor prefetch in the preamble", "Без предвыборки дескрипторов в preamble"),
+            "Без preamble: uniform-завантаження залишаються в тілі шейдера (тест вартості draw)"),
+        Flag("noearlypreamble", "Late preamble only, no early one", "Лише пізня preamble, без ранньої"),
+        Flag("nodescprefetch", "No descriptor prefetch in the preamble", "Без попередньої вибірки дескрипторів у preamble"),
     )
 
     fun ir3DebugLabel(value: String): String =

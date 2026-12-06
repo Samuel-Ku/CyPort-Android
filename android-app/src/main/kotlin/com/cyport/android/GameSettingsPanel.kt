@@ -70,14 +70,14 @@ class GameSettingsPanel(
         orientation = LinearLayout.HORIZONTAL
         gravity = Gravity.CENTER_VERTICAL
         addView(TextView(activity).apply {
-            text = tr("SETTINGS", "НАСТРОЙКИ")
+            text = tr("SETTINGS", "НАЛАШТУВАННЯ")
             setTextColor(Cyber.YELLOW)
             textSize = 18f
             typeface = Cyber.SANS_COND
             letterSpacing = 0.08f
         })
         addView(TextView(activity).apply {
-            text = tr("// IN GAME", "  // В ИГРЕ")
+            text = tr("// IN GAME", "  // У ГРІ")
             setTextColor(Cyber.RED)
             textSize = 11f
             typeface = Cyber.MONO_BOLD
@@ -99,7 +99,7 @@ class GameSettingsPanel(
 
     /** The game's own MetalFX upscaler: which implementation runs it (0.1.237). */
     private fun buildMtlfxUpscaler(parent: LinearLayout) {
-        section(parent, tr("MetalFX upscaler (game)", "Апскейлер MetalFX (игры)"))
+        section(parent, tr("MetalFX upscaler (game)", "Апскейлер MetalFX (гри)"))
         mtlfxStatus = ui.body("", Cyber.MUTED, 11f)
         parent.addView(mtlfxStatus)
         val (seg, _) = ui.segmented(LiveSettings.MTLFX_LABELS, live.mtlfxUpscaler, Cyber.CYAN) { i ->
@@ -113,21 +113,21 @@ class GameSettingsPanel(
             "temporal upscaler with sharpening. SGSR 2: Snapdragon Game Super Resolution 2 (Qualcomm), built for " +
             "phone GPUs, no sharpening. Switches at once; the picture settles over a few frames. Compare the " +
             "\"MetalFX temporal upscale\" rows of the GPU profile in the log.",
-            "Работает, когда в графическом меню игры выбран апскейлер MetalFX. НАШ — временной апскейлер " +
-            "порта с резкостью. SGSR 2 — Snapdragon Game Super Resolution 2 (Qualcomm), сделан для GPU телефонов, " +
-            "без резкости. Переключается сразу; картинка устаканивается за несколько кадров. Сравнить цену — строки " +
-            "«MetalFX temporal upscale» в GPU-профиле лога."), Cyber.DIM, 10.5f))
+            "Працює, коли в графічному меню гри вибрано апскейлер MetalFX. НАШ — темпоральний апскейлер " +
+            "порту з різкістю. SGSR 2 — Snapdragon Game Super Resolution 2 (Qualcomm), зроблений для GPU телефонів, " +
+            "без різкості. Перемикається одразу; картинка усталюється за кілька кадрів. Порівняти ціну — рядки " +
+            "«MetalFX temporal upscale» у GPU-профілі логу."), Cyber.DIM, 10.5f))
     }
 
     private fun buildWidescreen(parent: LinearLayout) {
-        section(parent, tr("Widescreen", "Широкий экран"))
+        section(parent, tr("Widescreen", "Широкий екран"))
         lateinit var sw: Switch
-        val (row, s) = ui.toggle(tr("Use the full screen width", "На всю ширину экрана"),
+        val (row, s) = ui.toggle(tr("Use the full screen width", "На всю ширину екрана"),
             tr("The game gets a screen with the phone's proportions (wider view, no black bars). If the picture " +
                 "has not changed after a couple of seconds, the game did not pick the change up on the fly; the " +
                 "setting is saved and applies at the next start.",
-                "Игра получает экран с пропорциями телефона (шире обзор, без чёрных полос). Если за пару секунд картинка " +
-                "не изменилась — игра не подхватила смену на лету; настройка сохранена и сработает при следующем запуске."),
+                "Гра отримує екран з пропорціями телефона (ширший огляд, без чорних смуг). Якщо за пару секунд картинка " +
+                "не змінилася — гра не підхопила зміну на льоту; налаштування збережено, і воно спрацює при наступному запуску."),
             live.widescreen) { on ->
             if (onWidescreen(on)) {
                 live.widescreen = on
@@ -141,8 +141,8 @@ class GameSettingsPanel(
     }
 
     private fun buildFpsLimit(parent: LinearLayout) {
-        section(parent, tr("FPS limit", "Лимит FPS"))
-        parent.addView(ui.slider(tr("Game frames per second", "Кадров игры в секунду"), LiveSettings.FPS_SLIDER_OFF, LiveSettings.FPS_LIMIT_MAX,
+        section(parent, tr("FPS limit", "Ліміт FPS"))
+        parent.addView(ui.slider(tr("Game frames per second", "Кадрів гри за секунду"), LiveSettings.FPS_SLIDER_OFF, LiveSettings.FPS_LIMIT_MAX,
             LiveSettings.fpsToSlider(live.fpsLimit), { LiveSettings.fpsSliderText(it) },
             onChange = { pos ->
                 live.fpsLimit = LiveSettings.fpsFromSlider(pos)
@@ -153,33 +153,33 @@ class GameSettingsPanel(
         ).first)
         parent.addView(ui.body(tr("An even frame pace: less heat and stutter. With frame generation, set the limit slightly below " +
             "what the game holds steadily: the generated frames double or triple exactly that.",
-            "Ровный темп кадров: меньше нагрев и рывки. С генерацией кадров ставьте лимит чуть " +
-            "ниже того, что игра держит стабильно, — вставные кадры удвоят или утроят именно его."), Cyber.DIM, 10.5f))
+            "Рівний темп кадрів: менше нагрівання й ривків. З генерацією кадрів ставте ліміт трохи " +
+            "нижче того, що гра тримає стабільно, — проміжні кадри подвоять або потроять саме його."), Cyber.DIM, 10.5f))
     }
 
     private fun buildFrameGen(parent: LinearLayout) {
-        section(parent, tr("Frame generation", "Генерация кадров"))
+        section(parent, tr("Frame generation", "Генерація кадрів"))
         fgStatus = ui.body("", Cyber.MUTED, 11f)
         parent.addView(fgStatus)
         if (!frameGenLaunched) {
             fgStatus.text = tr("Unavailable in this run: LSFG needs a Lossless.dll chosen in the launcher before the " +
                 "game starts (the shader warm-up run shows no game).",
-                "Недоступна в этом запуске: LSFG нужен Lossless.dll, выбранный в лаунчере до запуска игры (прогрев " +
-                "шейдеров игру не показывает).")
+                "Недоступна в цьому запуску: LSFG потрібен Lossless.dll, вибраний у лаунчері до запуску гри (прогрів " +
+                "шейдерів гру не показує).")
             return
         }
         fun apply() {
             CyPortJni.nativeSetFrameGen(live.frameGen, live.fgFlow, live.fgPerformance)
             live.save(activity)
         }
-        parent.addView(ui.label(tr("Frame multiplier", "Множитель кадров"), top = 4))
+        parent.addView(ui.label(tr("Frame multiplier", "Множник кадрів"), top = 4))
         val (mult, _) = ui.segmented(LiveSettings.FRAME_GEN_LABELS,
             LiveSettings.FRAME_GEN_VALUES.indexOf(live.frameGen).coerceAtLeast(0), Cyber.CYAN) { i ->
             live.frameGen = LiveSettings.FRAME_GEN_VALUES[i]
             apply()
         }
         parent.addView(mult, ui.full(mult, 8))
-        parent.addView(ui.label(tr("Motion field resolution (Flow Scale, LSFG)", "Разрешение поля движения (Flow Scale, LSFG)"), top = 10))
+        parent.addView(ui.label(tr("Motion field resolution (Flow Scale, LSFG)", "Роздільна здатність поля руху (Flow Scale, LSFG)"), top = 10))
         val (flow, _) = ui.segmented(LiveSettings.FG_FLOW_VALUES.map { "$it %" },
             LiveSettings.FG_FLOW_VALUES.indexOf(live.fgFlow).coerceAtLeast(0)) { i ->
             live.fgFlow = LiveSettings.FG_FLOW_VALUES[i]
@@ -194,14 +194,14 @@ class GameSettingsPanel(
         parent.addView(perf)
         parent.addView(ui.body(tr("Generated frames are built between two real ones: smoother motion, but the response comes one " +
             "game frame later, and the generation itself takes GPU time. Mode: LSFG's performance or quality chain.",
-            "Вставные кадры строятся между двумя настоящими: картинка плавнее, но отклик " +
-            "позже на один кадр игры, а сама генерация занимает время GPU. Режим: цепочка производительности или " +
-            "качества LSFG."), Cyber.DIM, 10.5f))
+            "Проміжні кадри будуються між двома справжніми: картинка плавніша, але відгук " +
+            "пізніше на один кадр гри, а сама генерація займає час GPU. Режим: ланцюжок продуктивності або " +
+            "якості LSFG."), Cyber.DIM, 10.5f))
     }
 
     /** The game's own frame generation (its "Frame Generation: MetalFX" setting): the generator. */
     private fun buildGameFg(parent: LinearLayout) {
-        section(parent, tr("Game frame generation (MetalFX)", "Генерация кадров игры (MetalFX)"))
+        section(parent, tr("Game frame generation (MetalFX)", "Генерація кадрів гри (MetalFX)"))
         gameFgStatus = ui.body("", Cyber.MUTED, 11f)
         parent.addView(gameFgStatus)
         val (seg, _) = ui.segmented(LiveSettings.GAME_FG_LABELS, LiveSettings.gameFgIndex(live.gameFgEngine),
@@ -218,11 +218,11 @@ class GameSettingsPanel(
             "the MetalFX upscaler is on) and depth, from the camera without them. CAMERA: from camera motion only " +
             "(moving objects stand still). LSFG: on the frame without the interface (needs a Lossless.dll chosen in " +
             "the launcher). Changes at once.",
-            "Включается в меню игры: Графика → Генерация кадров → MetalFX. Кадр без интерфейса " +
-            "строится здесь — между двумя настоящими, показывается перед новым (как в MetalFX); интерфейс игра " +
-            "рисует сама. METALFX — как задумано в игре: по векторам движения игры (когда включён апскейлер MetalFX) " +
-            "и глубине, без них по камере. КАМЕРА — только по движению камеры (движущиеся объекты стоят на месте). " +
-            "LSFG — на кадре без интерфейса (нужен Lossless.dll, выбранный в лаунчере). Меняется сразу."), Cyber.DIM, 10.5f))
+            "Вмикається в меню гри: Графіка → Генерація кадрів → MetalFX. Кадр без інтерфейсу " +
+            "будується тут — між двома справжніми, показується перед новим (як у MetalFX); інтерфейс гра " +
+            "малює сама. METALFX — як задумано в грі: за векторами руху гри (коли увімкнено апскейлер MetalFX) " +
+            "і глибиною, без них — за камерою. КАМЕРА — лише за рухом камери (рухомі об’єкти стоять на місці). " +
+            "LSFG — на кадрі без інтерфейсу (потрібен Lossless.dll, вибраний у лаунчері). Змінюється одразу."), Cyber.DIM, 10.5f))
     }
 
     private fun buildGpu(parent: LinearLayout) {
@@ -233,7 +233,7 @@ class GameSettingsPanel(
                 live.gpuTurbo = i
                 live.save(activity)
             } else {
-                Toast.makeText(activity, tr("The kernel refused the GPU Turbo request (see the log)", "Ядро отклонило запрос GPU Turbo (см. лог)"), Toast.LENGTH_SHORT).show()
+                Toast.makeText(activity, tr("The kernel refused the GPU Turbo request (see the log)", "Ядро відхилило запит GPU Turbo (див. лог)"), Toast.LENGTH_SHORT).show()
                 // What is in effect after a refusal (gpu_turbo.cpp): a refused AWAKE leaves the previous mode, a refused
                 // MAX CLOCK leaves the GPU without a request.
                 if (i == LiveSettings.TURBO_MAX_CLOCK) {
@@ -248,31 +248,31 @@ class GameSettingsPanel(
         parent.addView(ui.body(tr("MAX CLOCK: the GPU stays at the highest clock heat and battery still allow while frames " +
             "are shown; the memory clock keeps adapting. AWAKE: the GPU never powers down and frequency control is off " +
             "(the old GPU Turbo; slower in some tests). Both add heat. Takes effect at once.",
-            "МАКС. ЧАСТОТА: пока идут кадры, GPU держит самую высокую частоту, какую ещё позволяют нагрев и батарея; " +
-            "частота памяти подстраивается как обычно. НЕ СПАТЬ: GPU не выключается, управление частотой отключено " +
-            "(старый GPU Turbo; в части тестов медленнее). Оба режима греют сильнее. Работает сразу."), Cyber.DIM, 10.5f))
+            "МАКС. ЧАСТОТА: поки йдуть кадри, GPU тримає найвищу частоту, яку ще дозволяють нагрівання й батарея; " +
+            "частота пам’яті підлаштовується як звичайно. НЕ СПАТИ: GPU не вимикається, керування частотою вимкнено " +
+            "(старий GPU Turbo; у частині тестів повільніше). Обидва режими гріють сильніше. Працює одразу."), Cyber.DIM, 10.5f))
     }
 
     private fun buildLowLatency(parent: LinearLayout) {
-        section(parent, tr("Latency", "Задержка"))
-        val (row, _) = ui.toggle(tr("Low latency", "Низкая задержка (Low latency)"),
+        section(parent, tr("Latency", "Затримка"))
+        val (row, _) = ui.toggle(tr("Low latency", "Низька затримка (Low latency)"),
             tr("Without frame generation, the game's next frame starts only when the GPU is ready to take it: " +
                 "faster response. When GPU-bound it costs ~6 fps. Takes effect at once.",
-                "Без генерации кадров следующий кадр игры начинается, только когда GPU готов его взять: отклик быстрее. " +
-                "Когда упор в GPU, стоит ~6 fps. Работает сразу."),
+                "Без генерації кадрів наступний кадр гри починається, лише коли GPU готовий його взяти: відгук швидший. " +
+                "Коли навантаження впирається в GPU, це коштує ~6 fps. Працює одразу."),
             live.lowLatency) { on ->
             live.lowLatency = on
             CyPortJni.nativeSetLowLatency(on)
             live.save(activity)
         }
         parent.addView(row)
-        val (unlockRow, _) = ui.toggle(tr("Unlock the refresh-rate cap (no vsync)", "Снять лок частоты экрана (без vsync)"),
+        val (unlockRow, _) = ui.toggle(tr("Unlock the refresh-rate cap (no vsync)", "Зняти обмеження частоти екрана (без vsync)"),
             tr("Frames go to the screen without waiting for its refresh. With the game's FSR 3 frame generation the " +
                 "cap is otherwise half the refresh rate in game frames (60 at 120 Hz, 30 at 60 Hz). No tearing: a " +
                 "newer frame replaces a waiting one, so some shown frames are skipped. Takes effect at once.",
-                "Кадры уходят на экран, не дожидаясь его обновления. С генерацией кадров FSR 3 в игре иначе лок — " +
-                "половина частоты экрана в кадрах игры (60 при 120 Гц, 30 при 60 Гц). Без разрывов: новый кадр " +
-                "заменяет ждущий, часть показанных кадров пропускается. Работает сразу."),
+                "Кадри йдуть на екран, не чекаючи його оновлення. З генерацією кадрів FSR 3 у грі інакше обмеження — " +
+                "половина частоти екрана в кадрах гри (60 при 120 Гц, 30 при 60 Гц). Без розривів: новий кадр " +
+                "замінює той, що чекає, частина показаних кадрів пропускається. Працює одразу."),
             live.unlockRefresh) { on ->
             live.unlockRefresh = on
             CyPortJni.nativeSetPresentUnlocked(on)
@@ -282,7 +282,7 @@ class GameSettingsPanel(
     }
 
     private fun buildAdpf(parent: LinearLayout) {
-        section(parent, tr("ADPF (Android performance hints)", "ADPF (подсказки Android)"))
+        section(parent, tr("ADPF (Android performance hints)", "ADPF (підказки Android)"))
         val (seg, _) = ui.segmented(LiveSettings.ADPF_LABELS, live.adpf, Cyber.CYAN) { i ->
             live.adpf = i
             CyPortJni.nativeSetAdpf(i)
@@ -292,53 +292,53 @@ class GameSettingsPanel(
         parent.addView(ui.body(tr("Android learns how much of the frame time the CPU needs and can lower core clocks while the CPU " +
             "keeps up with the GPU: less heat. \"Eco\" also asks Android to save power (Android 15+). Takes " +
             "effect at once; see the \"ADPF\" lines in the log.",
-            "Android узнаёт, сколько времени кадра нужно CPU, и может снижать частоты ядер, пока " +
-            "CPU успевает за GPU: меньше нагрев. «Эконом» — ещё и просьба беречь энергию (Android 15+). " +
-            "Работает сразу; в логе строки «ADPF»."), Cyber.DIM, 10.5f))
+            "Android дізнається, скільки часу кадру потрібно CPU, і може знижувати частоти ядер, поки " +
+            "CPU встигає за GPU: менше нагрівання. «Економ» — ще й прохання берегти енергію (Android 15+). " +
+            "Працює одразу; у логу рядки «ADPF»."), Cyber.DIM, 10.5f))
     }
 
     private fun buildCpu(parent: LinearLayout) {
-        section(parent, tr("CPU cores for the game", "Ядра CPU для игры"))
+        section(parent, tr("CPU cores for the game", "Ядра CPU для гри"))
         val status = ui.body("", Cyber.MUTED, 11f)
         fun apply() {
             val refused = CyPortJni.nativeSetCpuAffinity(live.effectiveCpuMask())
             live.save(activity)
             status.text = when {
                 refused > 0 -> tr("Cores: ${live.cpuSummary()} — the system refused some requests ($refused threads, see the log)",
-                    "Ядра: ${live.cpuSummary()} — система отклонила часть запросов ($refused потоков, см. лог)")
-                else -> tr("Cores available to the game: ${live.cpuSummary()}", "Игре доступны ядра: ${live.cpuSummary()}")
+                    "Ядра: ${live.cpuSummary()} — система відхилила частину запитів ($refused потоків, див. лог)")
+                else -> tr("Cores available to the game: ${live.cpuSummary()}", "Грі доступні ядра: ${live.cpuSummary()}")
             }
             status.setTextColor(if (refused > 0) Cyber.YELLOW else Cyber.MUTED)
         }
-        status.text = tr("Cores available to the game: ${live.cpuSummary()}", "Игре доступны ядра: ${live.cpuSummary()}")
+        status.text = tr("Cores available to the game: ${live.cpuSummary()}", "Грі доступні ядра: ${live.cpuSummary()}")
         parent.addView(status)
         var repaint: () -> Unit = {}
         val (grid, paint) = ui.chips(LiveSettings.coreLabels(), 4, isOn = { live.coreEnabled(it) }) { i ->
             if (live.toggleCore(i)) apply()
-            else Toast.makeText(activity, tr("At least one core must stay on", "Должно остаться хотя бы одно ядро"), Toast.LENGTH_SHORT).show()
+            else Toast.makeText(activity, tr("At least one core must stay on", "Повинно залишитися хоча б одне ядро"), Toast.LENGTH_SHORT).show()
         }
         repaint = paint
         parent.addView(grid, ui.full(grid, 8))
-        parent.addView(ui.ghost(tr("All cores", "Все ядра"), Cyber.CYAN) {
+        parent.addView(ui.ghost(tr("All cores", "Всі ядра"), Cyber.CYAN) {
             live.cpuMask = 0L
             apply()
             repaint()
         }, ui.full(grid, 8))
         parent.addView(ui.body(tr("The clock shown is the core's maximum (big cores are faster and hotter). Applies to all game " +
             "threads at once.",
-            "Частота — максимум ядра (большие ядра быстрее и горячее). Действует сразу на все " +
-            "потоки игры."), Cyber.DIM, 10.5f))
+            "Частота — максимум ядра (великі ядра швидші й гарячіші). Діє одразу на всі " +
+            "потоки гри."), Cyber.DIM, 10.5f))
     }
 
     private fun buildPad(parent: LinearLayout) {
-        section(parent, tr("Touch controls", "Сенсорное управление"))
+        section(parent, tr("Touch controls", "Сенсорне керування"))
         parent.addView(ui.label(tr("Scheme", "Схема"), top = 4))
         val schemeHint = ui.body("", Cyber.MUTED, 11f)
         fun hint() {
             schemeHint.text = if (live.controlScheme == LiveSettings.SCHEME_TOUCH)
                 tr("Touches act as mouse and keyboard: stick = WASD, swipe = look, in menus a tap clicks.",
-                    "Касания работают как мышь и клавиатура: стик = WASD, свайп = обзор, в меню касание = щелчок.")
-            else tr("A virtual Xbox controller.", "Виртуальный геймпад Xbox.")
+                    "Дотики працюють як миша та клавіатура: стік = WASD, свайп = огляд, у меню дотик = клік.")
+            else tr("A virtual Xbox controller.", "Віртуальний геймпад Xbox.")
         }
         hint()
         val (scheme, _) = ui.segmented(LiveSettings.SCHEME_LABELS, live.controlScheme) { i ->
@@ -349,7 +349,7 @@ class GameSettingsPanel(
         }
         parent.addView(scheme)
         parent.addView(schemeHint)
-        parent.addView(ui.slider(tr("Look sensitivity (touch)", "Чувствительность обзора (касания)"),
+        parent.addView(ui.slider(tr("Look sensitivity (touch)", "Чутливість огляду (дотики)"),
             LiveSettings.LOOK_SENS_MIN, LiveSettings.LOOK_SENS_MAX, live.lookSens, { "$it %" },
             onChange = { v ->
                 live.lookSens = v
@@ -358,14 +358,14 @@ class GameSettingsPanel(
             onDone = { live.save(activity) },
             step = 10,
         ).first)
-        parent.addView(ui.ghost(tr("Edit layout", "Изменить раскладку"), Cyber.YELLOW) { onEditLayout() },
+        parent.addView(ui.ghost(tr("Edit layout", "Змінити розкладку"), Cyber.YELLOW) { onEditLayout() },
             ui.full(View(activity), top = 8))
-        parent.addView(ui.toggle(tr("Show", "Показывать"), tr("Off: only the gear button stays on screen.", "Выкл — на экране остаётся только шестерёнка."), live.padEnabled) { on ->
+        parent.addView(ui.toggle(tr("Show", "Показувати"), tr("Off: only the gear button stays on screen.", "Вимк — на екрані залишається лише шестірня."), live.padEnabled) { on ->
             live.padEnabled = on
             live.save(activity)
             onPadChanged()
         }.first)
-        parent.addView(ui.label(tr("Auto-hide when not touched", "Автоскрытие без касаний"), top = 6))
+        parent.addView(ui.label(tr("Auto-hide when not touched", "Автоприховування без дотиків"), top = 6))
         val (hide, _) = ui.segmented(LiveSettings.AUTO_HIDE_LABELS,
             LiveSettings.AUTO_HIDE_SECONDS.indexOf(live.padAutoHideSec).coerceAtLeast(0)) { i ->
             live.padAutoHideSec = LiveSettings.AUTO_HIDE_SECONDS[i]
@@ -373,7 +373,7 @@ class GameSettingsPanel(
             onPadChanged()
         }
         parent.addView(hide)
-        parent.addView(ui.slider(tr("Opacity", "Непрозрачность"), 20, 100, live.padOpacity, { "$it %" },
+        parent.addView(ui.slider(tr("Opacity", "Непрозорість"), 20, 100, live.padOpacity, { "$it %" },
             onChange = { v ->
                 live.padOpacity = v
                 onPadChanged()
@@ -384,7 +384,7 @@ class GameSettingsPanel(
     }
 
     private fun buildHud(parent: LinearLayout) {
-        section(parent, tr("HUD over the game", "HUD поверх игры"))
+        section(parent, tr("HUD over the game", "HUD поверх гри"))
         val (seg, _) = ui.segmented(LiveSettings.HUD_LABELS, live.hudMode) { i ->
             live.hudMode = i
             live.save(activity)
@@ -399,7 +399,7 @@ class GameSettingsPanel(
         gfxStatus = ui.body("", Cyber.MUTED, 11f)
         parent.addView(gfxStatus)
         parent.addView(ui.body(tr("The game engine's own switches; they change on the fly and are remembered.",
-            "Переключатели самого движка игры, меняются на лету и запоминаются."),
+            "Перемикачі самого рушія гри, змінюються на льоту й запам’ятовуються."),
             Cyber.DIM, 10.5f))
         for (g in GameGraphics.groups) {
             section(parent, g.title)
@@ -414,8 +414,8 @@ class GameSettingsPanel(
             parent.addView(seg, ui.full(seg, 6))
             parent.addView(hint)
         }
-        section(parent, tr("Crowds and traffic", "Толпа и транспорт"))
-        parent.addView(ui.slider(tr("Population", "Население"), 0, 100, live.population, { if (it == 0) tr("off", "выкл") else "$it %" },
+        section(parent, tr("Crowds and traffic", "Натовп і транспорт"))
+        parent.addView(ui.slider(tr("Population", "Населення"), 0, 100, live.population, { if (it == 0) tr("off", "вимк") else "$it %" },
             onChange = { v -> live.population = v },
             onDone = {
                 live.save(activity)
@@ -426,9 +426,9 @@ class GameSettingsPanel(
         parent.addView(ui.body(tr("0 %: no pedestrians or cars; 100 %: as the game set it. In between, the share of parked cars and " +
             "the spawn limit shrink; how noticeable the limit is has not been checked. Affects people and " +
             "cars that spawn anew, not those already there.",
-            "0 % — прохожих и машин нет; 100 % — как задала игра. Между ними уменьшается доля " +
-            "припаркованных машин и лимит появления; насколько лимит заметен, не проверено. Действует на тех, кто " +
-            "появляется заново, а не на уже стоящих."), Cyber.DIM, 10.5f))
+            "0 % — перехожих і машин немає; 100 % — як задала гра. Між ними зменшується частка " +
+            "припаркованих машин і ліміт появи; наскільки ліміт помітний, не перевірено. Діє на тих, хто " +
+            "з’являється заново, а не на тих, хто вже стоїть."), Cyber.DIM, 10.5f))
     }
 
     private fun applyGroup(g: GameGraphics.Group) {
@@ -437,9 +437,9 @@ class GameSettingsPanel(
         val lv = g.levels[level]
         gfxHints[g.id]?.apply {
             text = when {
-                missing < 0 -> tr("${lv.hint} — applies once the game has loaded", "${lv.hint} — применится, когда игра загрузится")
+                missing < 0 -> tr("${lv.hint} — applies once the game has loaded", "${lv.hint} — застосується, коли гра завантажиться")
                 missing > 0 -> tr("${lv.hint} — the game did not let $missing variable(s) change (see the log)",
-                    "${lv.hint} — $missing перем. игра не дала изменить (см. лог)")
+                    "${lv.hint} — $missing змін. гра не дала змінити (див. лог)")
                 else -> lv.hint
             }
             setTextColor(if (missing > 0) Cyber.RED else Cyber.MUTED)
@@ -448,9 +448,9 @@ class GameSettingsPanel(
 
     private fun refreshGraphics() {
         val ready = CyPortJni.nativeGameVarsReady()
-        gfxStatus.text = if (ready) tr("Game ready: changes apply at once", "Игра доступна: изменения применяются сразу")
+        gfxStatus.text = if (ready) tr("Game ready: changes apply at once", "Гра доступна: зміни застосовуються одразу")
         else tr("The game has not created its settings yet: the choice applies after loading",
-            "Игра ещё не создала свои настройки — выбор применится после загрузки")
+            "Гра ще не створила свої налаштування — вибір застосується після завантаження")
         gfxStatus.setTextColor(if (ready) Cyber.GREEN else Cyber.MUTED)
         for (g in GameGraphics.groups) {
             gfxSelectors[g.id]?.invoke(live.gfxLevel(g))
@@ -460,22 +460,22 @@ class GameSettingsPanel(
 
     private fun buildActions(parent: LinearLayout) {
         parent.addView(ui.divider())
-        exitBtn = ui.ghost(tr("Quit to launcher", "Выйти в лаунчер"), Cyber.RED) {
+        exitBtn = ui.ghost(tr("Quit to launcher", "Вийти в лаунчер"), Cyber.RED) {
             // Two taps within 3 s: the game is not saved by this.
             val now = SystemClock.elapsedRealtime()
             if (now - exitArmedMs < 3000L) {
                 onExit()
             } else {
                 exitArmedMs = now
-                exitBtn.text = tr("PRESS AGAIN — THE GAME WILL CLOSE", "НАЖМИТЕ ЕЩЁ РАЗ — ИГРА ЗАКРОЕТСЯ")
-                handler.postDelayed({ exitBtn.text = tr("QUIT TO LAUNCHER", "ВЫЙТИ В ЛАУНЧЕР") }, 3000L)
+                exitBtn.text = tr("PRESS AGAIN — THE GAME WILL CLOSE", "НАСТИСНІТЬ ЩЕ РАЗ — ГРА ЗАКРИЄТЬСЯ")
+                handler.postDelayed({ exitBtn.text = tr("QUIT TO LAUNCHER", "ВИЙТИ В ЛАУНЧЕР") }, 3000L)
             }
         }
-        parent.addView(ui.row(ui.ghost(tr("Continue", "Продолжить"), Cyber.CYAN) { hide() }, exitBtn))
+        parent.addView(ui.row(ui.ghost(tr("Continue", "Продовжити"), Cyber.CYAN) { hide() }, exitBtn))
         parent.addView(ui.body(tr("Quitting saves the shader cache and the log. The game saves your progress itself: save in its " +
             "menu first.",
-            "Выход сохраняет кэш шейдеров и лог. Прогресс игры сохраняет сама игра — " +
-            "сначала сохранитесь в её меню."), Cyber.DIM, 10.5f))
+            "Вихід зберігає кеш шейдерів і лог. Прогрес гри зберігає сама гра — " +
+            "спочатку збережіться в її меню."), Cyber.DIM, 10.5f))
     }
 
     // ---------------------------------------------------------------- state
@@ -494,10 +494,10 @@ class GameSettingsPanel(
         val implName = LiveSettings.MTLFX_LABELS[if (mImpl == LiveSettings.MTLFX_SGSR2) 1 else 0]
         mtlfxStatus.text = when {
             mActive == 0 -> tr("Not in use: the game does not upscale with MetalFX right now",
-                "Не используется: игра сейчас не масштабирует через MetalFX")
+                "Не використовується: гра зараз не масштабує через MetalFX")
             mImpl != live.mtlfxUpscaler -> tr("Now: $implName (SGSR 2 is not possible here, see the log), $mw×$mh → $mow×$moh",
-                "Сейчас: $implName (SGSR 2 здесь невозможен, см. лог), $mw×$mh → $mow×$moh")
-            else -> tr("Now: $implName, $mw×$mh → $mow×$moh", "Сейчас: $implName, $mw×$mh → $mow×$moh")
+                "Зараз: $implName (SGSR 2 тут неможливий, див. лог), $mw×$mh → $mow×$moh")
+            else -> tr("Now: $implName, $mw×$mh → $mow×$moh", "Зараз: $implName, $mw×$mh → $mow×$moh")
         }
         mtlfxStatus.setTextColor(when {
             mActive == 0 -> Cyber.MUTED
@@ -511,7 +511,7 @@ class GameSettingsPanel(
         }
         val gst = CyPortJni.nativeGetGameFgStatus()
         gameFgStatus.text = gst.ifEmpty { tr("Not active in this run (off in the game, or MetalFX not chosen there)",
-            "Не работала в этом запуске (в игре выключена или не выбрана MetalFX)") }
+            "Не працювала в цьому запуску (у грі вимкнена або не вибрано MetalFX)") }
         // ". <engine>: <why>" = the chosen engine made no frame (game_fg_status_text, metal_runtime_mtlfx.inl).
         val fgWhy = gst.contains("LSFG:")
         gameFgStatus.setTextColor(if (gst.isEmpty()) Cyber.MUTED else if (fgWhy) Cyber.YELLOW else Cyber.GREEN)
@@ -545,7 +545,7 @@ class GameSettingsPanel(
         // Two pages: the port's own settings and the game's graphics groups.
         val portPage = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
         val gfxPage = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL; visibility = View.GONE }
-        val (tabs, _) = ui.segmented(listOf(tr("PORT", "ПОРТ"), tr("GRAPHICS", "ГРАФИКА")), 0, Cyber.YELLOW) { i ->
+        val (tabs, _) = ui.segmented(listOf(tr("PORT", "ПОРТ"), tr("GRAPHICS", "ГРАФІКА")), 0, Cyber.YELLOW) { i ->
             portPage.visibility = if (i == 0) View.VISIBLE else View.GONE
             gfxPage.visibility = if (i == 1) View.VISIBLE else View.GONE
             if (i == 1) refreshGraphics()

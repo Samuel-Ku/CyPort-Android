@@ -22,8 +22,8 @@ object GameFiles {
     class Result(
         val root: String,
         val problems: List<Problem>,
-        /** Voice-over packs not installed while another language is (the player's choice; the start is allowed). */
-        val voicesAbsent: List<String>,
+        /** Voice-over packs found, any language (e.g. archive/mac/content/lang_pl_voice.archive). Never a problem. */
+        val voicesInstalled: List<String>,
         /** archive/mac/ep1 exists: Phantom Liberty is checked too. */
         val ep1Installed: Boolean,
         val checkedFiles: Int,
@@ -37,6 +37,8 @@ object GameFiles {
     }
 
     const val EXE = "Cyberpunk2077.app/Contents/MacOS/Cyberpunk2077"
+    /** A voice-over pack of any language the game ships (`lang_pl_voice.archive`, ...). */
+    private val VOICE_ARCHIVE = Regex("^lang_.+_voice\\.archive$", RegexOption.IGNORE_CASE)
     private var entries: List<Entry>? = null
 
     private fun load(ctx: Context): List<Entry> {
@@ -82,10 +84,9 @@ object GameFiles {
         val resolver = CaseResolver(root)
         val ep1 = resolver.resolve("archive/mac/ep1").isDirectory
         val problems = ArrayList<Problem>()
-        val voicesAbsent = ArrayList<String>()
-        // Voice packs per archive folder: listed, present.
-        val voiceListed = HashMap<String, Int>()
-        val voicePresent = HashMap<String, Int>()
+        val installedVoices = ArrayList<String>()
+        // Archive folders that carry voice packs in the manifest: the installed languages are listed from them.
+        val voiceFolders = LinkedHashSet<String>()
         var files = 0
         var bytes = 0L
         for (e in list) {
@@ -97,23 +98,20 @@ object GameFiles {
             files++
             bytes += if (e.size > 0) e.size else 0
             if (e.group == "voice") {
-                voiceListed[folder] = (voiceListed[folder] ?: 0) + 1
-                if (actual < 0) {
-                    voicesAbsent.add(e.path)
-                    continue
-                }
-                voicePresent[folder] = (voicePresent[folder] ?: 0) + 1
+                // Voice-over is the player's choice and may be any language; a voice pack never blocks a start.
+                voiceFolders.add(folder)
+                continue
             }
             if (actual < 0 || (e.sizeCheck && actual != e.size)) problems.add(Problem(e.path, e.size, actual))
         }
-        // No voice-over at all in a folder: the game has no speech for it; that blocks like a missing archive.
-        for ((folder, n) in voiceListed) {
-            if ((voicePresent[folder] ?: 0) == 0 && n > 0) {
-                problems.add(Problem("$folder/lang_*_voice.archive", 0, -1))
-                voicesAbsent.removeAll { it.startsWith("$folder/") }
-            }
+        // Voice packs are optional: accept every language present in the folder, not only the two the reference copy
+        // happened to have (the manifest lists en and ru; a Polish-only install is complete for a Polish player).
+        // Listing the folder also sees languages that are not in the manifest at all. Nothing here is a problem.
+        for (folder in voiceFolders) {
+            val names = resolver.resolve(folder).list()?.filter { VOICE_ARCHIVE.matches(it) }.orEmpty()
+            installedVoices += names.sorted().map { "$folder/$it" }
         }
-        return Result(root.absolutePath, problems, voicesAbsent, ep1, files, bytes)
+        return Result(root.absolutePath, problems, installedVoices, ep1, files, bytes)
     }
 
     /** The executable has another size than the supported build: a different game version (or a damaged copy). */
@@ -128,8 +126,14 @@ object GameFiles {
         else -> "${r.checkedFiles} files (${gib(r.checkedBytes)}) in ${r.root}: " +
             (if (r.ok) "all present with the expected sizes" else "${r.missingCount} missing, ${r.wrongSizeCount} wrong size") +
             ", Phantom Liberty ${if (r.ep1Installed) "checked" else "not installed (archive/mac/ep1 missing)"}" +
-            (if (r.voicesAbsent.isNotEmpty()) ", ${r.voicesAbsent.size} voice packs not installed" else "")
+            (if (r.voicesInstalled.isNotEmpty()) ", voice-over: ${voiceLangs(r.voicesInstalled)}"
+             else ", no voice-over packs")
     }
+
+    /** The installed voice languages, e.g. `pl` or `en, pl`. */
+    private fun voiceLangs(paths: List<String>): String = paths
+        .map { it.substringAfterLast('/').removePrefix("lang_").removeSuffix("_voice.archive") }
+        .distinct().sorted().joinToString(", ")
 
     private fun gib(b: Long): String = String.format(java.util.Locale.US, "%.2f GB", b / 1e9)
 
@@ -143,32 +147,28 @@ object GameFiles {
     /** The details for the dialog: what is missing or damaged, and what to do. */
     fun report(r: Result): String {
         val sb = StringBuilder()
-        sb.append(tr("Game folder: ${r.root}\n", "Папка игры: ${r.root}\n"))
+        sb.append(tr("Game folder: ${r.root}\n", "Тека гри: ${r.root}\n"))
         if (r.noList) {
             sb.append(tr("The list of game files is missing from the app: nothing was checked.",
-                "Списка файлов игры нет в приложении — ничего не проверено."))
+                "Списку файлів гри немає в застосунку — нічого не перевірено."))
             return sb.toString()
         }
         sb.append(tr("Checked ${r.checkedFiles} files (${gib(r.checkedBytes)}).\n",
-            "Проверено файлов: ${r.checkedFiles} (${gib(r.checkedBytes)}).\n"))
+            "Перевірено файлів: ${r.checkedFiles} (${gib(r.checkedBytes)}).\n"))
         if (wrongExecutable(r)) {
             sb.append(tr("\nThe game's executable has another size than the supported build. CyPort runs Cyberpunk 2077 " +
                 "2.5.0 for Mac (GOG); another version or a damaged copy does not start.\n",
-                "\nИсполняемый файл игры другого размера, чем у поддерживаемой сборки. CyPort запускает Cyberpunk 2077 " +
-                    "2.5.0 для Mac (GOG); другая версия или повреждённая копия не запустится.\n"))
+                "\nВиконуваний файл гри іншого розміру, ніж у підтримуваної збірки. CyPort запускає Cyberpunk 2077 " +
+                    "2.5.0 для Mac (GOG); інша версія або пошкоджена копія не запуститься.\n"))
         }
         val missing = r.problems.filter { it.missing }
         if (missing.isNotEmpty()) {
-            sb.append(tr("\nMISSING (${missing.size}):\n", "\nНЕ ХВАТАЕТ (${missing.size}):\n"))
+            sb.append(tr("\nMISSING (${missing.size}):\n", "\nВІДСУТНІ (${missing.size}):\n"))
             missing.groupBy { it.path.substringBeforeLast('/', "") }.forEach { (dir, items) ->
                 sb.append("  ${if (dir.isEmpty()) "." else dir}/\n")
                 items.forEach { p ->
                     val name = p.path.substringAfterLast('/')
-                    val note = when {
-                        name == "lang_*_voice.archive" -> tr("  (no voice-over language at all)", "  (нет ни одного языка озвучки)")
-                        p.expected > 0 -> "  (${size(p.expected)})"
-                        else -> ""
-                    }
+                    val note = if (p.expected > 0) "  (${size(p.expected)})" else ""
                     sb.append("    $name$note\n")
                 }
             }
@@ -176,28 +176,31 @@ object GameFiles {
         val damaged = r.problems.filter { !it.missing }
         if (damaged.isNotEmpty()) {
             sb.append(tr("\nWRONG SIZE - copied incompletely or another version (${damaged.size}):\n",
-                "\nНЕВЕРНЫЙ РАЗМЕР — скопирован не до конца или другая версия (${damaged.size}):\n"))
+                "\nНЕПРАВИЛЬНИЙ РОЗМІР — скопійовано не повністю або інша версія (${damaged.size}):\n"))
             damaged.forEach { p ->
                 // Rounded sizes, or the exact bytes when rounding hides the difference.
                 val (a, e) = size(p.actual).let { a -> val e = size(p.expected)
                     if (a != e) a to e else tr("${p.actual} B", "${p.actual} Б") to tr("${p.expected} B", "${p.expected} Б") }
-                sb.append(tr("  ${p.path}\n    is $a, must be $e\n", "  ${p.path}\n    сейчас $a, должно быть $e\n"))
+                sb.append(tr("  ${p.path}\n    is $a, must be $e\n", "  ${p.path}\n    зараз $a, має бути $e\n"))
             }
         }
         if (!r.ok) {
             sb.append(tr("\nCopy the game folder again, completely: the paths above are inside the game folder " +
                 "(the one with Cyberpunk2077.app), e.g. ${r.root}/archive/mac/content/*.archive.\n",
-                "\nСкопируйте папку игры заново и целиком: пути выше — внутри папки игры (той, где " +
-                    "Cyberpunk2077.app), например ${r.root}/archive/mac/content/*.archive.\n"))
+                "\nСкопіюйте теку гри заново й повністю: шляхи вище — всередині теки гри (тієї, де " +
+                    "Cyberpunk2077.app), наприклад ${r.root}/archive/mac/content/*.archive.\n"))
         }
         if (!r.ep1Installed) {
             sb.append(tr("\nPhantom Liberty (archive/mac/ep1) is not installed: the base game starts without it.\n",
-                "\nPhantom Liberty (archive/mac/ep1) не установлен — базовая игра запустится без него.\n"))
+                "\nPhantom Liberty (archive/mac/ep1) не встановлено — базова гра запуститься без нього.\n"))
         }
-        if (r.voicesAbsent.isNotEmpty()) {
-            sb.append(tr("\nVoice-over packs not installed (not needed unless that language is chosen):\n",
-                "\nНе установлены пакеты озвучки (не нужны, если этот язык не выбран):\n"))
-            r.voicesAbsent.forEach { sb.append("  $it\n") }
+        if (r.voicesInstalled.isNotEmpty()) {
+            sb.append(tr("\nVoice-over packs found: ${voiceLangs(r.voicesInstalled)} (any language works).\n",
+                "\nЗнайдено пакети озвучення: ${voiceLangs(r.voicesInstalled)} (підходить будь-яка мова).\n"))
+        } else {
+            sb.append(tr("\nNo voice-over pack (lang_*_voice.archive) found: the start is not blocked, the game may " +
+                "run without speech.\n",
+                "\nПакетів озвучення (lang_*_voice.archive) немає: запуск не блокується, гра може працювати без голосу.\n"))
         }
         return sb.toString()
     }

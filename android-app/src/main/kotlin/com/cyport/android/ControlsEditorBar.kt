@@ -43,8 +43,8 @@ class ControlsEditorBar(private val activity: Activity, private val onDone: () -
         addView(ui.row(
             ui.ghost("−", Cyber.CYAN) { target?.scaleSelected(1f / 1.1f) },
             ui.ghost("+", Cyber.CYAN) { target?.scaleSelected(1.1f) },
-            ui.ghost(tr("Reset button", "Сброс кнопки"), Cyber.CYAN) { target?.resetSelected() },
-            ui.ghost(tr("Reset all", "Сбросить всё"), Cyber.RED) { target?.resetAll() },
+            ui.ghost(tr("Reset button", "Скинути кнопку"), Cyber.CYAN) { target?.resetSelected() },
+            ui.ghost(tr("Reset all", "Скинути все"), Cyber.RED) { target?.resetAll() },
             ui.ghost("⇅", Cyber.MUTED) { flip() },
             ui.ghost(tr("Done", "Готово"), Cyber.YELLOW) { onDone() },
             gap = 6,
@@ -65,16 +65,16 @@ class ControlsEditorBar(private val activity: Activity, private val onDone: () -
     private fun showSelection(item: EditableControlsView.Item?) {
         info.text = if (item == null) {
             tr("Drag a control with one finger; pinch with two fingers to resize it. Tap a control to select it.",
-                "Перетащите кнопку одним пальцем, двумя пальцами — размер. Коснитесь кнопки, чтобы выбрать её.")
+                "Перетягніть кнопку одним пальцем, двома пальцями — розмір. Торкніться кнопки, щоб вибрати її.")
         } else {
             tr("Selected: ${item.label} — ${(item.scale * 100).roundToInt()} %",
-                "Выбрано: ${item.label} — ${(item.scale * 100).roundToInt()} %")
+                "Вибрано: ${item.label} — ${(item.scale * 100).roundToInt()} %")
         }
     }
 
     fun show(view: EditableControlsView, schemeName: String) {
         target = view
-        title.text = tr("LAYOUT EDITOR // $schemeName", "РЕДАКТОР РАСКЛАДКИ // $schemeName")
+        title.text = tr("LAYOUT EDITOR // $schemeName", "РЕДАКТОР РОЗКЛАДКИ // $schemeName")
         view.onSelectionChanged = { showSelection(it) }
         showSelection(null)
         root.visibility = View.VISIBLE

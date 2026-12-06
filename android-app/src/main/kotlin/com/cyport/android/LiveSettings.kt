@@ -86,7 +86,7 @@ class LiveSettings {
     }
 
     /** "off" or "30 fps". */
-    fun fpsLimitLabel(): String = if (fpsLimit == 0) tr("off", "выкл") else "$fpsLimit fps"
+    fun fpsLimitLabel(): String = if (fpsLimit == 0) tr("off", "вимк") else "$fpsLimit fps"
 
     /** The mask to hand to the kernel: the chosen cores, or all of them when nothing is restricted. */
     fun effectiveCpuMask(): Long = if (cpuMask == 0L) allCoresMask() else cpuMask
@@ -102,8 +102,8 @@ class LiveSettings {
     }
 
     fun cpuSummary(): String =
-        if (cpuMask == 0L) tr("all $CPU_COUNT", "все $CPU_COUNT")
-        else tr("${java.lang.Long.bitCount(cpuMask)} of $CPU_COUNT", "${java.lang.Long.bitCount(cpuMask)} из $CPU_COUNT")
+        if (cpuMask == 0L) tr("all $CPU_COUNT", "усі $CPU_COUNT")
+        else tr("${java.lang.Long.bitCount(cpuMask)} of $CPU_COUNT", "${java.lang.Long.bitCount(cpuMask)} із $CPU_COUNT")
 
     fun save(ctx: Context) {
         val p = Properties()
@@ -146,32 +146,32 @@ class LiveSettings {
         const val HUD_FULL = 2
         const val HUD_FULL_LOG = 3
         // Label lists are getters: they follow the interface language (L10n).
-        val HUD_LABELS get() = listOf(tr("OFF", "ВЫКЛ"), "FPS", tr("FULL", "ПОЛНЫЙ"), tr("+ LOG", "+ ЛОГ"))
+        val HUD_LABELS get() = listOf(tr("OFF", "ВИМК"), "FPS", tr("FULL", "ПОВНИЙ"), tr("+ LOG", "+ ЛОГ"))
         const val SCHEME_PAD = 0
         const val SCHEME_TOUCH = 1
-        val SCHEME_LABELS get() = listOf(tr("GAMEPAD", "ГЕЙМПАД"), tr("TOUCH", "КАСАНИЯ"))
+        val SCHEME_LABELS get() = listOf(tr("GAMEPAD", "ГЕЙМПАД"), tr("TOUCH", "ДОТИКИ"))
         const val LOOK_SENS_MIN = 20
         const val LOOK_SENS_MAX = 300
         val AUTO_HIDE_SECONDS = listOf(0, 3, 5, 10)
-        val AUTO_HIDE_LABELS get() = listOf(tr("NEVER", "НЕТ"), tr("3 S", "3 С"), tr("5 S", "5 С"), tr("10 S", "10 С"))
+        val AUTO_HIDE_LABELS get() = listOf(tr("NEVER", "НІКОЛИ"), tr("3 S", "3 С"), tr("5 S", "5 С"), tr("10 S", "10 С"))
         val FRAME_GEN_VALUES = listOf(0, 2, 3)
-        val FRAME_GEN_LABELS get() = listOf(tr("OFF", "ВЫКЛ"), "X2", "X3")
+        val FRAME_GEN_LABELS get() = listOf(tr("OFF", "ВИМК"), "X2", "X3")
         val FG_FLOW_VALUES = listOf(25, 50, 75, 100)
         const val ADPF_OFF = 0
         const val ADPF_ON = 1
         const val ADPF_EFFICIENT = 2
-        val ADPF_LABELS get() = listOf(tr("OFF", "ВЫКЛ"), tr("ON", "ВКЛ"), tr("ECO", "ЭКОНОМ"))
+        val ADPF_LABELS get() = listOf(tr("OFF", "ВИМК"), tr("ON", "УВІМК"), tr("ECO", "ЕКОНОМ"))
         const val MTLFX_OURS = 0
         const val MTLFX_SGSR2 = 1
         val MTLFX_LABELS get() = listOf(tr("OURS", "НАШ"), "SGSR 2")
         const val TURBO_OFF = 0
         const val TURBO_MAX_CLOCK = 1
         const val TURBO_KEEP_AWAKE = 2
-        val TURBO_LABELS get() = listOf(tr("OFF", "ВЫКЛ"), tr("MAX CLOCK", "МАКС. ЧАСТОТА"), tr("AWAKE", "НЕ СПАТЬ"))
+        val TURBO_LABELS get() = listOf(tr("OFF", "ВИМК"), tr("MAX CLOCK", "МАКС. ЧАСТОТА"), tr("AWAKE", "НЕ СПАТИ"))
         /** What the launcher's status box and the HUD say for a GPU Turbo mode ("" = off). */
         fun turboLabel(mode: Int): String = when (mode) {
             TURBO_MAX_CLOCK -> tr("MAX CLOCK", "МАКС. ЧАСТОТА")
-            TURBO_KEEP_AWAKE -> tr("AWAKE", "НЕ СПАТЬ")
+            TURBO_KEEP_AWAKE -> tr("AWAKE", "НЕ СПАТИ")
             else -> ""
         }
         const val GAME_FG_AUTO = 0
@@ -222,7 +222,7 @@ class LiveSettings {
         fun fpsToSlider(fps: Int): Int =
             if (fps == 0) FPS_SLIDER_OFF
             else ((fps + FPS_STEP / 2) / FPS_STEP * FPS_STEP).coerceIn(FPS_LIMIT_MIN, FPS_LIMIT_MAX)
-        fun fpsSliderText(pos: Int): String = if (pos < FPS_LIMIT_MIN) tr("off", "выкл") else "$pos fps"
+        fun fpsSliderText(pos: Int): String = if (pos < FPS_LIMIT_MIN) tr("off", "вимк") else "$pos fps"
 
         /** Cores of this device (at most 64 fit the mask). */
         val CPU_COUNT: Int = Runtime.getRuntime().availableProcessors().coerceIn(1, 64)

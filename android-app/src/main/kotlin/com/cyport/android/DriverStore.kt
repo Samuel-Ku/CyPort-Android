@@ -87,7 +87,7 @@ object DriverStore {
                 }
             }
         }
-        if (names.isEmpty()) throw IOException(tr("the archive is empty or not a .zip", "архив пуст или это не .zip"))
+        if (names.isEmpty()) throw IOException(tr("the archive is empty or not a .zip", "архів порожній або це не .zip"))
 
         fun notLinux(n: String) = !n.startsWith("linux/") && !n.contains("/linux/")
         val metaPath = metas.keys.filter(::notLinux).sortedWith(
@@ -99,7 +99,7 @@ object DriverStore {
             else -> names.filter(::notLinux)
                 .firstOrNull { it.endsWith(".so") && it.substringAfterLast('/').contains("vulkan") }
                 ?.let { if (it.contains('/')) it.substringBeforeLast('/') + "/" else "" }
-                ?: throw IOException(tr("no meta.json and no .so with \"vulkan\" in its name", "нет meta.json и нет .so с «vulkan» в имени"))
+                ?: throw IOException(tr("no meta.json and no .so with \"vulkan\" in its name", "немає meta.json і немає .so з «vulkan» в імені"))
         }
 
         val baseName = (meta?.optString("name")?.takeIf { it.isNotBlank() } ?: displayName.removeSuffix(".zip"))
@@ -114,19 +114,19 @@ object DriverStore {
                     if (e.isDirectory || !e.name.startsWith(prefix)) continue
                     val rel = e.name.removePrefix(prefix)
                     if (rel.isEmpty() || rel.startsWith("/") || rel.split('/').any { it == ".." }) {
-                        throw IOException(tr("invalid path in the archive: ${e.name}", "недопустимый путь в архиве: ${e.name}"))
+                        throw IOException(tr("invalid path in the archive: ${e.name}", "неприпустимий шлях в архіві: ${e.name}"))
                     }
                     val out = File(tmp, rel)
-                    if (!out.canonicalPath.startsWith(canonRoot)) throw IOException(tr("invalid path: ${e.name}", "недопустимый путь: ${e.name}"))
+                    if (!out.canonicalPath.startsWith(canonRoot)) throw IOException(tr("invalid path: ${e.name}", "неприпустимий шлях: ${e.name}"))
                     out.parentFile?.mkdirs()
                     out.outputStream().use { zin.copyTo(it) }
                 }
             }
             val lib = meta?.optString("libraryName")?.takeIf { it.isNotBlank() }
                 ?: tmp.listFiles()?.map { it.name }?.firstOrNull { it.endsWith(".so") && it.contains("vulkan") }
-                ?: throw IOException(tr("driver library not found", "не найден файл драйвера"))
+                ?: throw IOException(tr("driver library not found", "файл драйвера не знайдено"))
             val libFile = File(tmp, lib)
-            if (!libFile.isFile) throw IOException(tr("the package has no $lib (named in meta.json)", "в пакете нет $lib (указан в meta.json)"))
+            if (!libFile.isFile) throw IOException(tr("the package has no $lib (named in meta.json)", "у пакеті немає $lib (вказано в meta.json)"))
             checkElf(libFile)
 
             val info = JSONObject().apply {
@@ -142,8 +142,8 @@ object DriverStore {
             }
             File(tmp, INSTALL_INFO).writeText(info.toString(2))
             val dest = File(root(ctx), id)
-            if (!tmp.renameTo(dest)) throw IOException(tr("could not move it to ${dest.absolutePath}", "не удалось переместить в ${dest.absolutePath}"))
-            return read(dest) ?: throw IOException(tr("could not read the installed driver", "не удалось прочитать установленный драйвер"))
+            if (!tmp.renameTo(dest)) throw IOException(tr("could not move it to ${dest.absolutePath}", "не вдалося перемістити в ${dest.absolutePath}"))
+            return read(dest) ?: throw IOException(tr("could not read the installed driver", "не вдалося прочитати встановлений драйвер"))
         } catch (t: Throwable) {
             tmp.deleteRecursively()
             throw t
@@ -151,17 +151,17 @@ object DriverStore {
     }
 
     private fun openZip(ctx: Context, uri: Uri): ZipInputStream =
-        ZipInputStream(ctx.contentResolver.openInputStream(uri) ?: throw IOException(tr("could not open the file", "не удалось открыть файл")))
+        ZipInputStream(ctx.contentResolver.openInputStream(uri) ?: throw IOException(tr("could not open the file", "не вдалося відкрити файл")))
 
     private fun checkElf(f: File) {
         val h = ByteArray(20)
-        f.inputStream().use { if (it.read(h) != h.size) throw IOException(tr("${f.name}: file too small", "${f.name}: файл слишком мал")) }
+        f.inputStream().use { if (it.read(h) != h.size) throw IOException(tr("${f.name}: file too small", "${f.name}: файл занадто малий")) }
         if (h[0] != 0x7F.toByte() || h[1] != 'E'.code.toByte() || h[2] != 'L'.code.toByte() || h[3] != 'F'.code.toByte()) {
-            throw IOException(tr("${f.name}: not an ELF library", "${f.name}: не ELF-библиотека"))
+            throw IOException(tr("${f.name}: not an ELF library", "${f.name}: не ELF-бібліотека"))
         }
-        if (h[4].toInt() != 2) throw IOException(tr("${f.name}: not a 64-bit library", "${f.name}: не 64-битная библиотека"))
+        if (h[4].toInt() != 2) throw IOException(tr("${f.name}: not a 64-bit library", "${f.name}: не 64-бітна бібліотека"))
         val machine = (h[18].toInt() and 0xFF) or ((h[19].toInt() and 0xFF) shl 8)
-        if (machine != EM_AARCH64) throw IOException(tr("${f.name}: architecture $machine, AArch64 needed", "${f.name}: архитектура $machine, нужна AArch64"))
+        if (machine != EM_AARCH64) throw IOException(tr("${f.name}: architecture $machine, AArch64 needed", "${f.name}: архітектура $machine, потрібна AArch64"))
     }
 
     private fun sanitize(s: String): String =

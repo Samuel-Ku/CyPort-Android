@@ -14,8 +14,8 @@ configs for pc / pc_launcher, the winGDK options.
 Columns: group, check, size, path.
   group  base  - must be there.
          ep1   - Phantom Liberty: must be there when archive/mac/ep1 exists; without that folder the base game runs.
-         voice - a voice-over pack: at least one per archive folder (content, and ep1 when installed); the others are
-                 the player's choice.
+         voice - a voice-over pack: optional and never a reason to block a start. The launcher accepts any
+                 language present in the folder (the manifest only supplies the reference copy's en and ru).
   check  size  - the size must match (archives, the executable, libraries, caches: a copy cut short or another game
                  version shows here).
          exists - only present (text configs a player may edit).
