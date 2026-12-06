@@ -33,74 +33,102 @@ Experimental. The reference phone is an **OPPO K13 Turbo Pro** (Snapdragon 8s Ge
   on settings, resolution and heat;
 - it works on Qualcomm's own Vulkan driver and on Mesa Turnip drivers installed through the launcher.
 
-The launcher, the game-file check and PSO warm-up were also verified on a **POCO F8 Ultra** (Snapdragon 8 Elite
-Gen 5 / SM8850, Adreno 840, 16 GB RAM, Android 17 / HyperOS 4) with Qualcomm's system driver; the game runs there
-too. See [Adreno 840 / Snapdragon 8 Elite Gen 5](#adreno-840--snapdragon-8-elite-gen-5) for the driver, ray-tracing
-and clock caveats.
+The launcher, the game-file check and a full game run were also verified on a **POCO F8 Ultra** (Snapdragon 8
+Elite Gen 5 / SM8850, Adreno 840, 12 GB RAM, Android 17 / HyperOS 4). The test configuration is a user-installed
+patched `Turnip_Gen8_V39-patched` driver (Mesa 27.0.0-devel) with `TU_DEBUG=sysmem` and LSFG x2: the game held
+**60 FPS for 22 minutes**, GPU busy about 90 %, `thermal status none`, with no `DEVICE_LOST`. See
+[Adreno 840 / Snapdragon 8 Elite Gen 5](#adreno-840--snapdragon-8-elite-gen-5) for the driver/API differences and
+caveats.
 
 Other Snapdragon / Adreno phones may work. Other GPUs (Mali, Xclipse, PowerVR) have not been tried. Expect bugs,
 long first starts while shaders compile, and heat.
 
 ## Adreno 840 / Snapdragon 8 Elite Gen 5
 
-Tested on a **POCO F8 Ultra** (model 25102PCBEG, SM8850, Adreno 840, 16 GB RAM, Android 17 / HyperOS 4). The
-launcher starts, the game-file check accepts the installed voice packs, and PSO warm-up completes. Qualcomm's
-system driver reports **Vulkan 1.4** and driver version **0x6863063**. The runtime needs no Adreno 840-specific
-code path to boot: the GPU is identified from the Vulkan device name (`Adreno (TM) 840` -> model code `0x840`), and
-the generic Adreno paths handle it.
+Tested on a **POCO F8 Ultra** (model 25102PCBEG, SM8850, Adreno 840, 12 GB RAM, Android 17 / HyperOS 4). The
+launcher starts, the game-file check accepts the installed voice packs, and a full run was made:
+
+- driver: **Turnip_Gen8_V39-patched** (Mesa 27.0.0-devel, `TU_DEBUG=sysmem`), Vulkan **1.4.367**, device ID
+  `0x44050a31`;
+- 60 FPS guest frames, LSFG x2 to the 120 Hz panel (37 200 generated frames on 37 691 game frames), GPU busy
+  about 90 %, `thermal status none`, no `DEVICE_LOST` in 22 minutes;
+- Qualcomm's system driver on the same phone reports Vulkan **1.4.295**, **190 device extensions** and the full
+  `VK_KHR_ray_tracing_pipeline`; it was checked with device init and a PSO warm-up pass (the PSO library was empty at that point), not with a long run.
+
+The runtime needs no Adreno 840-specific code path to boot: the GPU is identified from the Vulkan device name
+(`Adreno (TM) 840` -> model code `0x840`), and the generic Adreno paths handle it.
+
+### What is actually new compared with Adreno 830
+
+On paper the 840 is a faster 830, not a new architecture: both are 3 nm A8xx parts with LPDDR5X-5300; the 840 runs
+at 1200 MHz instead of 1100 MHz (3686.4 vs 3379.2 GFLOPS FP32, about +9 %). The bigger difference is the software
+stack:
+
+- **Vulkan 1.4** on the 840 (system 1.4.295, Turnip 1.4.367) against **Vulkan 1.3.284** in the Adreno 830 log.
+- The 840 **system driver exposes 190 extensions; the 830 one 165**, and 25 are absent from the 830 log:
+  `VK_KHR_ray_tracing_pipeline` (the 830 exposes ray query only), `VK_EXT_mesh_shader`,
+  `VK_KHR_cooperative_matrix`, `VK_ARM_data_graph` / `VK_ARM_tensors` / `VK_QCOM_data_graph_model`,
+  `VK_QCOM_tile_shading` / `VK_QCOM_tile_memory_heap`, `VK_QCOM_queue_perf_hint`,
+  `VK_KHR_pipeline_binary` / `VK_EXT_graphics_pipeline_library`,
+  `VK_KHR_present_id2` / `VK_KHR_present_wait2` / `VK_EXT_present_timing`, `VK_KHR_maintenance7`.
+- Turnip on the 840 exposes mesh shaders, `VK_EXT_present_timing`, `VK_KHR_present_id2` / `present_wait2` and
+  maintenance7, but not the Qualcomm tile/AI/RT-pipeline extensions.
+
+Caveat: the 830 log is from a different (older) Qualcomm driver build, so part of the 25-extension gap is driver
+version, not silicon. The full RT pipeline, mesh shader, cooperative matrix, data graph/tensors and tile-shading
+extensions are the ones most likely to be 840-generation capabilities.
 
 ### Driver choice
 
-- **System Qualcomm driver: recommended.** This is the configuration tested on the phone above. It exposes ray
-  queries and Vulkan 1.4.
-- **Mesa Turnip: needs a patched build.** Retail SM8850 phones report the Adreno 840 **v2** chip ID `0x44050A21`;
-  upstream Mesa's freedreno device table only lists `0x44050A31` (and the patch byte is not a wildcard), so an
-  unpatched Turnip refuses the GPU. Use a build with the v2 mapping (Mesa merge request, or `butilly/mesa-turnip`
-  PR #17/#18). Even then, Turnip has known Adreno 8xx problems (ray-tracing hangs, `syncdraw` DEVICE_LOST); keep it
-  for A/B testing rather than daily play.
+- **Tested: patched Turnip.** `Turnip_Gen8_V39-patched` (Mesa 27.0.0-devel) reports device ID `0x44050a31` and
+  runs. Unpatched upstream Mesa lists `0x44050A31` only, while some retail SM8850 units report the v2 ID
+  `0x44050A21`; such a build refuses the GPU. Use a patched build (Mesa MR, or `butilly/mesa-turnip` PR #17/#18)
+  or the system driver.
+- **System Qualcomm driver:** Vulkan 1.4.295, 190 extensions, full RT pipeline; checked here with device init and
+  PSO warm-up. It is the safer choice for RT experiments and exposes the QCOM tile/AI extensions Turnip lacks.
 
 ### Ray tracing: keep it off for now
 
 The runtime requests `VK_KHR_ray_query` from every driver that exposes it (the game's own Ray Tracing setting then
 decides whether it traces). On Adreno 8xx an RT pipeline can link a function whose `functionHandleWithFunction` is
 `0`; the runtime builds the pipeline with that invalid handle and the GPU can be lost (`read-invalid addr=0x0`,
-reported on Adreno 830). The same translated path runs on the 840. Leave Ray Tracing off until the handle check
-lands.
+reported on Adreno 830). The 840 system driver now exposes the full RT pipeline, which makes RT more tempting, but
+the invalid-handle bug is in the port's translation, not in the driver. Leave Ray Tracing off until the handle
+check lands.
 
 ### Memory and clocks
 
-- Leave **Memory for the game = AUTO** on a 16 GB phone. The port caps `recommendedMaxWorkingSetSize` at 3 GiB on
-  purpose: the game sizes its heaps from it, and Adreno's maximum single allocation is 1 GiB. Forcing 8 / 6 / 4 GB
-  turns on the game's low-memory mode and lowers texture quality; it is a small-RAM workaround, not an upgrade.
-- **GPU Turbo** uses KGSL ioctls on `/dev/kgsl-3d0`. On SM8850 the GPU DVFS is GMU-managed; the devfreq sysfs
-  interface lacks `governor` / `min_freq` / `max_freq` (KonaBess's SM8850 support uses
-  `/sys/class/kgsl/kgsl-3d0/max_gpuclk` + `pwrscale=0` instead). Whether the ioctl power constraint holds the
-  maximum clock on this SoC is not verified: compare with Turbo off and read the `CYP_TURBO` lines in the log. If it
-  does not hold, use the vendor game mode / performance profile.
+- Leave **Memory for the game = AUTO** on the 12 GB phone: the log shows 11 083 MiB, the game's low-memory mode
+  off and the Metal working set at 3 GiB. The 3 GiB cap is deliberate: the game sizes its heaps from it, and
+  Adreno's maximum single allocation is 1 GiB. Forcing 8 / 6 / 4 GB turns on low-memory mode and lowers texture
+  quality; it is a small-RAM workaround, not an upgrade.
+- **GPU Turbo worked on this phone:** the log shows `MAX CLOCK: KGSL context 85` and `GPU turbo: max clock`
+  (PWR_MAX power constraint refreshed every 40 ms). The GPU clock itself is not readable on this firmware
+  (`GPU clock n/a`), so compare FPS with Turbo off if in doubt.
 
 ### Settings that work well on this class of phone
 
-- Render resolution 1080p (720p for more headroom), FSR 3 Quality.
-- A 30 or 40 FPS limit; frame generation only if the frame budget is known.
-- Ray tracing off; GPU Turbo off unless the log shows it works; ADPF on; big cores for game threads.
+- The tested run used 1280x720 render resolution and LSFG x2: 60 FPS guest frames, 120 Hz panel, GPU about 90 %.
+- 1080p for sharper output (720p for more headroom), FSR 3 Quality, a 60 FPS limit with LSFG x2 if the panel
+  supports 120 Hz.
+- Ray tracing off; GPU Turbo max-clock; ADPF on; big cores for game threads.
 - PSO warm-up on; shader pre-translation (0.1.293+) once, about 850 MB of cache.
 - `TU_DEBUG` flags (`sysmem`, `nolrz`, `syncdraw`, `nocb`) apply to Turnip runs only; the system driver ignores
   them.
 
 ### What could be improved (research; not implemented here)
 
-1. **Turnip A840 v2.** Ship or document a patched Turnip that maps `0x44050A21` to A840, or have the launcher detect
-   that Turnip refused the GPU and say so, instead of a generic start failure. Rewriting `deviceID` in the Vulkan
-   hook to `0x44050A31` would work around it but hides the real chip; a patched driver is cleaner.
+1. **Turnip A840 v2 detection.** A patched Turnip works, but an unpatched one refuses the GPU. The launcher should
+   detect that and say so instead of a generic start failure.
 2. **RT handle guard.** Check every linked-function handle before creating an RT pipeline; if one is `0`, skip that
    pipeline, log it, and hide/disable the game's Ray Tracing setting rather than losing the device.
-3. **Adreno 840 profile.** Default to the system driver, Ray Tracing off, Auto memory, a 30/40 FPS limit, PSO
-   warm-up and Turbo off, with the reason shown in the launcher.
-4. **SM8850 Turbo fallback.** If the KGSL power-constraint ioctl fails, try `max_gpuclk` + `pwrscale=0` (the path
-   KonaBess uses) and restore it on exit.
-5. **DEVICE_LOST workarounds.** The Adreno 830 guards (args-ring delay, private-buffer host mapping, breadcrumbs)
-   are gated on model code `0x830`. Do not enable them on `0x840` without a log that shows the same fault; a 840
-   crash log is the missing piece.
+3. **Use the 840 presentation and pipeline extensions.** `VK_KHR_present_id2` / `present_wait2` /
+   `VK_EXT_present_timing` could tighten LSFG pacing (223 generated frames were left out in the test run), and
+   `VK_KHR_pipeline_binary` / `VK_EXT_graphics_pipeline_library` could cut shader-compile stutter.
+4. **Tile memory control.** `VK_QCOM_tile_shading` / `VK_QCOM_tile_memory_heap` are exposed by the system driver
+   (not Turnip); they could give the Metal->Vulkan layer explicit GMEM/tile control for render passes.
+5. **A840 profile.** A launcher profile with the tested driver, 720p/1080p, LSFG x2, RT off, Turbo max-clock, Auto
+   memory and PSO warm-up, with the reasons shown in the UI.
 6. **Logging.** Print the raw Vulkan `deviceID` and the A840 v2/v3 variant in the device banner, so Turnip and
    system-driver reports are unambiguous.
 
@@ -118,7 +146,8 @@ lands.
   - **LSFG** (Lossless Scaling frame generation), using the shaders from *your own* `Lossless.dll`;
   - while any of them runs, the app asks the display for its fastest refresh rate.
 - Custom Vulkan drivers: install Mesa Turnip or Qualcomm driver packages (adrenotools `.zip`) from the launcher. On
-  SM8850 / Adreno 840, Turnip needs the A840 v2 chip-ID patch; see the Adreno 840 section.
+  SM8850 / Adreno 840, an unpatched Turnip can refuse the v2 chip ID; a patched build works (see the Adreno 840
+  section).
 - Optional ray tracing through Vulkan ray query, on drivers that expose it (experimental; keep it off on Adreno 8xx
   for now, see the Adreno 840 section).
 - In-game overlay: HUD (FPS, temperatures, CPU / GPU / RAM load), per-group graphics presets, upscaler, frame
@@ -133,8 +162,8 @@ lands.
 
 - Android 12 or newer (API 31+), 64-bit ARM (arm64-v8a).
 - A Snapdragon SoC with an Adreno GPU. This is the only tested hardware.
-- RAM: 12 GB (OPPO K13 Turbo Pro) and 16 GB (POCO F8 Ultra) are the tested sizes. The launcher can tell the game that
-  the phone has less (SYSTEM tab, "Memory for the game"), in case the system closes it for lack of memory.
+- RAM: 12 GB is the tested size (OPPO K13 Turbo Pro and POCO F8 Ultra). The launcher can tell the game that the
+  phone has less (SYSTEM tab, "Memory for the game"), in case the system closes it for lack of memory.
 - Free storage for the installed game, plus room for the shader cache.
 
 **Game files** (yours)
