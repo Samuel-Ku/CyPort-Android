@@ -13,8 +13,19 @@
 // Entry points come from a run-time loaded libvulkan (vk_dispatch.hpp), not from -lvulkan.
 #define VK_NO_PROTOTYPES
 #include <vulkan/vulkan.h>
+#include "vulkan_present_timing_ext.h"
 
 #include "vk_dispatch.hpp"
+
+namespace cyport::gfx::vk {
+using present_ext::PFN_vkWaitForPresent2KHR;
+using present_ext::PFN_vkGetSwapchainTimingPropertiesEXT;
+using present_ext::PFN_vkGetPastPresentationTimingEXT;
+using present_ext::VkPhysicalDevicePresentId2FeaturesKHR;
+using present_ext::VkPhysicalDevicePresentWait2FeaturesKHR;
+using present_ext::VkPhysicalDevicePresentTimingFeaturesEXT;
+using present_ext::VkSwapchainTimingPropertiesEXT;
+}  // namespace cyport::gfx::vk
 
 struct ANativeWindow;
 
@@ -102,6 +113,7 @@ public:
         bool tile_memory_heap = false;
         bool ray_query = false;
         bool ray_tracing_pipeline = false;
+        bool present_timing_enabled = false;
         std::string driver_name;
         std::string device_name;
         uint32_t device_id = 0;
@@ -133,6 +145,11 @@ public:
     // whether the device really got them.
     void set_ray_query_requested(bool on) { ray_query_requested_ = on; }
     bool supports_ray_query() const { return has_ray_query_; }
+    // VK_KHR_present_id2 / present_wait2 / VK_EXT_present_timing (experimental, default off): the device is created
+    // with them and the swapchain's timing properties are logged; the pacer does not use them yet.
+    void set_present_timing_requested(bool on) { present_timing_requested_ = on; }
+    bool present_timing_requested() const { return present_timing_requested_; }
+    bool present_timing_enabled() const { return has_present_timing_; }
     // minAccelerationStructureScratchOffsetAlignment of the device (1 when ray queries are off).
     uint32_t accel_scratch_alignment() const { return accel_scratch_align_; }
     // Caller holds queue_mutex() (and has checked that `image_idx` belongs to the current swapchain).
@@ -493,6 +510,14 @@ private:
     PFN_vkCmdWriteBufferMarkerAMD write_buffer_marker_ = nullptr;
     bool ray_query_requested_ = false;
     bool has_ray_query_ = false;
+    bool present_timing_requested_ = false;
+    bool has_present_id2_ = false;
+    bool has_present_wait2_ = false;
+    bool has_present_timing_ = false;
+    PFN_vkWaitForPresent2KHR wait_for_present2_ = nullptr;
+    PFN_vkGetSwapchainTimingPropertiesEXT get_swapchain_timing_ = nullptr;
+    PFN_vkGetPastPresentationTimingEXT get_past_presentation_timing_ = nullptr;
+    uint64_t pt_present_id_ = 0;
     uint32_t accel_scratch_align_ = 1;
     bool driver_is_turnip_ = false;
     VkShaderStageFlags wave64_pinned_stages_ = 0;

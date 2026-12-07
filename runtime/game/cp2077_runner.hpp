@@ -37,6 +37,9 @@ struct RunnerConfig {
     // Launcher switch (Debug tab): forensic GPU breadcrumbs for DEVICE_LOST hunting, every run while it is on
     // (MetalDebugOptions::gpu_breadcrumbs). It replaced the marker file cyport_gpu_breadcrumbs.
     bool gpu_breadcrumbs = false;
+    // Launcher Debug switch (experimental, default off): create the device with VK_KHR_present_id2 / present_wait2 /
+    // VK_EXT_present_timing and log the swapchain's timing properties. Presents are unchanged in this step.
+    bool present_timing = false;
 
     // Custom Vulkan driver (launcher "Drivers" section). Empty driver_lib = system driver.
     std::string vk_driver_dir;

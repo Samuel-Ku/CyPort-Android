@@ -1,4 +1,5 @@
 #include "vk_context.hpp"
+#include "vulkan_present_timing_ext.h"
 
 #ifdef __ANDROID__
 #include <android/native_window.h>
@@ -436,6 +437,22 @@ bool VkContext::init(ANativeWindow* window, uint32_t width, uint32_t height, con
         *query_tail = &icc_feat;
         query_tail = &icc_feat.pNext;
     }
+    // Presentation timing (experimental, launcher "Present timing" in Debug): VK_KHR_present_id2, present_wait2 and
+    // VK_EXT_present_timing. The NDK header is Vulkan 1.3, so the types come from vulkan_present_timing_ext.h. The
+    // feature structs are queried only when asked for; enabling them does not change the present call yet, it only
+    // makes the swapchain's timing properties readable and proves the path on a driver.
+    const bool pid2_ext = avail_set.count("VK_KHR_present_id2") != 0;
+    const bool pwait2_ext = avail_set.count("VK_KHR_present_wait2") != 0;
+    const bool ptiming_ext = avail_set.count("VK_EXT_present_timing") != 0;
+    VkPhysicalDevicePresentId2FeaturesKHR pid2_feat{present_ext::kPhysicalDevicePresentId2Features};
+    VkPhysicalDevicePresentWait2FeaturesKHR pwait2_feat{present_ext::kPhysicalDevicePresentWait2Features};
+    VkPhysicalDevicePresentTimingFeaturesEXT ptiming_feat{present_ext::kPhysicalDevicePresentTimingFeatures};
+    if (present_timing_requested_ && pid2_ext && pwait2_ext && ptiming_ext) {
+        pid2_feat.pNext = &pwait2_feat;
+        pwait2_feat.pNext = &ptiming_feat;
+        *query_tail = &pid2_feat;
+        query_tail = &ptiming_feat.pNext;
+    }
     // Ray tracing (docs/raytracing.md): ray queries over acceleration structures. VK_KHR_deferred_host_operations
     // is a dependency of VK_KHR_acceleration_structure and has to be enabled with it.
     const bool rt_ext = avail_set.count(VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME) != 0 &&
@@ -454,6 +471,12 @@ bool VkContext::init(ANativeWindow* window, uint32_t width, uint32_t height, con
     vkGetPhysicalDeviceFeatures2(physical_device_, &feat2);
 
     has_dynamic_rendering_ = (vk13.dynamicRendering == VK_TRUE);
+    CYP_LOGI(kTag, "Present timing: extensions id2=%u wait2=%u timing=%u | features id2=%u wait2=%u timing=%u "
+             "(absolute=%u relative=%u) | requested=%u",
+             pid2_ext ? 1u : 0u, pwait2_ext ? 1u : 0u, ptiming_ext ? 1u : 0u,
+             pid2_feat.presentId2 ? 1u : 0u, pwait2_feat.presentWait2 ? 1u : 0u,
+             ptiming_feat.presentTiming ? 1u : 0u, ptiming_feat.presentAtAbsoluteTime ? 1u : 0u,
+             ptiming_feat.presentAtRelativeTime ? 1u : 0u, present_timing_requested_ ? 1u : 0u);
     has_bda_ = (vk12.bufferDeviceAddress == VK_TRUE);
 
     {
@@ -720,6 +743,26 @@ bool VkContext::init(ANativeWindow* window, uint32_t width, uint32_t height, con
              avail_set.count("VK_KHR_ray_tracing_position_fetch") ? 1u : 0u,
              rt_ext ? as_feat.accelerationStructure : 0u, rt_ext ? rq_feat.rayQuery : 0u,
              ray_query_requested_ ? 1u : 0u, has_ray_query_ ? 1u : 0u);
+    // Presentation timing: enabled only when all three extensions and features are there and the launcher asked
+    // for the experiment. The present call stays unchanged in this step; the property query below proves the path.
+    VkPhysicalDevicePresentId2FeaturesKHR en_pid2{present_ext::kPhysicalDevicePresentId2Features};
+    VkPhysicalDevicePresentWait2FeaturesKHR en_pwait2{present_ext::kPhysicalDevicePresentWait2Features};
+    VkPhysicalDevicePresentTimingFeaturesEXT en_ptiming{present_ext::kPhysicalDevicePresentTimingFeatures};
+    if (present_timing_requested_ && pid2_feat.presentId2 && pwait2_feat.presentWait2 && ptiming_feat.presentTiming) {
+        en_pid2.presentId2 = VK_TRUE;
+        en_pwait2.presentWait2 = VK_TRUE;
+        en_ptiming.presentTiming = VK_TRUE;
+        en_pid2.pNext = &en_pwait2;
+        en_pwait2.pNext = &en_ptiming;
+        *enable_tail = &en_pid2;
+        enable_tail = &en_ptiming.pNext;
+        dev_exts.push_back("VK_KHR_present_id2");
+        dev_exts.push_back("VK_KHR_present_wait2");
+        dev_exts.push_back("VK_EXT_present_timing");
+        has_present_id2_ = true;
+        has_present_wait2_ = true;
+        has_present_timing_ = true;
+    }
     enable_feat2.pNext = &en12;
 
     float q_prio = 1.0f;
@@ -744,6 +787,23 @@ bool VkContext::init(ANativeWindow* window, uint32_t width, uint32_t height, con
     // One device per process (the game's), so the global pointers may belong to it.
     load_vulkan_device_functions(device_);
     vkGetDeviceQueue(device_, graphics_qf_, 0, &graphics_queue_);
+    if (has_present_timing_) {
+        wait_for_present2_ = reinterpret_cast<PFN_vkWaitForPresent2KHR>(
+            vkGetDeviceProcAddr(device_, "vkWaitForPresent2KHR"));
+        get_swapchain_timing_ = reinterpret_cast<PFN_vkGetSwapchainTimingPropertiesEXT>(
+            vkGetDeviceProcAddr(device_, "vkGetSwapchainTimingPropertiesEXT"));
+        get_past_presentation_timing_ = reinterpret_cast<PFN_vkGetPastPresentationTimingEXT>(
+            vkGetDeviceProcAddr(device_, "vkGetPastPresentationTimingEXT"));
+        if (!get_swapchain_timing_ || !get_past_presentation_timing_) {
+            CYP_LOGW(kTag, "Present timing: entry points missing (getSwapchainTiming=%u getPastTiming=%u); off",
+                     get_swapchain_timing_ ? 1u : 0u, get_past_presentation_timing_ ? 1u : 0u);
+            has_present_timing_ = false;
+            has_present_id2_ = false;
+            has_present_wait2_ = false;
+        }
+    }
+    CYP_LOGI(kTag, "Present timing: %s", has_present_timing_ ? "enabled (properties read, presents unchanged)"
+                                                             : "off");
     if (has_display_timing_) {
         get_refresh_cycle_ = reinterpret_cast<PFN_vkGetRefreshCycleDurationGOOGLE>(
             vkGetDeviceProcAddr(device_, "vkGetRefreshCycleDurationGOOGLE"));
@@ -825,6 +885,7 @@ bool VkContext::init(ANativeWindow* window, uint32_t width, uint32_t height, con
         }
     }
     caps_.model_code = device::gpu_model_code();
+    caps_.present_timing_enabled = has_present_timing_;
     return true;
 }
 
@@ -1002,6 +1063,24 @@ bool VkContext::create_swapchain(ANativeWindow* /*window*/, uint32_t width, uint
              swci.compositeAlpha == VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR ? "OPAQUE" : "INHERIT",
              static_cast<unsigned>(caps.supportedCompositeAlpha), swapchain_readable_ ? 1 : 0,
              replacing ? ", replaces the previous swapchain (oldSwapchain)" : "");
+
+    if (has_present_timing_ && get_swapchain_timing_) {
+        VkSwapchainTimingPropertiesEXT tp{present_ext::kSwapchainTimingProperties};
+        uint64_t counter = 0;
+        const VkResult tr = get_swapchain_timing_(device_, swapchain_, &tp, &counter);
+        if (tr == VK_SUCCESS) {
+            if (tp.refreshDuration > 0) {
+                refresh_cycle_ns_.store(static_cast<int64_t>(tp.refreshDuration), std::memory_order_relaxed);
+            }
+            CYP_LOGI(kTag, "Present timing: swapchain refreshDuration=%llu ns refreshInterval=%llu ns (counter=%llu)",
+                     static_cast<unsigned long long>(tp.refreshDuration),
+                     static_cast<unsigned long long>(tp.refreshInterval),
+                     static_cast<unsigned long long>(counter));
+        } else {
+            CYP_LOGW(kTag, "Present timing: vkGetSwapchainTimingPropertiesEXT failed: %s (%d)",
+                     result_name(tr), static_cast<int>(tr));
+        }
+    }
 
     // Any failure from here on leaves no swapchain (destroy_swapchain): a half-made one would hand out images
     // without views.
