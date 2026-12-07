@@ -29,6 +29,7 @@ object LogStorage {
     const val KEY_TU_DEBUG_EXTRA = "tu_debug_extra"   // free-form extra TU_DEBUG flags
     const val KEY_TU_AUTOTUNE = "tu_autotune_algo"    // TU_AUTOTUNE_ALGO value, "" = driver default
     const val KEY_IR3_DEBUG = "ir3_shader_debug"      // IR3_SHADER_DEBUG value, "" = unset
+    const val KEY_PROFILE_VERSION = "profile_version" // Adreno 840 profile applied once on a clean install
 
     const val DEFAULT_GAME_ROOT = "/sdcard/cyport-android/game"
 

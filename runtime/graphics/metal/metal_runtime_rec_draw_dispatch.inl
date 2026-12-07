@@ -406,6 +406,13 @@ bool cenc_dispatch_prologue_locked(CypMTLComputeCommandEncoder* enc, VkPipeline 
     }
     // A ray tracing pipeline also reads the set of top-level structures; with none built there is nothing to trace
     // and the dispatch is dropped (reported once).
+    if (enc->active_pso->rt_linked && rt_guard_active()) {
+        static std::atomic<bool> logged{false};
+        if (!logged.exchange(true)) {
+            CYP_LOGW(kTag, "RT guard: dropping ray-tracing dispatches after an invalid function handle");
+        }
+        return false;
+    }
     if (enc->active_pso->rt_linked && !rt::bind_top_level_locked(cmd)) return false;
     // Metal serial compute encoders see all prior writes (transfers, render passes, earlier dispatches).
     // When the previous command of this VkCommandBuffer is a dispatch (its post-dispatch barrier is still pending,

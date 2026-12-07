@@ -99,6 +99,7 @@ class MainActivity : Activity() {
     private var abFlags = 0  // CyPortJni.AB_*: old code paths for A/B runs (debug mode only)
     /** Memory the game is told the machine has, MiB; 0 = the device's real RAM. */
     private var gameRamMb = 0
+    private var profileApplied = false
 
     // Values the in-game panel changes too (a file both processes read; reloaded on every resume).
     private var live = LiveSettings()
@@ -184,6 +185,13 @@ class MainActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
+        if (profileApplied) {
+            profileApplied = false
+            Toast.makeText(this, tr(
+                "Adreno 840 profile applied: 720p, LSFG x2, 60 fps, Turbo max, Auto memory, PSO warm-up.",
+                "Профіль Adreno 840 застосовано: 720p, LSFG x2, 60 fps, Turbo max, Auto, PSO warm-up."),
+                Toast.LENGTH_LONG).show()
+        }
         // The in-game panel may have changed these while the launcher was in the background.
         live = LiveSettings.load(this)
         liveSync.forEach { it() }
@@ -231,6 +239,41 @@ class MainActivity : Activity() {
         // behaving exactly as before (its diagnostics, flags and run limit stay applied); a fresh one starts clean.
         debugMode = if (p.contains(LogStorage.KEY_DEBUG_MODE)) p.getBoolean(LogStorage.KEY_DEBUG_MODE, false)
         else p.contains(LogStorage.KEY_PERF_DIAG) || p.contains(LogStorage.KEY_TU_DEBUG)
+        applyA840ProfileIfNeeded(p)
+    }
+
+    /**
+     * One-time Adreno 840 profile for a clean install (SM8850 / Snapdragon 8 Elite Gen 5): 720p, LSFG x2, 60 fps,
+     * Turbo max-clock, Auto memory, PSO warm-up, the patched Turnip if one is installed, otherwise the system driver.
+     * It never overwrites settings a player already saved and never installs a driver.
+     */
+    private fun applyA840ProfileIfNeeded(p: android.content.SharedPreferences) {
+        if (p.contains(LogStorage.KEY_PROFILE_VERSION) || p.contains(LogStorage.KEY_RENDER_HEIGHT)) return
+        if (!SocNames.model.startsWith("SM8850", ignoreCase = true)) return
+        val patched = DriverStore.list(this).firstOrNull { d ->
+            d.isMesa && (d.name.contains("patched", true) || d.description.contains("patched", true) ||
+                d.name.contains("v39", true) || d.description.contains("v39", true))
+        }
+        renderHeight = 720
+        psoWarmup = true
+        gameRamMb = 0
+        driverId = patched?.id ?: DriverStore.SYSTEM_ID
+        live.fpsLimit = 60
+        live.frameGen = 2
+        live.gpuTurbo = LiveSettings.TURBO_MAX_CLOCK
+        live.adpf = LiveSettings.ADPF_ON
+        live.lowLatency = false
+        live.unlockRefresh = false
+        live.cpuMask = 0L
+        live.save(this)
+        p.edit()
+            .putInt(LogStorage.KEY_RENDER_HEIGHT, 720)
+            .putString(LogStorage.KEY_VK_DRIVER, driverId)
+            .putBoolean(LogStorage.KEY_PSO_WARMUP, true)
+            .putInt(LogStorage.KEY_GAME_RAM_MB, 0)
+            .putInt(LogStorage.KEY_PROFILE_VERSION, 1)
+            .apply()
+        profileApplied = true
     }
 
     /** Back to the built-in layout for one scheme of on-screen controls (the editor itself lives in the game). */

@@ -48,6 +48,7 @@
 #include "../frameworks/frameworks_core.hpp"
 #include "../frameworks/frameworks_ext.hpp"
 #include "../graphics/metal/metal_api.hpp"
+#include "../graphics/metal/metal_rt_guard.hpp"
 #include "../graphics/metal/metal_shaders.hpp"
 #include "../graphics/framegen/lsfg_host.hpp"
 #include "../graphics/vulkan/gpu_turbo.hpp"
@@ -2265,6 +2266,48 @@ bool run_game(loader::LoadedImage* main_img, const std::string& exe_path, const 
 
 }  // namespace
 
+namespace {
+
+// One machine-readable snapshot of the Vulkan driver the run got: the launcher reads it for feature gating, and the
+// log gets the same text on one line. Written before the game starts, overwritten on every start.
+void write_gpu_caps(const RunnerConfig& cfg, const gfx::vk::VkContext& vk) {
+    const auto& c = vk.caps();
+    const auto b = [](bool v) { return v ? "1" : "0"; };
+    char id[16], api[24], model[16];
+    std::snprintf(id, sizeof(id), "0x%08x", c.device_id);
+    std::snprintf(api, sizeof(api), "%u.%u.%u", VK_VERSION_MAJOR(c.api_version), VK_VERSION_MINOR(c.api_version),
+                  VK_VERSION_PATCH(c.api_version));
+    std::snprintf(model, sizeof(model), "0x%x", c.model_code);
+    std::string text;
+    const auto add = [&](const char* k, const std::string& v) { text += k; text += '='; text += v; text += '\n'; };
+    add("driver", c.system_driver ? "system" : (c.turnip ? "turnip" : "custom"));
+    add("driver_name", c.driver_name);
+    add("device", c.device_name);
+    add("device_id", id);
+    add("api", api);
+    add("model", model);
+    add("system", b(c.system_driver));
+    add("turnip", b(c.turnip));
+    add("present_id2", b(c.present_id2));
+    add("present_wait2", b(c.present_wait2));
+    add("present_timing", b(c.present_timing));
+    add("pipeline_binary", b(c.pipeline_binary));
+    add("tile_shading", b(c.tile_shading));
+    add("tile_memory_heap", b(c.tile_memory_heap));
+    add("ray_query", b(c.ray_query));
+    add("ray_tracing_pipeline", b(c.ray_tracing_pipeline));
+    const std::string path = cfg.data_dir + "/gpu_caps.txt";
+    if (FILE* f = std::fopen(path.c_str(), "w")) {
+        std::fwrite(text.data(), 1, text.size(), f);
+        std::fclose(f);
+    }
+    std::string one = text;
+    for (char& ch : one) if (ch == '\n') ch = ' ';
+    CYP_LOGI("CYP_GPU", "capabilities: %s", one.c_str());
+}
+
+}  // namespace
+
 int run_cp2077(const RunnerConfig& cfg) {
     const std::string log_dir = start_logging(cfg);
     const GamePaths paths = prepare_process(cfg);
@@ -2294,7 +2337,21 @@ int run_cp2077(const RunnerConfig& cfg) {
     };
     auto world = std::make_unique<GameWorld>();
     gfx::vk::VkContext& vk_ctx = world->vk_ctx;
-    if (!init_vulkan(cfg, markers, vk_driver, vk_ctx)) return 1;
+    if (!init_vulkan(cfg, markers, vk_driver, vk_ctx)) {
+        // The launcher reads this to tell a custom-driver failure (usually the Adreno 840 v2 chip ID a Turnip build
+        // does not know) from any other startup failure.
+        const std::string path = cfg.data_dir + "/gpu_error.txt";
+        if (FILE* f = std::fopen(path.c_str(), "w")) {
+            std::fprintf(f, "init_vulkan_failed\ncustom=%d\ndriver=%s\n",
+                         vk_driver.driver_lib.empty() ? 0 : 1, vk_driver.driver_lib.c_str());
+            std::fclose(f);
+        }
+        CYP_LOGE(kTag, "Vulkan init failed (custom driver: %s); the launcher will offer the system driver",
+                 vk_driver.driver_lib.empty() ? "no" : vk_driver.driver_lib.c_str());
+        return 1;
+    }
+    write_gpu_caps(cfg, vk_ctx);
+    gfx::metal::set_rt_guard_report_path((cfg.data_dir + "/rt_guard.txt").c_str());
 
     TrampolinePool& trampolines = world->trampolines;
     loader::SymbolResolver& resolver = world->resolver;

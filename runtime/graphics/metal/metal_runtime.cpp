@@ -1,5 +1,7 @@
 #include "metal_api.hpp"
 #include "metal_shaders.hpp"
+#include "metal_rt_guard.hpp"
+#include "../../game/cp2077_cvars.hpp"
 
 #include <algorithm>
 #include <array>
