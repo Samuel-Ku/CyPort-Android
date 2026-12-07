@@ -49,6 +49,9 @@ object CyPortJni {
         abFlags: Int,
         // Forensic GPU breadcrumbs for DEVICE_LOST hunting, every run (Debug tab switch; slower).
         gpuBreadcrumbs: Boolean,
+        // Experimental present timing (Debug tab switch, default off): VK_KHR_present_id2 / present_wait2 /
+        // VK_EXT_present_timing; the runtime logs the swapchain timing properties.
+        presentTiming: Boolean,
     ): Int
 
     /**

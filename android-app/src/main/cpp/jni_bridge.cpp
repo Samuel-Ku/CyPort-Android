@@ -60,7 +60,8 @@ Java_com_cyport_android_CyPortJni_nativeRunGame(
     jboolean fg_performance,
     jfloat display_hz,
     jint ab_flags,
-    jboolean gpu_breadcrumbs) {
+    jboolean gpu_breadcrumbs,
+    jboolean present_timing) {
     ANativeWindow* window = surface ? ANativeWindow_fromSurface(env, surface) : nullptr;
 
     cyport::game::RunnerConfig cfg;
@@ -87,6 +88,7 @@ Java_com_cyport_android_CyPortJni_nativeRunGame(
     cfg.pso_warmup = (pso_warmup == JNI_TRUE);
     cfg.perf_diagnostics = (perf_diagnostics == JNI_TRUE);
     cfg.gpu_breadcrumbs = (gpu_breadcrumbs == JNI_TRUE);
+    cfg.present_timing = (present_timing == JNI_TRUE);
     cfg.lsfg_dll = jstring_to_std(env, lsfg_dll);
     cfg.frame_gen = (frame_gen == 2 || frame_gen == 3) ? static_cast<uint32_t>(frame_gen) : 0;
     cfg.fg_flow_percent = fg_flow_percent >= 25 && fg_flow_percent <= 100 ? static_cast<uint32_t>(fg_flow_percent) : 50;

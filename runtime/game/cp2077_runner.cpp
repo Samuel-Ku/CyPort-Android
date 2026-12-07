@@ -2048,6 +2048,7 @@ bool init_vulkan(const RunnerConfig& cfg, const MarkerSettings& m, const gfx::vk
     // Two or three presents per game frame, each image held until the display took it.
     if (gfx::framegen::armed()) vk_ctx.set_extra_swapchain_images(2);
     vk_ctx.set_ray_query_requested(ray_query_requested);
+    vk_ctx.set_present_timing_requested(cfg.present_timing);
     vk_ctx.set_prerotate(m.prerotate);
     vk_ctx.set_present_unlocked(gfx::metal::present_unlocked_requested());  // in-game setting, sent before the start
     // docs/runtime-audit.md M1/M3: buffers and images in the GPU allocator's blocks (A/B bit: own allocations + P10).
@@ -2296,6 +2297,7 @@ void write_gpu_caps(const RunnerConfig& cfg, const gfx::vk::VkContext& vk) {
     add("tile_memory_heap", b(c.tile_memory_heap));
     add("ray_query", b(c.ray_query));
     add("ray_tracing_pipeline", b(c.ray_tracing_pipeline));
+    add("present_timing_enabled", b(c.present_timing_enabled));
     const std::string path = cfg.data_dir + "/gpu_caps.txt";
     if (FILE* f = std::fopen(path.c_str(), "w")) {
         std::fwrite(text.data(), 1, text.size(), f);

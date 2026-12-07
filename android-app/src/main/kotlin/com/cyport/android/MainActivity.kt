@@ -94,6 +94,7 @@ class MainActivity : Activity() {
     private var debugLog = false
     private var shaderDebug = false
     private var gpuBreadcrumbs = false
+    private var presentTiming = false
     private var perfDiag = true
     private var psoWarmup = true
     private var abFlags = 0  // CyPortJni.AB_*: old code paths for A/B runs (debug mode only)
@@ -228,6 +229,7 @@ class MainActivity : Activity() {
         shaderDebug = p.getBoolean(LogStorage.KEY_SHADER_DEBUG, false)
         perfDiag = p.getBoolean(LogStorage.KEY_PERF_DIAG, true)
         gpuBreadcrumbs = p.getBoolean(LogStorage.KEY_GPU_BREADCRUMBS, false)
+        presentTiming = p.getBoolean(LogStorage.KEY_PRESENT_TIMING, false)
         psoWarmup = p.getBoolean(LogStorage.KEY_PSO_WARMUP, true)
         abFlags = p.getInt(LogStorage.KEY_AB_FLAGS, 0).let { f ->
             // A CPU count above this phone's cores (settings carried over from another phone) falls back to "System".
@@ -301,6 +303,7 @@ class MainActivity : Activity() {
             .putString(LogStorage.KEY_VK_DRIVER, driverId)
             .putBoolean(LogStorage.KEY_PERF_DIAG, perfDiag)
             .putBoolean(LogStorage.KEY_GPU_BREADCRUMBS, gpuBreadcrumbs)
+            .putBoolean(LogStorage.KEY_PRESENT_TIMING, presentTiming)
             .putBoolean(LogStorage.KEY_PSO_WARMUP, psoWarmup)
             .putInt(LogStorage.KEY_AB_FLAGS, abFlags)
             .putInt(LogStorage.KEY_GAME_RAM_MB, gameRamMb)
@@ -1338,6 +1341,15 @@ class MainActivity : Activity() {
             gpuBreadcrumbs) {
             gpuBreadcrumbs = it; savePrefs(); refreshStatus()
         }.first)
+        diag.addView(ui.toggle(tr("Present timing (experimental)", "Present timing (експеримент)"),
+            tr("Create the device with VK_KHR_present_id2 / present_wait2 / VK_EXT_present_timing and log the " +
+                "swapchain timing properties. Presents are unchanged in this step; drivers without the extensions " +
+                "stay off. A/B it before enabling by default.",
+                "Створити пристрій з VK_KHR_present_id2 / present_wait2 / VK_EXT_present_timing і залогувати " +
+                "властивості таймінгу swapchain. Present-виклик у цьому кроці не змінюється; драйвери без розширень " +
+                "лишаються вимкненими. Спершу A/B, потім вмикати за замовчуванням."), presentTiming) {
+            presentTiming = it; savePrefs(); refreshStatus()
+        }.first)
         debugBody.addView(diag, ui.panelLp())
 
         val tu = ui.panel(Cyber.YELLOW)
@@ -1831,6 +1843,7 @@ class MainActivity : Activity() {
             putExtra(GameActivity.EXTRA_PSO_WARMUP, psoWarmup)
             putExtra(GameActivity.EXTRA_PERF_DIAG, dbg && perfDiag)
             putExtra(GameActivity.EXTRA_GPU_BREADCRUMBS, dbg && gpuBreadcrumbs)
+            putExtra(GameActivity.EXTRA_PRESENT_TIMING, dbg && presentTiming)
             putExtra(GameActivity.EXTRA_AB_FLAGS, if (dbg) abFlags else 0)
             putExtra(GameActivity.EXTRA_LSFG_DLL, lsfgDll().takeIf { it.exists() }?.absolutePath ?: "")
             putExtra(GameActivity.EXTRA_GAME_RAM_MB, gameRamMb)

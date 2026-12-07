@@ -65,6 +65,7 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
         const val EXTRA_PSO_WARMUP = "pso_warmup"
         const val EXTRA_PERF_DIAG = "perf_diagnostics"
         const val EXTRA_GPU_BREADCRUMBS = "gpu_breadcrumbs"
+        const val EXTRA_PRESENT_TIMING = "present_timing"   // experimental: VK_KHR_present_id2 / present_wait2 / EXT_present_timing
         const val EXTRA_AB_FLAGS = "ab_flags"
         const val EXTRA_LSFG_DLL = "lsfg_dll"                 // path of the player's Lossless.dll, "" = no frame gen
         const val EXTRA_GAME_RAM_MB = "game_ram_mb"           // memory the game is told the machine has; 0 = real
@@ -1009,6 +1010,7 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
         val gpuTurbo = intent.getIntExtra(EXTRA_GPU_TURBO, LiveSettings.TURBO_OFF)
         val psoWarmup = intent.getBooleanExtra(EXTRA_PSO_WARMUP, true)
         val gpuBreadcrumbs = !psoWarmupOnly && intent.getBooleanExtra(EXTRA_GPU_BREADCRUMBS, false)
+        val presentTiming = !psoWarmupOnly && intent.getBooleanExtra(EXTRA_PRESENT_TIMING, false)
         val lsfgDll = if (psoWarmupOnly) "" else intent.getStringExtra(EXTRA_LSFG_DLL) ?: ""
         val displayHz = (display?.refreshRate ?: 60f).let { if (it >= 24f && it <= 480f) it else 60f }
         sentDisplayHz = displayHz  // the start value goes through nativeRunGame; changes through checkDisplayRate
@@ -1056,6 +1058,7 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
                 displayHz,
                 abFlags,
                 gpuBreadcrumbs,
+                presentTiming,
             )
             // The runtime is gone once nativeRunGame returned (it saved the pipeline cache and flushed the log
             // itself): nothing native may be called from here on.
