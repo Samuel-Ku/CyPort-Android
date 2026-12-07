@@ -25,7 +25,7 @@ from pathlib import Path
 
 PKG_DEFAULT = "com.cyport.android.test"
 GAME_DEFAULT = "/sdcard/Download/games/CP2077"
-PUMPING = re.compile(r"Frame pacing 10\.0s: frames=(\d+) \(([\d.]+) fps[^|]*\| GPU busy (\d+)%")
+PUMPING = re.compile(r"Frame pacing 10\.0s: frames=(\d+) \(([\d.]+) fps[^)]*\) draws/frame=([\d.]+) \| GPU busy (\d+)%")
 
 
 def adb(*args: str) -> str:
@@ -66,52 +66,71 @@ def wait_running(pkg: str, timeout: int = 180) -> bool:
     return False
 
 
-def gpu_busy(game_root: str, log_name: str) -> list[tuple[float, int]]:
+def samples(game_root: str, log_name: str) -> list[tuple[float, float, int]]:
+    """(fps, draws/frame, GPU busy) for every 10 s pacing window in the log so far."""
     out = adb("shell", f"grep -a 'Frame pacing' {game_root}/logs/{log_name} 2>/dev/null")
-    rows = []
-    for m in PUMPING.finditer(out):
-        rows.append((float(m.group(2)), int(m.group(3))))
-    return rows
+    return [(float(m.group(2)), float(m.group(3)), int(m.group(4))) for m in PUMPING.finditer(out)]
 
 
-def wait_gpu_bound(game_root: str, log_name: str, need: int = 3, timeout: int = 240) -> bool:
-    """Waits until the last `need` pacing samples are all GPU-bound (>= 70 %) - i.e. the game is rendering the world."""
+def in_world(rows: list[tuple[float, float, int]], need: int = 2) -> bool:
+    """The open world draws thousands of times per frame; menus and loading screens draw tens."""
+    return len(rows) >= need and all(d >= 300 and g >= 60 for _, d, g in rows[-need:])
+
+
+def wait_world(game_root: str, log_name: str, timeout: int = 600) -> bool:
+    """Waits until the game is really rendering the world (draws and GPU load), not a menu or a loading screen."""
     end = time.time() + timeout
     while time.time() < end:
-        rows = gpu_busy(game_root, log_name)
-        if len(rows) >= need and all(g >= 70 for _, g in rows[-need:]):
+        if in_world(samples(game_root, log_name)):
             return True
         time.sleep(5)
     return False
 
 
-def run_arm(pkg: str, game_root: str, mode: int, seconds: int) -> dict:
+def write_marker(game_root: str, mode: int) -> None:
     marker = f"{game_root.rsplit('/', 1)[0]}/cyport_cpu_split"
     adb("shell", f"echo {mode} > {marker}")
-    if not launch(pkg):
-        return {"mode": mode, "error": "start button not found"}
-    if not wait_running(pkg):
-        return {"mode": mode, "error": "game did not start"}
+
+
+def run_arms_live(pkg: str, game_root: str, arms: list[int], seconds: int, settle: int) -> list[dict]:
+    """One game session, arms switched live through the marker (the runtime re-reads it every second)."""
+    if not adb("shell", "pidof", f"{pkg}:game"):
+        write_marker(game_root, 0)
+        if not launch(pkg):
+            return [{"error": "start button not found"}]
+        if not wait_running(pkg):
+            return [{"error": "game did not start"}]
     log_name = newest_log(game_root)
-    if not wait_gpu_bound(game_root, log_name):
+    if not wait_world(game_root, log_name):
         adb("shell", "am", "force-stop", pkg)
-        return {"mode": mode, "error": "never reached a GPU-bound window"}
-    samples_start = len(gpu_busy(game_root, log_name))
-    time.sleep(seconds)
-    rows = gpu_busy(game_root, log_name)[samples_start:]
-    adb("shell", "am", "force-stop", pkg)
-    bound = [(f, g) for f, g in rows if g >= 70]
-    if not bound:
-        return {"mode": mode, "error": "no GPU-bound sample in the window", "log": log_name}
-    return {
-        "mode": mode,
-        "log": log_name,
-        "samples": len(bound),
-        "fps_mean": round(statistics.mean(f for f, _ in bound), 2),
-        "fps_min": min(f for f, _ in bound),
-        "fps_max": max(f for f, _ in bound),
-        "gpu_mean": round(statistics.mean(g for _, g in bound), 1),
-    }
+        return [{"error": "never reached the open world (draws/frame stayed low)"}]
+    print(f"in the world; log {log_name}", flush=True)
+
+    out = []
+    for i, mode in enumerate(arms):
+        write_marker(game_root, mode)
+        print(f"arm {i + 1}/{len(arms)}: mode {mode}, settling {settle}s", flush=True)
+        time.sleep(settle)
+        start = len(samples(game_root, log_name))
+        time.sleep(seconds)
+        rows = samples(game_root, log_name)[start:]
+        bound = [(f, d, g) for f, d, g in rows if d >= 300 and g >= 60]
+        if not bound:
+            out.append({"mode": mode, "error": "no in-world sample in the window", "log": log_name})
+        else:
+            out.append({
+                "mode": mode,
+                "log": log_name,
+                "samples": len(bound),
+                "fps_mean": round(statistics.mean(f for f, _, _ in bound), 2),
+                "fps_min": min(f for f, _, _ in bound),
+                "fps_max": max(f for f, _, _ in bound),
+                "draws_mean": round(statistics.mean(d for _, d, _ in bound), 0),
+                "gpu_mean": round(statistics.mean(g for _, _, g in bound), 1),
+            })
+        print(json.dumps(out[-1]), flush=True)
+    write_marker(game_root, 0)
+    return out
 
 
 def main() -> int:
@@ -119,31 +138,28 @@ def main() -> int:
     ap.add_argument("--package", default=PKG_DEFAULT)
     ap.add_argument("--game-root", default=GAME_DEFAULT)
     ap.add_argument("--arms", default="0,3,3,0", help="split modes in run order (ABBA by default)")
-    ap.add_argument("--seconds", type=int, default=240)
-    ap.add_argument("--cooldown", type=int, default=60, help="seconds between arms (lets the phone cool a little)")
+    ap.add_argument("--seconds", type=int, default=120, help="measurement window per arm")
+    ap.add_argument("--settle", type=int, default=25, help="seconds after a mode switch before measuring")
     args = ap.parse_args()
 
     arms = [int(a) for a in args.arms.split(",") if a.strip()]
-    results = []
-    for i, mode in enumerate(arms):
-        print(f"=== arm {i + 1}/{len(arms)}: split mode {mode} ===", flush=True)
-        results.append(run_arm(args.package, args.game_root, mode, args.seconds))
-        print(json.dumps(results[-1]), flush=True)
-        if i + 1 < len(arms):
-            time.sleep(args.cooldown)
+    results = run_arms_live(args.package, args.game_root, arms, args.seconds, args.settle)
+    if any("error" in r for r in results):
+        print(json.dumps(results, indent=2))
+        return 1
 
     by_mode: dict[int, list[dict]] = {}
     for r in results:
-        if "error" not in r:
-            by_mode.setdefault(r["mode"], []).append(r)
-    print("\nmode | runs | fps mean | GPU mean | samples")
+        by_mode.setdefault(r["mode"], []).append(r)
+    print("\nmode | runs | fps mean | GPU mean | draws | samples")
     for mode, rs in sorted(by_mode.items()):
         print(f"{mode:>4} | {len(rs):>4} | {statistics.mean(r['fps_mean'] for r in rs):>8.2f} | "
-              f"{statistics.mean(r['gpu_mean'] for r in rs):>8.1f} | {sum(r['samples'] for r in rs):>7}")
-    out = Path("work") / "cpu_split_ab.json"
-    out.parent.mkdir(exist_ok=True)
-    out.write_text(json.dumps(results, indent=2))
-    print(f"\nwritten to {out}")
+              f"{statistics.mean(r['gpu_mean'] for r in rs):>8.1f} | {statistics.mean(r['draws_mean'] for r in rs):>5.0f} | "
+              f"{sum(r['samples'] for r in rs):>7}")
+    out_path = Path("work") / "cpu_split_ab.json"
+    out_path.parent.mkdir(exist_ok=True)
+    out_path.write_text(json.dumps(results, indent=2))
+    print(f"\nwritten to {out_path}")
     return 0
 
 

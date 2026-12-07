@@ -105,9 +105,14 @@ public:
     struct GpuCaps {
         bool system_driver = false;
         bool turnip = false;
-        bool present_id2 = false;
+        bool present_id2 = false;   // the extension name is advertised
         bool present_wait2 = false;
         bool present_timing = false;
+        // ... and the feature bits the driver actually reports for it. Names without features (Turnip Gen8 V39)
+        // mean the extension cannot be used, which is the difference the D9 gate has to see.
+        bool present_id2_feature = false;
+        bool present_wait2_feature = false;
+        bool present_timing_feature = false;
         bool pipeline_binary = false;
         bool tile_shading = false;
         bool tile_memory_heap = false;

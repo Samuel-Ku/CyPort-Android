@@ -1809,6 +1809,29 @@ void apply_marker_switches(const MarkerSettings& m) {
     if (m.raw_galaxy) darwin_set_game_services_enabled(true);
 }
 
+// D10: the cyport_cpu_split marker can be rewritten while the game runs (tools/cpu_split_ab.py does it between arms),
+// so both arms of the split can be measured in one session on the same scene. One thread reads the file once a second;
+// a change re-applies the mode to the threads that already exist. Nothing else in the runtime reads that file.
+void start_cpu_split_watcher(const std::string& path, int initial) {
+    if (path.empty()) return;
+    std::thread([path, last = initial]() mutable {
+        for (;;) {
+            std::this_thread::sleep_for(std::chrono::seconds(1));
+            FILE* f = std::fopen(path.c_str(), "re");
+            if (!f) continue;
+            char b[16] = {};
+            const size_t n = std::fread(b, 1, sizeof(b) - 1, f);
+            std::fclose(f);
+            if (n == 0) continue;
+            const int v = std::atoi(b);
+            if (v < 0 || v > 3 || v == last) continue;
+            last = v;
+            CYP_LOGW(kTag, "%s changed to %d while the game runs: split re-applied", path.c_str(), v);
+            darwin::set_cpu_split(v);
+        }
+    }).detach();
+}
+
 // A/B switches of the runtime audit (launcher debug mode, "Runtime A/B"; docs/runtime-audit.md): set before any game
 // thread exists, the device or the ObjC runtime. The Metal layer's go into `mdo`. Logs the "Runtime A/B" line.
 void apply_ab_switches(const RunnerConfig& cfg, gfx::metal::MetalDebugOptions& mdo) {
@@ -1876,6 +1899,8 @@ void configure_metal(const RunnerConfig& cfg, const MarkerSettings& m) {
     apply_ab_switches(cfg, mdo);
     // D10: a marker file wins over the launcher bits, so one build can A/B the split from adb.
     if (m.cpu_split >= 0) darwin::set_cpu_split(m.cpu_split);
+    start_cpu_split_watcher(m.marker_dir.empty() ? std::string() : m.marker_dir + "/cyport_cpu_split",
+                            m.cpu_split >= 0 ? m.cpu_split : RunnerConfig::exp_cpu_split(cfg.ab_flags));
 
     mdo.gpu_breadcrumbs = cfg.gpu_breadcrumbs || m.breadcrumbs_next_run;
     CYP_LOGI(kTag, "GPU breadcrumbs: %s", cfg.gpu_breadcrumbs ? "forensic, every run (launcher Debug switch; slower)"
@@ -2295,6 +2320,9 @@ void write_gpu_caps(const RunnerConfig& cfg, const gfx::vk::VkContext& vk) {
     add("present_id2", b(c.present_id2));
     add("present_wait2", b(c.present_wait2));
     add("present_timing", b(c.present_timing));
+    add("present_id2_feature", b(c.present_id2_feature));
+    add("present_wait2_feature", b(c.present_wait2_feature));
+    add("present_timing_feature", b(c.present_timing_feature));
     add("pipeline_binary", b(c.pipeline_binary));
     add("tile_shading", b(c.tile_shading));
     add("tile_memory_heap", b(c.tile_memory_heap));

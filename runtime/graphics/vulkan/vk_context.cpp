@@ -447,7 +447,7 @@ bool VkContext::init(ANativeWindow* window, uint32_t width, uint32_t height, con
     VkPhysicalDevicePresentId2FeaturesKHR pid2_feat{present_ext::kPhysicalDevicePresentId2Features};
     VkPhysicalDevicePresentWait2FeaturesKHR pwait2_feat{present_ext::kPhysicalDevicePresentWait2Features};
     VkPhysicalDevicePresentTimingFeaturesEXT ptiming_feat{present_ext::kPhysicalDevicePresentTimingFeatures};
-    if (present_timing_requested_ && pid2_ext && pwait2_ext && ptiming_ext) {
+    if (pid2_ext && pwait2_ext && ptiming_ext) {
         pid2_feat.pNext = &pwait2_feat;
         pwait2_feat.pNext = &ptiming_feat;
         *query_tail = &pid2_feat;
@@ -471,6 +471,9 @@ bool VkContext::init(ANativeWindow* window, uint32_t width, uint32_t height, con
     vkGetPhysicalDeviceFeatures2(physical_device_, &feat2);
 
     has_dynamic_rendering_ = (vk13.dynamicRendering == VK_TRUE);
+    caps_.present_id2_feature = pid2_feat.presentId2 == VK_TRUE;
+    caps_.present_wait2_feature = pwait2_feat.presentWait2 == VK_TRUE;
+    caps_.present_timing_feature = ptiming_feat.presentTiming == VK_TRUE;
     CYP_LOGI(kTag, "Present timing: extensions id2=%u wait2=%u timing=%u | features id2=%u wait2=%u timing=%u "
              "(absolute=%u relative=%u) | requested=%u",
              pid2_ext ? 1u : 0u, pwait2_ext ? 1u : 0u, ptiming_ext ? 1u : 0u,

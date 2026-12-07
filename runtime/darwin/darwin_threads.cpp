@@ -4,6 +4,7 @@
 #include "../core/device_info.hpp"
 #include "../core/logger.hpp"
 
+#include <dirent.h>
 #include <fcntl.h>
 #include <linux/futex.h>
 #include <pthread.h>
@@ -777,6 +778,56 @@ void set_big_core_affinity(bool enabled) {
     log_thread_policy_once();
 }
 
+// D10: rebinds the threads that already exist when the mode changes, so an A/B run can flip the split while the same
+// session keeps rendering the same scene. Frame threads are the game's redDispatcher* and GameThread*; runtime threads
+// are ours ("cyp-*"). Every other thread is left alone. Returns the number of threads that were put on a new mask.
+int rebind_existing_for_split(int mode) {
+    const CpuLayout& l = cpu_layout();
+    if (l.prime_count == 0) return 0;
+    cpu_set_t base, prime, perf;
+    base_mask(&base);
+    CPU_AND(&prime, &base, &l.prime);
+    CPU_ZERO(&perf);
+    for (int c = 0; c < 64; ++c) {
+        if (CPU_ISSET(c, &base) && !CPU_ISSET(c, &l.prime)) CPU_SET(c, &perf);
+    }
+    if (CPU_COUNT(&prime) == 0) return 0;
+    DIR* d = opendir("/proc/self/task");
+    if (!d) return 0;
+    int frame_n = 0, rt_n = 0, back_n = 0;
+    while (const dirent* e = readdir(d)) {
+        const int tid = std::atoi(e->d_name);
+        if (tid <= 0) continue;
+        char path[64], comm[32] = {};
+        std::snprintf(path, sizeof(path), "/proc/self/task/%d/comm", tid);
+        if (FILE* f = std::fopen(path, "re")) {
+            if (!std::fgets(comm, sizeof(comm), f)) comm[0] = '\0';
+            std::fclose(f);
+        }
+        std::string name(comm);
+        while (!name.empty() && (name.back() == '\n' || name.back() == ' ')) name.pop_back();
+        const bool frame = name.rfind("redDispatcher", 0) == 0 || name.rfind("GameThread", 0) == 0;
+        const bool rt = name.rfind("cyp-", 0) == 0;
+        if (!frame && !rt) continue;
+        const cpu_set_t* want = &base;
+        if (frame && (mode & 1)) {
+            want = &prime;
+        } else if (rt && (mode & 2)) {
+            if (CPU_COUNT(&perf) == 0) continue;
+            want = &perf;
+        }
+        if (sched_setaffinity(tid, sizeof(*want), want) != 0) continue;
+        if (frame) ++frame_n; else ++rt_n;
+        if (CPU_COUNT(want) == CPU_COUNT(&base)) ++back_n;
+    }
+    closedir(d);
+    if (frame_n + rt_n > 0) {
+        CYP_LOGI("CYP_THR", "CPU split mode %d: rebound %d frame thread(s) and %d runtime thread(s) (%d back on every "
+                 "core)", mode, frame_n, rt_n, back_n);
+    }
+    return frame_n + rt_n;
+}
+
 // D10: the Prime / Performance split (see thread_policy.hpp). Bit 0 binds the game's interactive QoS threads to the
 // Prime cores, bit 1 binds the runtime's own frame threads to the Performance cores. Off by default; every mode logs
 // once whether the chip actually has a distinct Prime class, so a no-op run is visible in the log.
@@ -797,6 +848,8 @@ void set_cpu_split(int mode) {
                  m, l.prime_list, (m & 2) ? ", runtime threads -> Performance" : "");
     }
     log_thread_policy_once();
+    // Threads that already exist (a marker change while the game runs) get the new mask too.
+    rebind_existing_for_split(m);
 }
 
 void set_reported_cpu_count(int count) {
