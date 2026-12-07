@@ -87,14 +87,29 @@ extensions are the ones most likely to be 840-generation capabilities.
 - **System Qualcomm driver:** Vulkan 1.4.295, 190 extensions, full RT pipeline; checked here with device init and
   PSO warm-up. It is the safer choice for RT experiments and exposes the QCOM tile/AI extensions Turnip lacks.
 
-### Ray tracing: keep it off for now
+### Ray tracing: experimental, off by default
 
-The runtime requests `VK_KHR_ray_query` from every driver that exposes it (the game's own Ray Tracing setting then
-decides whether it traces). On Adreno 8xx an RT pipeline can link a function whose `functionHandleWithFunction` is
-`0`; the runtime builds the pipeline with that invalid handle and the GPU can be lost (`read-invalid addr=0x0`,
-reported on Adreno 830). The 840 system driver now exposes the full RT pipeline, which makes RT more tempting, but
-the invalid-handle bug is in the port's translation, not in the driver. Leave Ray Tracing off until the handle
-check lands.
+The runtime requests `VK_KHR_ray_query` from every driver that exposes it; the game's own Ray Tracing setting decides
+whether it traces. The port translates the game's Metal RT pipelines (AIR linked functions) into Vulkan ray queries.
+Status on the reference phone (logs of 2026-12-06):
+
+| Driver | `VK_KHR_ray_query` | `VK_KHR_ray_tracing_pipeline` | RT status |
+|---|---|---|---|
+| Patched Turnip, Mesa 27.0-devel | yes | no | invalid handle, see below |
+| System Qualcomm 1.4.295 | yes | yes | full pipeline; no long RT run yet |
+
+On Adreno 8xx an RT pipeline can link a function whose `functionHandleWithFunction` is `0`; the game then traces
+through an invalid handle. The 11:13 run shows it for `rgs_diffuse_main` and `rgs_importance_main` (5 functions
+linked, not the one requested) and the run dropped to 10.7 FPS at 720p. This is the port's translation, not a driver
+bug: the system driver exposes the full pipeline, it does not fix the missing link.
+
+0.1.299 adds a **guard**, not a fix. When a handle is `0`, the runtime marks the run RT-invalid, skips every later
+ray-tracing dispatch, forces `RayTracing/Enable=0`, writes `rt_guard.txt` and logs the reason. The device is not lost,
+but there are no ray-traced effects either. Keep Ray Tracing off; enable it only to reproduce the handle bug.
+
+The Hexagon NPU denoiser (QNN + a model) is not implemented and is not a near-term path: NNAPI is deprecated, QNN
+needs vendor libraries and a model, and the zero-copy handover is a separate project. No known `TU_DEBUG` flag fixes
+the invalid handle; `sysmem` is already the default for Turnip.
 
 ### Memory and clocks
 
@@ -120,8 +135,9 @@ check lands.
 
 1. **Turnip A840 v2 detection.** A patched Turnip works, but an unpatched one refuses the GPU. The launcher should
    detect that and say so instead of a generic start failure.
-2. **RT handle guard.** Check every linked-function handle before creating an RT pipeline; if one is `0`, skip that
-   pipeline, log it, and hide/disable the game's Ray Tracing setting rather than losing the device.
+2. **RT handle guard.** Shipped in 0.1.299 as a safety net: after the first invalid linked-function handle it skips
+   RT dispatches and forces the game's Ray Tracing setting off. The real fix is in the AIR linked-function translation;
+   RT stays experimental.
 3. **Use the 840 presentation and pipeline extensions.** `VK_KHR_present_id2` / `present_wait2` /
    `VK_EXT_present_timing` could tighten LSFG pacing (223 generated frames were left out in the test run), and
    `VK_KHR_pipeline_binary` / `VK_EXT_graphics_pipeline_library` could cut shader-compile stutter.
