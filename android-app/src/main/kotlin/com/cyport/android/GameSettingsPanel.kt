@@ -192,6 +192,18 @@ class GameSettingsPanel(
             apply()
         }
         parent.addView(perf)
+        val (autoFg, _) = ui.toggle(tr("Auto x2/x3 (hold 120 fps)", "Авто x2/x3 (тримати 120 fps)"),
+            tr("Adaptive: x2 at 60 game fps, x3 below ~52, back to x2 above ~58, and LSFG off when the game itself " +
+                "holds ~120 (no wasted generated frames). Heavy scenes keep ~120 shown frames; the picture gets " +
+                "LSFG's interpolation artifacts.",
+                "Адаптивно: x2 на 60 fps гри, x3 нижче ~52, назад на x2 вище ~58, і LSFG вимикається, коли гра сама " +
+                    "тримає ~120 (без марних згенерованих кадрів). Важкі сцени тримають ~120 показаних кадрів; " +
+                    "картинка отримує артефакти інтерполяції LSFG."),
+            live.autoFrameGen) { on ->
+            live.autoFrameGen = on
+            apply()
+        }
+        parent.addView(autoFg)
         parent.addView(ui.body(tr("Generated frames are built between two real ones: smoother motion, but the response comes one " +
             "game frame later, and the generation itself takes GPU time. Mode: LSFG's performance or quality chain.",
             "Проміжні кадри будуються між двома справжніми: картинка плавніша, але відгук " +

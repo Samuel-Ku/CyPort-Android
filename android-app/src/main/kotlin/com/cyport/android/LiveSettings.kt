@@ -57,6 +57,12 @@ class LiveSettings {
     var fgFlow = 50
     var fgPerformance = true
     /**
+     * Auto frame multiplier (0.1.302): while frame generation is on, use x3 when the game drops below ~52 fps and go
+     * back to x2 above ~58 fps, so a 120 Hz panel keeps ~120 shown frames in heavy scenes too. Hysteresis: 2 s down,
+     * 5 s up; the in-game panel shows the current multiplier.
+     */
+    var autoFrameGen = false
+    /**
      * The game's own frame generation (its Frame Generation setting, "MetalFX"; 0.1.201): what makes the generated
      * frame (GAME_FG_CHOICES). Every generator interpolates: the frame lies between the previous and the real frame
      * and is shown before it, as MetalFX does (the extrapolation switch, 0.1.201-0.1.234, was removed in 0.1.235).
@@ -121,6 +127,7 @@ class LiveSettings {
         p.setProperty(K_FRAME_GEN, frameGen.toString())
         p.setProperty(K_FG_FLOW, fgFlow.toString())
         p.setProperty(K_FG_PERF, fgPerformance.toString())
+        p.setProperty(K_AUTO_FG, autoFrameGen.toString())
         p.setProperty(K_GAME_FG_ENGINE, gameFgEngine.toString())
         p.setProperty(K_CPU_MASK, cpuMask.toString())
         p.setProperty(K_FPS_LIMIT, fpsLimit.toString())
@@ -202,6 +209,7 @@ class LiveSettings {
         private const val K_FRAME_GEN = "frame_gen"
         private const val K_FG_FLOW = "fg_flow"
         private const val K_FG_PERF = "fg_performance"
+        private const val K_AUTO_FG = "fg_auto"
         // ("fg_engine" and "game_fg_extrapolate2" of 0.1.202-0.1.234 are no longer read; the next save drops them.)
         private const val K_GAME_FG_ENGINE = "game_fg_engine"
         private const val K_CPU_MASK = "cpu_mask"
@@ -311,6 +319,9 @@ class LiveSettings {
             s.frameGen = int(K_FRAME_GEN, 0).let { if (it in FRAME_GEN_VALUES) it else 0 }
             s.fgFlow = int(K_FG_FLOW, 50).let { if (it in FG_FLOW_VALUES) it else 50 }
             s.fgPerformance = bool(K_FG_PERF, true)
+            // An installation that already runs frame generation gets the adaptive multiplier; a player who turned
+            // frame generation off keeps auto off too.
+            s.autoFrameGen = bool(K_AUTO_FG, s.frameGen >= 2)
             s.gameFgEngine = int(K_GAME_FG_ENGINE, GAME_FG_AUTO).let { if (it in GAME_FG_CHOICES) it else GAME_FG_AUTO }
             // A mask that names every core, or none of this device's, means "no restriction".
             s.cpuMask = (p.getProperty(K_CPU_MASK)?.trim()?.toLongOrNull() ?: 0L) and allCoresMask()

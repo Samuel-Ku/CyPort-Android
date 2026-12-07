@@ -182,6 +182,11 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
     private lateinit var settingsPanel: GameSettingsPanel
     // The PSO compile screen has no game picture: its progress is the log, so the full HUD always shows there.
     private var psoWarmupOnly = false
+    // LSFG is available in this run (a Lossless.dll was chosen before the start).
+    private var frameGenLaunched = false
+    // Auto frame multiplier: consecutive HUD ticks below / above the switch thresholds (250 ms each).
+    private var autoFgLowTicks = 0
+    private var autoFgHighTicks = 0
     private val hudMode: Int get() = if (psoWarmupOnly) LiveSettings.HUD_FULL_LOG else live.hudMode
 
     /** Adreno GPU load from kgsl sysfs (system-wide); null when SELinux denies the read on this device. */
@@ -529,12 +534,65 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
         }
     }
 
+    /**
+     * Auto x2/x3 (0.1.302): hold ~120 shown frames on a 120 Hz panel. The game frame rate is the HUD's (game frames,
+     * not generated ones); x2 is enough at 60, x3 takes over when the game falls below ~52. The thresholds have
+     * hysteresis (2 s down, 5 s up) so a scene that hovers around 52 does not rebuild the LSFG chain every second.
+     * Only the multiplier changes; flow scale, performance/quality chain and the rest are the player's settings.
+     */
+    private fun autoFrameGen(fpsX10: Long) {
+        if (!live.autoFrameGen || !frameGenLaunched || psoWarmupOnly || fpsX10 <= 0) return
+        val fps = fpsX10 / 10.0
+        when {
+            // The game itself holds the panel's rate: generating frames would only waste the GPU (and the pacer
+            // throws them away). Turn LSFG off until the scene slows down again.
+            live.frameGen >= 2 && fps >= 115.0 -> {
+                autoFgHighTicks++
+                autoFgLowTicks = 0
+                if (autoFgHighTicks >= 20) applyAutoFrameGen(0, fps)
+            }
+            // LSFG off and the game dropped below the panel rate: x2 is the first useful multiplier.
+            live.frameGen == 0 && fps < 100.0 -> {
+                autoFgLowTicks++
+                autoFgHighTicks = 0
+                if (autoFgLowTicks >= 8) applyAutoFrameGen(2, fps)
+            }
+            live.frameGen == 2 && fps < 52.0 -> {
+                autoFgLowTicks++
+                autoFgHighTicks = 0
+                if (autoFgLowTicks >= 8) applyAutoFrameGen(3, fps)
+            }
+            live.frameGen == 3 && fps > 58.0 -> {
+                autoFgHighTicks++
+                autoFgLowTicks = 0
+                if (autoFgHighTicks >= 20) applyAutoFrameGen(2, fps)
+            }
+            else -> {
+                autoFgLowTicks = 0
+                autoFgHighTicks = 0
+            }
+        }
+    }
+
+    private fun applyAutoFrameGen(multiplier: Int, fps: Double) {
+        live.frameGen = multiplier
+        live.save(this)
+        CyPortJni.nativeSetFrameGen(live.frameGen, live.fgFlow, live.fgPerformance)
+        autoFgLowTicks = 0
+        autoFgHighTicks = 0
+        val label = if (multiplier == 0) tr("off", "вимк") else "x$multiplier"
+        android.util.Log.i("CyPortAutoFg", "LSFG $label (auto, game fps " +
+            String.format(java.util.Locale.US, "%.1f", fps) + ")")
+        Toast.makeText(this, tr("LSFG $label (auto)", "LSFG $label (авто)"), Toast.LENGTH_SHORT).show()
+    }
+
     private val perfUpdater = object : Runnable {
         override fun run() {
             if (!launched) return
             CyPortJni.nativeGetPerfStats(perfStats)
             val fpsX10 = perfStats[0]
             val frames = perfStats[1]
+            autoFrameGen(fpsX10)
             val fpsStr = "${fpsX10 / 10}.${fpsX10 % 10}"
             // Average frame time over the same window the FPS is measured on.
             val msStr = if (fpsX10 > 0) String.format(Locale.US, tr("%.1f ms", "%.1f мс"), 10_000.0 / fpsX10) else tr("— ms", "— мс")
@@ -767,13 +825,14 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
         editorBar = ControlsEditorBar(this) { finishLayoutEditor() }
         root.addView(editorBar.root, editorBar.layoutParams())
 
+        frameGenLaunched = !psoWarmupOnly && !intent.getStringExtra(EXTRA_LSFG_DLL).isNullOrEmpty()
         settingsPanel = GameSettingsPanel(
             this,
             live,
             onWidescreen = { on -> applyWidescreen(on) },
             // Frame generation is LSFG only (0.1.235): it can be switched on in a run that shows the game and got a
             // Lossless.dll from the launcher.
-            frameGenLaunched = !psoWarmupOnly && !intent.getStringExtra(EXTRA_LSFG_DLL).isNullOrEmpty(),
+            frameGenLaunched = frameGenLaunched,
             onPadChanged = { applyPadSettings() },
             onEditLayout = { startLayoutEditor() },
             onHudChanged = { applyHudMode() },
