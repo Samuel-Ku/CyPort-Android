@@ -1,6 +1,7 @@
 package com.cyport.android
 
 import android.app.Activity
+import android.app.AlertDialog
 import android.app.ActivityManager
 import android.content.Context
 import android.content.Intent
@@ -1060,7 +1061,10 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
             // itself): nothing native may be called from here on.
             gameReturned = true
             runOnUiThread {
-                if (psoWarmupOnly) {
+                if (code == 1 && vkDriverDir.isNotEmpty() && File(dataDir, "gpu_error.txt").isFile) {
+                    GameKeepAliveService.stop(this)
+                    showDriverFailureDialog()
+                } else if (psoWarmupOnly) {
                     // Leave the summary (last log lines) on screen for a moment.
                     launched = false
                     showRecentLog()
@@ -1077,6 +1081,31 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
                 }
             }
         }, "CyPortGame").start()
+    }
+
+    /** A custom Vulkan driver that never created a device: offer the system driver instead of a generic exit code. */
+    private fun showDriverFailureDialog() {
+        AlertDialog.Builder(this)
+            .setTitle(tr("The custom driver could not start", "Кастомний драйвер не зміг запуститися"))
+            .setMessage(tr(
+                "The driver did not create a Vulkan device. On Adreno 840 this is often the v2 chip ID 0x44050A21 that " +
+                    "the build does not know. Use the system driver for this run?",
+                "Драйвер не створив Vulkan-пристрій. На Adreno 840 це часто v2 chip ID 0x44050A21, якого збірка не " +
+                    "знає. Використати системний драйвер для цього запуску?"))
+            .setPositiveButton(tr("Use system driver", "Використати системний драйвер")) { _, _ ->
+                getSharedPreferences(LogStorage.PREFS_NAME, MODE_PRIVATE).edit()
+                    .putString(LogStorage.KEY_VK_DRIVER, DriverStore.SYSTEM_ID).apply()
+                startActivity(Intent(this, MainActivity::class.java)
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP))
+                finish()
+                Process.killProcess(Process.myPid())
+            }
+            .setNegativeButton(tr("Keep the custom driver", "Залишити кастомний драйвер")) { _, _ ->
+                finish()
+                Process.killProcess(Process.myPid())
+            }
+            .setCancelable(false)
+            .show()
     }
 
     override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {

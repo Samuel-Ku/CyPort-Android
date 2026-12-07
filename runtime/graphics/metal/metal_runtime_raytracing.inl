@@ -4,7 +4,17 @@
 // triangle geometry, instance structures whose instances are MTLIndirectAccelerationStructureInstanceDescriptor
 // (type 3) with row-major matrices, build / refit / compacted size / copy-and-compact. Everything else is refused
 // with a log line naming it. Active only on a device created with ray queries (VkContext::supports_ray_query()).
+#include <atomic>
+#include <cstdio>
+#include <mutex>
+#include <thread>
+#include <unistd.h>
+
+
 namespace {  // the same unnamed namespace as the declarations of these hooks in metal_runtime.cpp
+std::atomic<bool> g_rt_guard{false};
+std::mutex g_rt_guard_mtx;
+std::string g_rt_guard_path;
 namespace rt {
 
 constexpr uint64_t kAccelGpuIdBase = 0x30000001ULL;  // textures 0x1..., samplers 0x2...
@@ -898,6 +908,12 @@ void* pso_function_handle(CypMTLComputePipelineState* pso, objc::SEL, CypMTLFunc
                      "is id 0 (calls through it reach no function)", kname.c_str(), fname.c_str(), links.c_str());
         }
     }
+    if (h->id == 0) {
+        const std::string why = "functionHandleWithFunction returned id 0 for " +
+                                (fn ? fn->meta.name : std::string("a non-function")) + " on " +
+                                (pso && pso->fn ? pso->fn->meta.name : std::string("an unknown pipeline"));
+        rt_guard_trip(why.c_str());
+    }
     return objc::autorelease_object(h);
 }
 
@@ -1149,3 +1165,31 @@ void register_classes(objc::ObjcClass* nsobj, objc::ObjcClass* heap_cls) {
 
 }  // namespace rt
 }  // namespace
+
+bool rt_guard_active() { return g_rt_guard.load(std::memory_order_acquire); }
+
+void set_rt_guard_report_path(const char* path) {
+    std::lock_guard<std::mutex> lock(g_rt_guard_mtx);
+    g_rt_guard_path = path ? path : "";
+}
+
+void rt_guard_trip(const char* why) {
+    if (g_rt_guard.exchange(true, std::memory_order_acq_rel)) return;
+    CYP_LOGE(kTag, "RT guard: %s; ray-tracing dispatches are skipped and RayTracing/Enable is forced off", why);
+    {
+        std::lock_guard<std::mutex> lock(g_rt_guard_mtx);
+        if (!g_rt_guard_path.empty()) {
+            if (FILE* f = std::fopen(g_rt_guard_path.c_str(), "w")) {
+                std::fprintf(f, "reason=%s\n", why);
+                std::fclose(f);
+            }
+        }
+    }
+    std::thread([] {
+        for (int i = 0; i < 3000 && !::cyport::game::cvars::ready(); ++i) usleep(100000);
+        if (::cyport::game::cvars::ready()) {
+            ::cyport::game::cvars::set("RayTracing", "Enable", ::cyport::game::cvars::Type::Bool,
+                                       ::cyport::game::cvars::Mode::Absolute, 0);
+        }
+    }).detach();
+}

@@ -89,6 +89,25 @@ struct MemoryPlacer {
 
 class VkContext {
 public:
+    // What the active driver exposes, for the launcher and for feature gating. Filled once in init(); the
+    // extension booleans are the live device extension set, not a model table.
+    struct GpuCaps {
+        bool system_driver = false;
+        bool turnip = false;
+        bool present_id2 = false;
+        bool present_wait2 = false;
+        bool present_timing = false;
+        bool pipeline_binary = false;
+        bool tile_shading = false;
+        bool tile_memory_heap = false;
+        bool ray_query = false;
+        bool ray_tracing_pipeline = false;
+        std::string driver_name;
+        std::string device_name;
+        uint32_t device_id = 0;
+        uint32_t api_version = 0;
+        uint32_t model_code = 0;
+    };
     VkContext();  // out of line: allocator_ holds an incomplete GpuAllocator here
     ~VkContext();
 
@@ -303,6 +322,9 @@ public:
     // "system" or "custom:<driver_lib>" — the driver the instance was actually created on.
     const std::string& driver_label() const { return driver_label_; }
 
+    // Capabilities of the driver init() created the device on (empty before init()).
+    const GpuCaps& caps() const { return caps_; }
+
     bool supports_dynamic_rendering() const { return has_dynamic_rendering_; }
     bool supports_bda() const { return has_bda_; }
     bool supports_depth_clip_control() const { return has_depth_clip_control_; }
@@ -409,6 +431,7 @@ private:
     VkDebugUtilsMessengerEXT val_messenger_ = VK_NULL_HANDLE;
 
     std::string driver_label_;
+    GpuCaps caps_;
 
     VkInstance instance_ = VK_NULL_HANDLE;
     VkPhysicalDevice physical_device_ = VK_NULL_HANDLE;

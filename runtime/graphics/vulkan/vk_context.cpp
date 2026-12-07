@@ -241,6 +241,9 @@ bool VkContext::init(ANativeWindow* window, uint32_t width, uint32_t height, con
 
     VkPhysicalDeviceProperties props{};
     vkGetPhysicalDeviceProperties(physical_device_, &props);
+    caps_.device_name = props.deviceName;
+    caps_.device_id = props.deviceID;
+    caps_.api_version = props.apiVersion;
     vkGetPhysicalDeviceMemoryProperties(physical_device_, &mem_props_);
     max_sampler_aniso_ = props.limits.maxSamplerAnisotropy;
     buffer_image_granularity_ = std::max<VkDeviceSize>(1, props.limits.bufferImageGranularity);
@@ -275,6 +278,9 @@ bool VkContext::init(ANativeWindow* window, uint32_t width, uint32_t height, con
         vkGetPhysicalDeviceProperties2(physical_device_, &p2);
         driver_is_turnip_ = drv.driverID == VK_DRIVER_ID_MESA_TURNIP;
         driver_is_qualcomm_ = drv.driverID == VK_DRIVER_ID_QUALCOMM_PROPRIETARY;
+        caps_.driver_name = drv.driverName;
+        caps_.turnip = driver_is_turnip_;
+        caps_.system_driver = driver_label_ == "system";
         CYP_LOGI(kTag, "Driver [%s]: id=%d name='%s' info='%s' driverVersion=0x%08x conformance=%u.%u.%u.%u",
                  driver_label_.c_str(), static_cast<int>(drv.driverID), drv.driverName, drv.driverInfo,
                  props.driverVersion, drv.conformanceVersion.major, drv.conformanceVersion.minor,
@@ -320,6 +326,17 @@ bool VkContext::init(ANativeWindow* window, uint32_t width, uint32_t height, con
     vkEnumerateDeviceExtensionProperties(physical_device_, nullptr, &ext_count, avail_exts.data());
     std::unordered_set<std::string> avail_set;
     for (const auto& e : avail_exts) avail_set.insert(e.extensionName);
+    {
+        const auto has_ext = [&](const char* n) { return avail_set.count(n) != 0; };
+        caps_.present_id2 = has_ext("VK_KHR_present_id2");
+        caps_.present_wait2 = has_ext("VK_KHR_present_wait2");
+        caps_.present_timing = has_ext("VK_EXT_present_timing");
+        caps_.pipeline_binary = has_ext("VK_KHR_pipeline_binary");
+        caps_.tile_shading = has_ext("VK_QCOM_tile_shading");
+        caps_.tile_memory_heap = has_ext("VK_QCOM_tile_memory_heap");
+        caps_.ray_tracing_pipeline = has_ext("VK_KHR_ray_tracing_pipeline");
+        caps_.ray_query = has_ext("VK_KHR_ray_query");
+    }
     {
         // The driver's whole extension list, sorted, in lines of ~900 chars: what could be used directly (pipeline
         // libraries, shading rate, descriptor buffers, QCOM extensions...) is read from here, not guessed.
@@ -807,6 +824,7 @@ bool VkContext::init(ANativeWindow* window, uint32_t width, uint32_t height, con
             return false;
         }
     }
+    caps_.model_code = device::gpu_model_code();
     return true;
 }
 
