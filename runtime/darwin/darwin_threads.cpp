@@ -782,7 +782,8 @@ void set_big_core_affinity(bool enabled) {
 // once whether the chip actually has a distinct Prime class, so a no-op run is visible in the log.
 void set_cpu_split(int mode) {
     const int m = std::clamp(mode, 0, 3);
-    g_cpu_split.store(m, std::memory_order_relaxed);
+    const int prev = g_cpu_split.exchange(m, std::memory_order_relaxed);
+    if (prev == m) return;  // the launcher bits and the marker often name the same mode: log it once
     const CpuLayout& l = cpu_layout();
     if (m == 0) {
         CYP_LOGI("CYP_THR", "Thread policy: CPU split off (Prime class %s)",
