@@ -1823,6 +1823,7 @@ void apply_ab_switches(const RunnerConfig& cfg, gfx::metal::MetalDebugOptions& m
     // ADPF ("ADPF (P1): ... measure").
     darwin::set_runtime_thread_policy(!bit(RunnerConfig::kAbLegacyRuntimeThreads));
     darwin::set_big_core_affinity(bit(RunnerConfig::kExpBigCoreAffinity));
+    darwin::set_cpu_split(RunnerConfig::exp_cpu_split(f));
     darwin::set_staged_yield(bit(RunnerConfig::kExpStagedYield));
     darwin::set_reported_cpu_count(static_cast<int>(RunnerConfig::exp_cpu_count(f)));
     gfx::vk::perf_hint::set_legacy_measure(bit(RunnerConfig::kAbLegacyAdpfMeasure));
@@ -1873,6 +1874,8 @@ void configure_metal(const RunnerConfig& cfg, const MarkerSettings& m) {
     mdo.swap_fullscreen_debug_vs = cfg.shader_debug;
     mdo.perf_diagnostics = cfg.perf_diagnostics;
     apply_ab_switches(cfg, mdo);
+    // D10: a marker file wins over the launcher bits, so one build can A/B the split from adb.
+    if (m.cpu_split >= 0) darwin::set_cpu_split(m.cpu_split);
 
     mdo.gpu_breadcrumbs = cfg.gpu_breadcrumbs || m.breadcrumbs_next_run;
     CYP_LOGI(kTag, "GPU breadcrumbs: %s", cfg.gpu_breadcrumbs ? "forensic, every run (launcher Debug switch; slower)"

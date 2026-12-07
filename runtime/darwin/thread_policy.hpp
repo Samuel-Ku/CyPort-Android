@@ -31,6 +31,14 @@ void set_runtime_thread_policy(bool enabled);
 // later asks for a lower class is unbound again. Threads the game creates from a bound thread start unbound.
 void set_big_core_affinity(bool enabled);
 
+// D10 - EXPERIMENT (default 0). The Prime / Performance split of an SM8850-class chip (2 Prime + 6 Performance):
+// bit 0 = the game's interactive QoS threads (GameThread*, redDispatcher*) are bound to the Prime cores, bit 1 = the
+// runtime's own frame threads (present, completion, pacer, audio) are bound to the Performance cores instead of the
+// Prime ones. Mode 3 does both, which is the layout the roadmap asks for. Prime is the fastest core class, and only
+// when that class is smaller than the rest and at least 5 % faster than the next one; otherwise every mode is a no-op
+// and one log line says why. Set once at start, before the game's threads exist.
+void set_cpu_split(int mode);
+
 // D4c - EXPERIMENT (default 0 = the cores the process may use: its cpuset and the launcher's "CPU cores" mask, which
 // jni_bridge applies to every thread before the game starts). The number of CPUs the game is told, everywhere it can
 // read it here: sysctl hw.ncpu / hw.activecpu / hw.physicalcpu(_max) / hw.logicalcpu(_max), sysctl {CTL_HW, HW_NCPU}

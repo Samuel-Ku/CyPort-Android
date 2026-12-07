@@ -1484,6 +1484,17 @@ class MainActivity : Activity() {
                 "slowest class.",
                 "GameThread, робочі потоки рендеру і потоки кадру рантайму прив’язані до всіх ядер, крім найповільнішого " +
                 "класу."))
+        abToggle(CyPortJni.EXP_CPU_SPLIT_PRIME, tr("Prime cores for game threads (D10)", "Prime-ядра для потоків гри (D10)"),
+            tr("GameThread and the render workers are bound to the Prime cores (the fastest class; on SM8850 the " +
+                "two 4.6-4.74 GHz cores). A no-op on a chip without a distinct Prime class; logged in the CPU layout line.",
+                "GameThread і робочі потоки рендеру прив’язані до Prime-ядер (найшвидший клас; на SM8850 — два ядра " +
+                "4.6–4.74 ГГц). На чипі без окремого Prime-класу нічого не робить; видно в рядку CPU layout."))
+        abToggle(CyPortJni.EXP_CPU_SPLIT_RUNTIME_PERF,
+            tr("Runtime threads on Performance (D10)", "Потоки рантайму на Performance (D10)"),
+            tr("The runtime's own frame threads (present, completion, pacer, audio) are bound to every core except " +
+                "the Prime ones. Combine with the Prime switch for the full split.",
+                "Власні потоки кадру рантайму (present, completion, pacer, аудіо) прив’язані до всіх ядер, крім Prime. " +
+                "Разом із перемикачем Prime дає повний поділ."))
         abToggle(CyPortJni.EXP_STAGED_YIELD, tr("Staged sched_yield", "Ступінчастий sched_yield"),
             tr("The game's sched_yield pauses without a system call first, then yields, then sleeps 50 us in long " +
                 "waits.",

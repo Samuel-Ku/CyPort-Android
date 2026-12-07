@@ -451,6 +451,7 @@ int qos_to_nice(int qos, bool* known) {
 // A/B switches (thread_policy.hpp). Written once at start, before the game's threads run; read relaxed.
 std::atomic<bool> g_rt_policy{true};        // D4a, new default
 std::atomic<bool> g_big_affinity{false};    // D4b, experiment
+std::atomic<int> g_cpu_split{0};            // D10, experiment: bit 0 frame threads -> Prime, bit 1 runtime -> Performance
 std::atomic<int> g_cpu_count_override{0};   // D4c, experiment (0 = system)
 std::atomic<bool> g_staged_yield{false};    // D2, experiment
 
@@ -474,6 +475,12 @@ struct CpuLayout {
     bool by_khz = true;       // classes by cpuinfo_max_freq; false = by cpu_capacity (the clock files are closed)
     char classes[256] = "";  // "0-1 2.02 GHz, 5-6 2.80 GHz, 2-4 3.01 GHz, 7 3.21 GHz" (slowest first)
     char big_list[64] = "";  // "2-7"
+    // D10: the Prime class - the fastest class, only when it is smaller than the rest and at least 5 % faster than the
+    // next one (SM8850: 6-7 at 4.6-4.74 GHz against 0-5 at 3.62). Empty on a chip without a distinct Prime class,
+    // which makes the split a no-op there.
+    cpu_set_t prime{};
+    int prime_count = 0;
+    char prime_list[64] = "";  // "6-7"
 };
 
 uint64_t read_sys_u64(const char* path) {
@@ -570,6 +577,21 @@ const CpuLayout& cpu_layout() {
         }
         l.big_count = CPU_COUNT(&l.big);
         cpu_set_text(l.big, l.big_list, sizeof(l.big_list));
+        // D10: Prime = the fastest class, only when it is smaller than the rest and at least 5 % faster than the next
+        // one. A single-class chip (all cores equal) or a class of all cores never produces a Prime set.
+        if (keys.size() >= 2) {
+            const uint64_t fastest = keys.back(), second = keys[keys.size() - 2];
+            std::vector<int> members;
+            for (const auto& p : cpus) {
+                if (p.second == fastest) members.push_back(p.first);
+            }
+            if (!members.empty() && members.size() < static_cast<size_t>(l.cpus) &&
+                static_cast<double>(fastest) >= static_cast<double>(second) * 1.05) {
+                for (int c : members) CPU_SET(c, &l.prime);
+            }
+        }
+        l.prime_count = CPU_COUNT(&l.prime);
+        cpu_set_text(l.prime, l.prime_list, sizeof(l.prime_list));
     });
     return s_layout;
 }
@@ -588,33 +610,35 @@ void base_mask(cpu_set_t* out) {
     for (int c = 0; c < n; ++c) CPU_SET(c, out);
 }
 
-// D4b: binds the calling thread to the big cores it may use. `why` names the request in the log. Own threads may be
-// rebound without any permission; a core outside the app's cpuset is refused by the kernel (EINVAL), which is logged.
-void bind_self_to_big(const char* why) {
-    const CpuLayout& l = cpu_layout();
+// D4b/D10: binds the calling thread to `target` intersected with the cores it may use. `label` names the class in the
+// log ("big-core", "prime", "performance"). Own threads may be rebound without any permission; a core outside the app's
+// cpuset is refused by the kernel (EINVAL), which is logged.
+void bind_self_to_target(const cpu_set_t& target, const char* target_list, int target_count, const char* label,
+                         const char* why) {
     char name[32];
     current_thread_name(name, sizeof(name));
     const pid_t tid = gettid();
-    if (l.big_count == 0) {
+    if (target_count == 0) {
         static std::atomic<bool> s_logged{false};
         if (!s_logged.exchange(true, std::memory_order_relaxed)) {
-            CYP_LOGW("CYP_THR", "Big-core affinity (experiment): sysfs shows no faster core class (%d cores: %s); '%s' "
-                     "(tid %d, %s) and every other thread stay unbound (logged once)", l.cpus,
-                     l.classes[0] ? l.classes : "nothing readable", name, static_cast<int>(tid), why);
+            CYP_LOGW("CYP_THR", "Core split (experiment): sysfs shows no %s class (%d cores: %s, big %s); '%s' "
+                     "(tid %d, %s) and every other thread stay unbound (logged once)", label, cpu_layout().cpus,
+                     cpu_layout().classes[0] ? cpu_layout().classes : "nothing readable", cpu_layout().big_list, name,
+                     static_cast<int>(tid), why);
         }
         return;
     }
     cpu_set_t base, want;
     base_mask(&base);
-    CPU_AND(&want, &base, &l.big);
+    CPU_AND(&want, &base, &target);
     if (CPU_COUNT(&want) == 0) {
         static std::atomic<bool> s_logged{false};
         if (!s_logged.exchange(true, std::memory_order_relaxed)) {
             char base_txt[64];
             cpu_set_text(base, base_txt, sizeof(base_txt));
-            CYP_LOGW("CYP_THR", "Big-core affinity (experiment): the process may only use cores %s, none of the big "
-                     "cores %s (launcher CPU mask?); '%s' (tid %d, %s) stays unbound (logged once)", base_txt,
-                     l.big_list, name, static_cast<int>(tid), why);
+            CYP_LOGW("CYP_THR", "Core split (experiment): the process may only use cores %s, none of the %s cores %s "
+                     "(launcher CPU mask?); '%s' (tid %d, %s) stays unbound (logged once)", base_txt, label,
+                     target_list, name, static_cast<int>(tid), why);
         }
         return;
     }
@@ -631,14 +655,45 @@ void bind_self_to_big(const char* why) {
         char want_txt[64];
         cpu_set_text(want, want_txt, sizeof(want_txt));
         if (rc == 0) {
-            CYP_LOGI("CYP_THR", "Big-core affinity (experiment): '%s' (tid %d, %s) bound to cores %s (first %u logged)",
-                     name, static_cast<int>(tid), why, want_txt, kPolicyLogLimit);
+            CYP_LOGI("CYP_THR", "Core split (experiment): '%s' (tid %d, %s) bound to %s cores %s (first %u logged)",
+                     name, static_cast<int>(tid), why, label, want_txt, kPolicyLogLimit);
         } else {
-            CYP_LOGW("CYP_THR", "Big-core affinity (experiment): '%s' (tid %d, %s): sched_setaffinity(cores %s) "
+            CYP_LOGW("CYP_THR", "Core split (experiment): '%s' (tid %d, %s): sched_setaffinity(%s cores %s) "
                      "FAILED: errno %d %s; the thread stays where it was (first %u logged)", name,
-                     static_cast<int>(tid), why, want_txt, err, std::strerror(err), kPolicyLogLimit);
+                     static_cast<int>(tid), why, label, want_txt, err, std::strerror(err), kPolicyLogLimit);
         }
     }
+}
+
+// D4b: binds the calling thread to the big cores it may use.
+void bind_self_to_big(const char* why) {
+    const CpuLayout& l = cpu_layout();
+    bind_self_to_target(l.big, l.big_list, l.big_count, "big-core", why);
+}
+
+// D10: the set the Prime/Performance split asks for, or the big cores when the split asks for nothing.
+void bind_self_for_class(bool runtime_thread, const char* why) {
+    const CpuLayout& l = cpu_layout();
+    const int split = g_cpu_split.load(std::memory_order_relaxed);
+    if (split != 0 && l.prime_count > 0) {
+        if (runtime_thread && (split & 2)) {
+            cpu_set_t base, perf;
+            base_mask(&base);
+            CPU_ZERO(&perf);
+            for (int c = 0; c < 64; ++c) {
+                if (CPU_ISSET(c, &base) && !CPU_ISSET(c, &l.prime)) CPU_SET(c, &perf);
+            }
+            char perf_list[64];
+            cpu_set_text(perf, perf_list, sizeof(perf_list));
+            bind_self_to_target(perf, perf_list, CPU_COUNT(&perf), "performance", why);
+            return;
+        }
+        if (!runtime_thread && (split & 1)) {
+            bind_self_to_target(l.prime, l.prime_list, l.prime_count, "prime", why);
+            return;
+        }
+    }
+    bind_self_to_big(why);
 }
 
 // D4b: undoes bind_self_to_big (the thread asked for a lower QoS class).
@@ -693,15 +748,17 @@ void log_thread_policy_once() {
                       device::usable_cpu_count(), sys);
     }
     CYP_LOGI("CYP_THR", "Thread policy (runtime A/B, audit D4/D2): runtime threads %s | big-core affinity of QoS "
-             "user-interactive/initiated threads: %s | CPU count told to the game: %s | sched_yield: %s | QoS classes "
-             "-> nice: %s", rt, g_big_affinity.load(std::memory_order_relaxed) ? "ON (experiment)" : "off", cpus,
+             "user-interactive/initiated threads: %s | CPU split D10: %d | CPU count told to the game: %s | sched_yield: %s | "
+             "QoS classes -> nice: %s", rt, g_big_affinity.load(std::memory_order_relaxed) ? "ON (experiment)" : "off", g_cpu_split.load(std::memory_order_relaxed), cpus,
              g_staged_yield.load(std::memory_order_relaxed)
                  ? "STAGED (experiment): ~300 ns pause x4, then sched_yield to the 64th call in a row, then 50 us sleeps"
                  : "plain (each call is sched_yield)",
              qos ? "on" : "off (cyport_no_qos)");
-    CYP_LOGI("CYP_THR", "CPU layout (%s): %s | big cores (all but the slowest class): %s (%d of %d)",
+    CYP_LOGI("CYP_THR", "CPU layout (%s): %s | big cores (all but the slowest class): %s (%d of %d) | prime cores "
+             "(fastest class, split target): %s (%d of %d)",
              l.by_khz ? "cpuinfo_max_freq" : "cpu_capacity", l.classes[0] ? l.classes : "nothing readable",
-             l.big_count ? l.big_list : "none", l.big_count, l.cpus);
+             l.big_count ? l.big_list : "none", l.big_count, l.cpus,
+             l.prime_count ? l.prime_list : "none", l.prime_count, l.cpus);
 }
 
 }  // namespace
@@ -717,6 +774,27 @@ void set_big_core_affinity(bool enabled) {
     g_big_affinity.store(enabled, std::memory_order_relaxed);
     CYP_LOGI("CYP_THR", "Thread policy: big-core affinity of interactive QoS threads %s",
              enabled ? "ON (experiment)" : "off");
+    log_thread_policy_once();
+}
+
+// D10: the Prime / Performance split (see thread_policy.hpp). Bit 0 binds the game's interactive QoS threads to the
+// Prime cores, bit 1 binds the runtime's own frame threads to the Performance cores. Off by default; every mode logs
+// once whether the chip actually has a distinct Prime class, so a no-op run is visible in the log.
+void set_cpu_split(int mode) {
+    const int m = std::clamp(mode, 0, 3);
+    g_cpu_split.store(m, std::memory_order_relaxed);
+    const CpuLayout& l = cpu_layout();
+    if (m == 0) {
+        CYP_LOGI("CYP_THR", "Thread policy: CPU split off (Prime class %s)",
+                 l.prime_count ? l.prime_list : "not detected");
+    } else if (l.prime_count == 0) {
+        CYP_LOGW("CYP_THR", "Thread policy: CPU split mode %d asked for, but sysfs shows no distinct Prime class "
+                 "(%d cores: %s); every thread stays where the scheduler puts it", m, l.cpus,
+                 l.classes[0] ? l.classes : "nothing readable");
+    } else {
+        CYP_LOGI("CYP_THR", "Thread policy: CPU split mode %d (experiment): frame threads -> Prime %s%s",
+                 m, l.prime_list, (m & 2) ? ", runtime threads -> Performance" : "");
+    }
     log_thread_policy_once();
 }
 
@@ -792,11 +870,13 @@ void apply_runtime_thread_policy(const char* role) {
                      src ? std::strerror(serr) : "", src ? ")" : "", kPolicyLogLimit);
         }
     }
-    if (g_big_affinity.load(std::memory_order_relaxed)) bind_self_to_big(r);  // logs its own line
+    if (g_big_affinity.load(std::memory_order_relaxed) || g_cpu_split.load(std::memory_order_relaxed) != 0) {
+        bind_self_for_class(true, r);  // logs its own line
+    }
 }
 
 void reset_inherited_affinity() {
-    if (!g_big_affinity.load(std::memory_order_relaxed)) return;
+    if (!g_big_affinity.load(std::memory_order_relaxed) && g_cpu_split.load(std::memory_order_relaxed) == 0) return;
     cpu_set_t cur, base, big_part;
     if (sched_getaffinity(0, sizeof(cur), &cur) != 0) return;
     base_mask(&base);
@@ -906,10 +986,11 @@ extern "C" int darwin_pthread_set_qos_class_self_np(int qos_class, int relative_
                  !known ? "UNKNOWN class, kept at" : disabled ? "mapping off, kept at" : rc == 0 ? "set" : "FAILED to set",
                  known && !disabled ? nice_val : 0, err == EACCES || err == EPERM ? " (not permitted)" : "");
     }
-    if (known && g_big_affinity.load(std::memory_order_relaxed)) {
+    if (known && (g_big_affinity.load(std::memory_order_relaxed) || g_cpu_split.load(std::memory_order_relaxed) != 0)) {
         if (qos_class == kQosUserInteractive || qos_class == kQosUserInitiated) {
             if (!t_big_bound) {
-                bind_self_to_big(qos_class == kQosUserInteractive ? "QoS user-interactive" : "QoS user-initiated");
+                bind_self_for_class(false, qos_class == kQosUserInteractive ? "QoS user-interactive"
+                                                                            : "QoS user-initiated");
             }
         } else {
             unbind_self("QoS below user-initiated");

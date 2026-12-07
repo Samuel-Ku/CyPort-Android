@@ -23,6 +23,9 @@ struct MarkerSettings {
     // --- Markers next to the game folder ---
     bool no_autorelease = false;   // cyport_no_autorelease: -autorelease is a no-op again (before 0.1.96)
     bool no_qos = false;           // cyport_no_qos: Darwin QoS classes are not mapped to thread priorities
+    // cyport_cpu_split: D10 Prime/Performance split mode (0-3) for this run, overriding the launcher's A/B bits;
+    // -1 = the file is not there.
+    int cpu_split = -1;
     bool gbuffer_null_fs = false;  // cyport_gbuffer_null_fs: G-buffer fragment shaders replaced (measurement)
     bool gbuffer_null_vs = false;  // cyport_gbuffer_null_vs: G-buffer vertex shaders replaced too (measurement)
     bool heap_placement = false;   // cyport_heap_placement: MTLHeap resources placed in the heap's blocks

@@ -75,6 +75,8 @@ object CyPortJni {
     const val EXP_RAM_8GB = 0x200000  // 0.1.285: behave like an 8 GB phone (GPU memory balloon + 8 GB budgets)
     const val EXP_ARGS_RING_DELAY = 0x400000  // 0.1.294: args ring chunks idle 16 presents (Adreno 830 A/B)
     const val EXP_TURNIP_AUTO = 0x800000  // 0.1.295: Turnip chooses GMEM / sysmem itself (no forced TU_DEBUG=sysmem)
+    const val EXP_CPU_SPLIT_PRIME = 0x1000000  // D10: interactive game threads -> Prime cores (SM8850: 6-7)
+    const val EXP_CPU_SPLIT_RUNTIME_PERF = 0x2000000  // D10: the runtime's frame threads -> Performance cores
     const val EXP_CPU_COUNT_SHIFT = 16// 4 bits: CPU count told to the game, 0 = the system's
     const val EXP_CPU_COUNT_MASK = 0xF shl EXP_CPU_COUNT_SHIFT
 

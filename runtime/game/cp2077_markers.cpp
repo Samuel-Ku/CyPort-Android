@@ -86,6 +86,18 @@ MarkerSettings read_marker_settings(const std::string& game_root, const std::str
         m.no_qos = true;
         CYP_LOGW(kTag, "%s exists: QoS classes are not mapped to thread priorities", p.c_str());
     }
+    // D10: the Prime / Performance split without the launcher, for an A/B run from adb: the file holds the mode 0-3
+    // (0 off, 1 frame threads -> Prime, 2 also runtime threads -> Performance, 3 both).
+    if (const std::string p = marker("cyport_cpu_split"); file_exists(p)) {
+        const auto words = read_words(p, 8);
+        const int v = words.empty() ? 0 : std::atoi(words.c_str());
+        if (v >= 0 && v <= 3) {
+            m.cpu_split = v;
+            CYP_LOGW(kTag, "%s: CPU split mode %d for this run (overrides the launcher bits)", p.c_str(), v);
+        } else {
+            CYP_LOGW(kTag, "%s: '%s' is not a mode 0-3; ignored", p.c_str(), words.c_str());
+        }
+    }
     // Measurement: a constant fragment shader (same varyings) in the G-buffer pipelines = the fragment-shader share
     // of the G-buffer pass time.
     if (const std::string p = marker("cyport_gbuffer_null_fs"); file_exists(p)) {

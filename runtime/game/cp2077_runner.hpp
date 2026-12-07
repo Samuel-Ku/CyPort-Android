@@ -86,6 +86,13 @@ struct RunnerConfig {
     static constexpr uint32_t kExpRam8Gb = 0x200000u;          // 8 GB phone: GPU memory balloon + 8 GB budgets
     static constexpr uint32_t kExpArgsRingDelay = 0x400000u;   // args ring chunks idle 16 presents (= marker cyport_args_ring_delay)
     static constexpr uint32_t kExpTurnipAuto = 0x800000u;      // no forced TU_DEBUG=sysmem (= marker cyport_turnip_gmem)
+    // D10 (SM8850 Prime / Performance split): bit 0 binds the game's interactive QoS threads to the Prime cores, bit 1
+    // binds the runtime's own frame threads to the Performance cores. Both off = the scheduler decides, as before.
+    static constexpr uint32_t kExpCpuSplitPrime = 0x1000000u;        // darwin::set_cpu_split bit 0
+    static constexpr uint32_t kExpCpuSplitRuntimePerf = 0x2000000u;  // darwin::set_cpu_split bit 1
+    static constexpr int exp_cpu_split(uint32_t flags) {
+        return (flags & kExpCpuSplitPrime ? 1 : 0) | (flags & kExpCpuSplitRuntimePerf ? 2 : 0);
+    }
     static constexpr uint32_t kExpCpuCountShift = 16u;         // bits 16-19: darwin::set_reported_cpu_count, 0 = system
     static constexpr uint32_t kExpCpuCountMask = 0xFu << kExpCpuCountShift;
     static constexpr uint32_t exp_cpu_count(uint32_t flags) { return (flags & kExpCpuCountMask) >> kExpCpuCountShift; }
@@ -94,6 +101,7 @@ struct RunnerConfig {
                                          kAbLegacyRuntimeThreads | kAbLegacySpatialAudio | kAbLegacyVkDispatch |
                                          kAbLegacyPrivateMapped | kAbLegacyAllocation | kAbLegacyModuleIds | kExpBigCoreAffinity |
                                          kExpStagedYield | kExpQcomUboCbuffers | kExpBcDecode | kExpNoRobustImage | kExpRam8Gb | kExpArgsRingDelay | kExpTurnipAuto |
+                                         kExpCpuSplitPrime | kExpCpuSplitRuntimePerf |
                                          kExpCpuCountMask;
     uint32_t ab_flags = 0;
 };
