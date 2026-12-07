@@ -996,6 +996,7 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
         val height = gameHeight
 
         val gameRoot = intent.getStringExtra(EXTRA_GAME_ROOT) ?: "/sdcard/cyport-android/game"
+        maybeAutoContinue(gameRoot)
         val dataDir = intent.getStringExtra(EXTRA_DATA_DIR) ?: File(filesDir, "cp2077_data").absolutePath
         val logPath = intent.getStringExtra(EXTRA_LOG_PATH) ?: ""
         val alarmSec = intent.getIntExtra(EXTRA_ALARM_SEC, 15)
@@ -1204,6 +1205,32 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
     @Deprecated("Deprecated in Java")
     override fun onBackPressed() {
         handleBack()
+    }
+
+
+    /**
+     * Experiment builds only, for unattended A/B runs: when a marker file `cyport_auto_continue` sits next to the game
+     * folder, the port presses A every 3 s for the first two minutes. That walks the boot logos, the title screen and
+     * the main menu's "Continue" without a human - the screens the virtual pad cannot reach through injected taps.
+     * Without the file nothing happens.
+     */
+    private fun maybeAutoContinue(gameRoot: String) {
+        val marker = File(File(gameRoot).parentFile, "cyport_auto_continue")
+        if (!marker.exists()) return
+        val handler = Handler(Looper.getMainLooper())
+        val endAt = System.currentTimeMillis() + 120_000L
+        val press = object : Runnable {
+            override fun run() {
+                if (System.currentTimeMillis() > endAt) {
+                    CyPortJni.nativeSetGamepadState(0, 0f, 0f, 0f, 0f, 0f, 0f)
+                    return
+                }
+                CyPortJni.nativeSetGamepadState(1, 0f, 0f, 0f, 0f, 0f, 0f)  // BTN_A = bit 0
+                handler.postDelayed({ CyPortJni.nativeSetGamepadState(0, 0f, 0f, 0f, 0f, 0f, 0f) }, 150L)
+                handler.postDelayed(this, 3000L)
+            }
+        }
+        handler.postDelayed(press, 6000L)
     }
 
     override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
