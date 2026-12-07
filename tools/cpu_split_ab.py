@@ -28,8 +28,12 @@ GAME_DEFAULT = "/sdcard/Download/games/CP2077"
 PUMPING = re.compile(r"Frame pacing 10\.0s: frames=(\d+) \(([\d.]+) fps[^)]*\) draws/frame=([\d.]+) \| GPU busy (\d+)%")
 
 
+SERIAL = ""  # --serial; empty = adb's own choice
+
+
 def adb(*args: str) -> str:
-    return subprocess.run(["adb", *args], capture_output=True, text=True).stdout.strip()
+    cmd = ["adb"] + (["-s", SERIAL] if SERIAL else []) + list(args)
+    return subprocess.run(cmd, capture_output=True, text=True).stdout.strip()
 
 
 def newest_log(game_root: str) -> str:
@@ -135,12 +139,15 @@ def run_arms_live(pkg: str, game_root: str, arms: list[int], seconds: int, settl
 
 def main() -> int:
     ap = argparse.ArgumentParser()
+    ap.add_argument("--serial", default="", help="adb serial, e.g. 192.168.1.13:5555 (empty = adb's choice)")
     ap.add_argument("--package", default=PKG_DEFAULT)
     ap.add_argument("--game-root", default=GAME_DEFAULT)
     ap.add_argument("--arms", default="0,3,3,0", help="split modes in run order (ABBA by default)")
     ap.add_argument("--seconds", type=int, default=120, help="measurement window per arm")
     ap.add_argument("--settle", type=int, default=25, help="seconds after a mode switch before measuring")
     args = ap.parse_args()
+    global SERIAL
+    SERIAL = args.serial
 
     arms = [int(a) for a in args.arms.split(",") if a.strip()]
     results = run_arms_live(args.package, args.game_root, arms, args.seconds, args.settle)
