@@ -266,3 +266,32 @@ absolute per-execute numbers should be re-taken once the profile can be held.
 The architecture rules that follow are unchanged and worth carrying into D4: one graph per frame (a single
 `graphExecute` for the whole upscaler including the DepthToSpace pack), and `graphExecuteAsync` so the per-execute
 handoff hides behind the GPU pass instead of blocking the render thread.
+
+## Upscaler latency budget on the Hexagon (2026-12-08): 0.95 ms at 540p, 1.58 ms at 720p
+
+First end-to-end measurement of the shape D4 would actually run: a compact CNN upscaler built as a QNN graph and
+compiled for the Hexagon (`model/npu_model_anime.cpp`).
+
+Topology (parametric; `model/npu_model_anime.cpp`): input 1 x H x W x 4 uint8 (RGBA) -> conv 3x3 4->C + activation ->
+conv 3x3 C->C + activation (repeated) -> final conv 3x3 C->16, i.e. the activation map a DepthToSpace x2 would pack into
+RGBA at 2H x 2W. Weights are generated: this measures cost, not quality.
+
+`qnn-throughput-net-run`, HTP backend, `perfProfile: burst`, 100 executions:
+
+| input | topology | avg | min | max | effective GFLOP/s |
+|---|---|---|---|---|---|
+| 960x540 (540p) | 2 conv layers, 8 channels, final 16 | **952 us** | 778 us | 6962 us | ~2.2 T |
+| 1280x720 (720p) | same | **1580 us** | 1444 us | 9103 us | ~2.35 T |
+
+Against the frame budgets: **~5.7 % of a 60 FPS frame** (16.7 ms) at 540p and **~9.5 %** at 720p; ~11 % and ~19 % of a
+120 FPS frame (8.3 ms). The upscaler's compute is not the constraint.
+
+Notes:
+
+- The `DepthToSpace` pack does not validate on this backend, so the graph outputs the 16-channel map (960x540x16 =
+  8.3 MB) and the RGBA interleave moves to the GPU composite shader, where it is free. That is also the cheaper design:
+  it keeps the NPU graph purely convolutional.
+- Effective throughput (~2.2-2.35 TFLOP/s) is below the 4.0 TFLOP/s measured on a pure conv, as expected for a chain
+  of small-channel layers: more per-layer overhead, less arithmetic intensity.
+- The 4-layer/16-channel variant built and compiled but its throughput run failed on the device; that data point is
+  missing rather than estimated.
