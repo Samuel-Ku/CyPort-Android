@@ -9,6 +9,7 @@ Usage: python3 probes/npu_probe/build_and_run.py
 
 from __future__ import annotations
 
+import os
 import shutil
 import subprocess
 import sys
@@ -51,12 +52,21 @@ def main() -> int:
     (WORK / "dex").mkdir(parents=True)
     (WORK / "apk" / "lib" / "arm64-v8a").mkdir(parents=True)
 
+    # With the QAIRT headers the probe can go all the way to QnnDevice_create (the real "can this app reach the
+    # Hexagon" test); without them it stops after QnnInterface_getProviders.
+    qnn_include = Path(os.environ.get("QNN_INCLUDE", ROOT / "work" / "qairt" / "include"))
     so = WORK / "apk" / "lib" / "arm64-v8a" / "libnpuprobe.so"
-    run([
+    compile_cmd = [
         CLANGXX, "-std=c++17", "-O2", "-shared", "-fPIC",
         PROBE_DIR / "cpp" / "npu_probe.cpp", "-o", so,
         "-lneuralnetworks", "-landroid", "-llog", "-ldl", "-static-libstdc++",
-    ])
+    ]
+    if (qnn_include / "QnnInterface.h").exists():
+        compile_cmd.append(f"-I{qnn_include}")
+        print(f"QAIRT headers: {qnn_include} (device test enabled)")
+    else:
+        print(f"QAIRT headers: not found at {qnn_include} (probe stops after the provider check)")
+    run(compile_cmd)
 
     run([JAVAC, "--release", "17", "-cp", PLATFORM_JAR, "-d", WORK / "classes",
          PROBE_DIR / "src" / "com" / "cyport" / "android" / "npuprobe" / "ProbeActivity.java"])

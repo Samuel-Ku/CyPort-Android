@@ -3,6 +3,14 @@
     package="com.cyport.android.npuprobe">
 
     <application android:label="CyPort NPU probe" android:hasCode="true" android:extractNativeLibs="true">
+        <!-- Vendor public libraries (see /vendor/etc/public.libraries.txt). Since Android 12 a plain app must declare them
+                 here, otherwise dlopen() reports "not found" even though the library is listed as public. The QNN HTP transport
+                 stub needs libcdsprpc.so (fastrpc); the others are its siblings on this platform. -->
+        <uses-native-library android:name="libcdsprpc.so" android:required="false" />
+        <uses-native-library android:name="libsdsprpc.so" android:required="false" />
+        <uses-native-library android:name="libadsprpc.so" android:required="false" />
+
+
         <activity android:name=".ProbeActivity" android:exported="true">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />

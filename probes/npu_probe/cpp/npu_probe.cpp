@@ -33,6 +33,17 @@
 #include <string>
 #include <vector>
 
+#if defined(__has_include)
+#if __has_include("QnnInterface.h")
+#define CYP_HAVE_QNN_HEADERS 1
+#include "QnnBackend.h"
+#include "QnnCommon.h"
+#include "QnnDevice.h"
+#include "QnnHtpCommon.h"
+#include "QnnInterface.h"
+#endif
+#endif
+
 namespace {
 
 std::vector<std::string> g_lines;
@@ -50,6 +61,7 @@ bool g_nnapi_accelerator = false;
 bool g_qnn_loaded = false;      // libQnnHtp.so came from the app itself
 bool g_qnn_provider = false;    // QnnInterface_getProviders returned at least one backend
 bool g_qnn_bundled_any = false; // at least one QNN file sits in the app's native library directory
+bool g_qnn_device = false;      // QnnDevice_create succeeded: the Hexagon is reachable from this app
 
 // ---- route A: the QNN client that the app ships itself ------------------------------------------------------------
 
@@ -115,12 +127,49 @@ void probe_bundled_qnn(const std::string& lib_dir) {
     uint32_t count = 0;
     const uint64_t rc = get_providers(&providers, &count);
     add("QnnInterface_getProviders rc=0x%llx providers=%u", static_cast<unsigned long long>(rc), count);
-    if (rc == 0 && count > 0 && providers) {
-        g_qnn_provider = true;
-        add("route_a=PROVIDER_LOADED (next: QnnDevice_create from the HTP provider, needs the SDK headers)");
-    } else {
+    if (rc != 0 || count == 0 || !providers) {
         add("route_a=PROVIDER_EMPTY (libQnnHtp.so loaded but no backend was returned)");
+        return;
     }
+    g_qnn_provider = true;
+
+#ifdef CYP_HAVE_QNN_HEADERS
+    // The real test: create the backend and the device. deviceCreate is what loads the v81 skeleton onto the cDSP, so
+    // its return code is the answer to "can this app reach the Hexagon?".
+    const auto* list = reinterpret_cast<const QnnInterface_t* const*>(providers);
+    const QnnInterface_t* htp_provider = nullptr;
+    for (uint32_t i = 0; i < count; ++i) {
+        if (!list[i]) continue;
+        add("provider[%u] backendId=%u name=%s", i, list[i]->backendId,
+            list[i]->providerName ? list[i]->providerName : "(null)");
+        if (!htp_provider && list[i]->backendId == QNN_BACKEND_ID_HTP) htp_provider = list[i];
+    }
+    if (!htp_provider) htp_provider = list[0];
+
+    const auto& api = htp_provider->QNN_INTERFACE_VER_NAME;
+    Qnn_BackendHandle_t backend = nullptr;
+    Qnn_DeviceHandle_t device = nullptr;
+    const uint64_t rc_backend = api.backendCreate(nullptr, nullptr, &backend);
+    add("QnnBackend_create rc=0x%llx backend=%s", static_cast<unsigned long long>(rc_backend),
+        backend ? "ok" : "null");
+    if (rc_backend == QNN_SUCCESS && backend) {
+        const uint64_t rc_device = api.deviceCreate(nullptr, nullptr, &device);
+        add("QnnDevice_create rc=0x%llx device=%s", static_cast<unsigned long long>(rc_device),
+            device ? "ok" : "null");
+        if (rc_device == QNN_SUCCESS && device) {
+            g_qnn_device = true;
+            add("route_a=DEVICE_CREATED (the HTP backend created a device: the Hexagon is reachable)");
+            api.deviceFree(device);
+        } else {
+            add("route_a=DEVICE_FAILED (backend loaded, but no device: skeleton/signing/permission problem)");
+        }
+        api.backendFree(backend);
+    } else {
+        add("route_a=BACKEND_FAILED");
+    }
+#else
+    add("route_a=PROVIDER_LOADED (SDK headers absent: build with the QAIRT include dir for the device test)");
+#endif
 }
 
 // ---- route B: the phone's own vendor libraries (diagnostic only) ----------------------------------------------------
@@ -200,7 +249,7 @@ void probe_files() {
 extern "C" JNIEXPORT jobjectArray JNICALL
 Java_com_cyport_android_npuprobe_ProbeActivity_nativeRun(JNIEnv* env, jclass /*clazz*/, jstring lib_dir) {
     g_lines.clear();
-    g_qnn_loaded = g_qnn_provider = g_qnn_bundled_any = false;
+    g_qnn_loaded = g_qnn_provider = g_qnn_bundled_any = g_qnn_device = false;
     g_nnapi_accelerator = false;
 
     const char* dir = lib_dir ? env->GetStringUTFChars(lib_dir, nullptr) : nullptr;
@@ -220,7 +269,9 @@ Java_com_cyport_android_npuprobe_ProbeActivity_nativeRun(JNIEnv* env, jclass /*c
     probe_dlopen("/vendor/lib64/libSNPE.so");
     probe_files();
 
-    if (g_qnn_provider) {
+    if (g_qnn_device) {
+        add("verdict=QNN_DEVICE_CREATED (NPU reachable: QnnDevice_create succeeded on the HTP backend)");
+    } else if (g_qnn_provider) {
         add("verdict=QNN_PROVIDER_LOADED");
     } else if (g_qnn_loaded) {
         add("verdict=QNN_LOADED_NO_PROVIDER");
