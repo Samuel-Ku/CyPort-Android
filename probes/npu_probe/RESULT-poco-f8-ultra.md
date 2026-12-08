@@ -134,3 +134,27 @@ What it says:
 
 Consequence for D3: an NPU upscaler is only worth designing if it can be **quantized to int8 end to end**. In float32
 the NPU has no advantage over the GPU it would sit behind.
+
+## Correction (2026-12-08, later the same day): the profile and the precision were wrong experiments
+
+The numbers above were measured at `high_performance`, which on Hexagon lets DCVS drop clocks between executions, and
+the float graph was fed as float32, which the HTP has no native path for. Re-measured with `burst` /
+`sustained_high_performance` and with a half-precision variant (`model/npu_model_fp16.cpp`):
+
+| graph | backend | precision | profile | avg us | min us | GFLOP/s avg |
+|---|---|---|---|---|---|---|
+| 0.604 GFLOPs | HTP | fp32 | high_performance | 2557-3175 | 1423 | ~205 |
+| 0.604 GFLOPs | HTP | fp16 | high_performance | 1562 | 1493 | ~387 |
+| **0.604 GFLOPs** | **HTP** | **fp16** | **burst** | **295** | **203** | **~2050** |
+| 0.604 GFLOPs | GPU | fp16 | default | 1073 | 932 | ~563 |
+| 0.604 GFLOPs | GPU | fp32 | default | 2289-4340 | 1561 | ~200 |
+| 0.604 GFLOPs | CPU | fp32 | default | 3675 | 1954 | ~165 |
+| 1.21 GFLOPs | HTP | int8 | high_performance | 1523-1561 | 266-338 | ~780 |
+| **1.21 GFLOPs** | **HTP** | **int8** | **burst** | **294-316** | **224-228** | **~3900-4100** |
+| 1.21 GFLOPs | CPU | int8 | default | 8364-12904 | 3821 | ~125 |
+
+- **BURST is worth 5x** (fp16 1562 -> 295 us, int8 ~1550 -> ~305 us). A production NPU path must hold it for the session.
+- **fp16 removes the FP32 penalty**: ~205 -> ~2050 GFLOP/s at the same profile.
+- **At peak the NPU beats the GPU by ~3.6x** on identical fp16 work and the CPU by ~28-42x at int8.
+- **int8 is ~2x fp16 per FLOP** (4.0 vs 2.05 TFLOP/s) - quantized remains the target, with a demonstrated fp16 fallback.
+- The earlier avg/min "jitter" was DCVS ramping, not scheduler noise: it collapses under BURST.
