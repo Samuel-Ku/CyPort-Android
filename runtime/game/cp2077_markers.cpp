@@ -86,6 +86,13 @@ MarkerSettings read_marker_settings(const std::string& game_root, const std::str
         m.no_qos = true;
         CYP_LOGW(kTag, "%s exists: QoS classes are not mapped to thread priorities", p.c_str());
     }
+    // The NPU upscaler without the launcher entry: the file holds "npu" (or 1) to select it for this run.
+    if (const std::string p = marker("cyport_upscaler"); file_exists(p)) {
+        const auto words = read_words(p, 8);
+        m.upscaler_npu = words.find("npu") != std::string::npos || words == "1";
+        CYP_LOGW(kTag, "%s: MetalFX upscaler %s for this run", p.c_str(),
+                 m.upscaler_npu ? "NPU (Hexagon)" : "unchanged");
+    }
     // The thermal governor without the launcher, for an A/B run from adb: the file holds 1 (on) or 0 (off).
     if (const std::string p = marker("cyport_thermal_gov"); file_exists(p)) {
         const auto words = read_words(p, 8);

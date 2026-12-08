@@ -26,6 +26,7 @@ import toolchain  # noqa: E402
 ROOT = Path(__file__).resolve().parents[1]
 APP_DIR = ROOT / "android-app"
 WORK = ROOT / "work" / "apk_build"
+NPU_SDK: Path | None = None  # --npu-sdk: QAIRT SDK root (include/, lib/, model/); None = a build without the NPU
 OUT_APK = ROOT / "work" / "CyPort-Android.apk"
 # The same build under a benchmark app's package name (--ludashi), installable next to the main one.
 OUT_APK_LUDASHI = ROOT / "work" / "CyPort-Android-ludashi.apk"
@@ -352,6 +353,51 @@ def install_variants(variants: list[tuple[str, str, str | None, Path]], base_pac
         run([ADB, "-s", serial, "shell", "am", "start", "-n", f"{tags[target]}/{base_package}.MainActivity"])
 
 
+def package_npu_sdk(version_name: str) -> None:
+    """Copies the QAIRT HTP runtime into the APK and builds libqnn_anime.so from the model sources.
+
+    The skel (libQnnHtpV81Skel.so) is loaded by the cDSP's FastRPC driver from ADSP_LIBRARY_PATH, which the runtime sets
+    to its own native library directory, so extractNativeLibs="true" in the manifest is what makes the DSP path work.
+    """
+    assert NPU_SDK is not None
+    lib_dir = WORK / "lib" / "arm64-v8a"
+    shipped = ["libQnnHtp.so", "libQnnSystem.so", "libQnnHtpV81Stub.so", "libQnnHtpV81Skel.so"]
+    for name in shipped:
+        src = NPU_SDK / "lib" / name
+        if not src.exists():
+            raise SystemExit(f"--npu-sdk: {src} is missing (the HTP runtime for v81 is required)")
+        shutil.copy2(src, lib_dir / name)
+        print(f">> shipped {name}")
+
+    model_src = NPU_SDK / "model"
+    sources = [ROOT / "probes" / "npu_probe" / "model" / "npu_model_anime.cpp"]
+    for name in ("QnnModel.cpp", "QnnWrapperUtils.cpp", "linux/QnnModelPal.cpp"):
+        p = model_src / name
+        if not p.exists():
+            raise SystemExit(f"--npu-sdk: {p} is missing (needed to build the model library)")
+        sources.append(p)
+    out = lib_dir / "libqnn_anime.so"
+    run([
+        CLANGXX,
+        TARGET,
+        "-std=c++17",
+        "-O2",
+        "-shared",
+        "-fPIC",
+        "-DNDEBUG",
+        "-DZERO_RESIDUAL",  # stub weights: the NPU writes the zero-residual value (128), so the picture is the base frame
+        f"-I{model_src}",
+        f"-I{NPU_SDK / 'include'}",
+        *[str(p) for p in sources],
+        "-o",
+        str(out),
+        "-ldl",
+        "-llog",
+        "-static-libstdc++",
+    ])
+    print(f">> built {out.name} (stub weights, zero residual)")
+
+
 def main() -> int:
     sys.stdout.reconfigure(line_buffering=True)  # keep our lines in order with the tools' own output
     parser = argparse.ArgumentParser(description="Build the CyPort-Android APK")
@@ -371,11 +417,21 @@ def main() -> int:
     parser.add_argument("--ludashi-package", default="com.ludashi.benchmark",
                         help="Package name of the second variant (default: com.ludashi.benchmark)")
     parser.add_argument("--clean", action="store_true", help="Drop the object cache: recompile every source")
+    parser.add_argument("--npu-sdk", type=Path, metavar="DIR", default=None,
+                        help="QAIRT SDK directory (include/, lib/, model/): compiles the NPU upscaler with the SDK "
+                             "headers, ships libQnnHtp*/libQnnSystem and builds the model library (libqnn_anime.so). "
+                             "Without it the NPU module is a stub and the APK is exactly as before")
     parser.add_argument("--validation-layer", type=Path, metavar="SO",
                         help="DEBUG builds only: put this arm64 libVkLayer_khronos_validation.so (Khronos "
                              "Vulkan-ValidationLayers Android release, Apache-2.0) into the APK; the marker file "
                              "cyport_vk_validation turns it on. Never for a release.")
     args = parser.parse_args()
+    global NPU_SDK
+    if args.npu_sdk is not None:
+        sdk = args.npu_sdk.resolve()
+        if not (sdk / "include" / "QnnInterface.h").exists() or not (sdk / "lib").is_dir():
+            parser.error(f"--npu-sdk {sdk}: expected include/QnnInterface.h and lib/")
+        NPU_SDK = sdk
 
     if args.deps_only:
         toolchain.ensure(download_missing=not args.no_download, accept_licenses=args.accept_licenses)
@@ -416,6 +472,7 @@ def main() -> int:
         # headers that use one (checked 2026-11-28, docs/optimization-audit-7.md, 4.2).
         "-DNDEBUG",
         f"-I{ROOT / 'runtime'}",
+        *([f"-I{NPU_SDK / 'include'}"] if NPU_SDK is not None else []),
     ]
     so_out = WORK / "lib" / "arm64-v8a" / "libcyport.so"
     objs = compile_units(
@@ -468,6 +525,11 @@ def main() -> int:
         version_name,
         hook_out,
     )
+
+    # 1b2. The NPU path (--npu-sdk only): the QAIRT HTP runtime and the compiled model. Kept inside this flag so a plain
+    # build neither ships nor depends on the SDK; without it the npu_upscaler module compiles to its stub.
+    if NPU_SDK is not None:
+        package_npu_sdk(version_name)
 
     # 1c. libcyp_lsfg.so: LSFG frame generation (third-party engine + DXBC translator, see android-app/CMakeLists.txt).
     # A library of its own with its own C++ runtime; libcyport.so opens it with dlopen when the player supplied a

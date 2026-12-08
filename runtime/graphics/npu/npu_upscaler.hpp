@@ -29,7 +29,8 @@ struct Config {
 // Before the first frame (the runner). Opens the libraries and builds the context; failure is logged, not fatal.
 void configure(const Config& cfg);
 // The runner's variant: reads CYPORT_NPU_UPSCALE (0/1) and derives the library directory from this module's location.
-void configure_from_environment();
+// `enable` forces it on for a run where the launcher has no switch yet (the cyport_upscaler marker).
+void configure_from_environment(bool enable = false);
 void shutdown();
 
 bool armed();

@@ -14,6 +14,7 @@
 #include "QnnModel.hpp"
 #include "QnnOpDef.h"
 
+#include <algorithm>
 #include <string>
 #include <vector>
 
@@ -50,11 +51,25 @@ std::vector<int32_t> g_slope;              // prelu slopes, int32 (quantized)
 
 void fill(std::vector<uint8_t>& w, size_t n, uint32_t seed) {
     w.resize(n);
+#ifdef ZERO_RESIDUAL
+    // Stub build (--npu-sdk without trained weights): every weight zero, so the graph output is the bias of the last
+    // convolution, i.e. the quantized zero residual. The composite then shows the untouched base frame while the NPU
+    // still executes the graph every frame - the path is verified without training.
+    (void)seed;
+    std::fill(w.begin(), w.end(), 0);
+#else
     for (size_t i = 0; i < n; ++i) w[i] = static_cast<uint8_t>((i * 37 + seed * 11) % 256);
+#endif
 }
 void fill_i32(std::vector<int32_t>& w, size_t n, int32_t base) {
     w.resize(n);
+#ifdef ZERO_RESIDUAL
+    // Bias 0 in the zero-point-128 domain: the dequantized output is exactly the zero residual.
+    (void)base;
+    std::fill(w.begin(), w.end(), 0);
+#else
     for (size_t i = 0; i < n; ++i) w[i] = (static_cast<int32_t>(i % 5) - 2) + base;
+#endif
 }
 
 Qnn_QuantizeParams_t quant(float scale, int32_t offset) {

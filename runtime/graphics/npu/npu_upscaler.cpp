@@ -169,6 +169,9 @@ void worker_run() {
 
 bool open_libraries(const Config& cfg) {
     auto& q = qnn();
+    // The cDSP's FastRPC driver dlopens the HTP skel (libQnnHtpV81Skel.so) from the directory in ADSP_LIBRARY_PATH, so it
+    // must point at the app's native library directory before the backend initialises the DSP.
+    if (!cfg.lib_dir.empty()) ::setenv("ADSP_LIBRARY_PATH", cfg.lib_dir.c_str(), 1);
     const std::string dir = cfg.lib_dir.empty() ? std::string() : cfg.lib_dir + "/";
     q.htp = ::dlopen((dir + "libQnnHtp.so").c_str(), RTLD_NOW | RTLD_LOCAL);
     if (!q.htp) {
@@ -309,10 +312,10 @@ void configure(const Config& cfg) {
 #endif
 }
 
-void configure_from_environment() {
+void configure_from_environment(bool enable) {
     Config cfg;
     const char* flag = ::getenv("CYPORT_NPU_UPSCALE");
-    cfg.enabled = flag && flag[0] && flag[0] != '0';
+    cfg.enabled = enable || (flag && flag[0] && flag[0] != '0');
     cfg.model_name = "libqnn_anime.so";
     Dl_info info = {};
     if (::dladdr(reinterpret_cast<void*>(&configure_from_environment), &info) && info.dli_fname) {

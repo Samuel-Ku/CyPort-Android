@@ -962,6 +962,18 @@ void encode(CypMTLFXScaler* s, CypMTLCommandBuffer* cb) {
         if (impl == kImplNpu) {
             // The NPU wrote (or is still writing) the residual for a previous frame; this pass folds it into the output.
             // With no ready slot it outputs the plain base frame, so a switch never shows a black frame.
+            // The ring is created on the first NPU frame (the Vulkan device only exists now), and recreated when the
+            // render resolution changes. Registration with the HTP happens here, once.
+            if (::cyport::gfx::npu::armed() && !::cyport::gfx::npu::wanted()) {
+                ::cyport::gfx::npu::RingConfig rc;
+                rc.physical = g_vk->physical_device();
+                rc.device = g_vk->device();
+                rc.width = static_cast<uint32_t>(s->color->width);
+                rc.height = static_cast<uint32_t>(s->color->height);
+                rc.usage = AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE | AHARDWAREBUFFER_USAGE_GPU_FRAMEBUFFER |
+                           AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN | AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN;
+                ::cyport::gfx::npu::create_ring(rc);
+            }
             const bool out_is_storage = direct_out;
             // Handoff: copy this frame into the slot the NPU worker will read. RGBA8 is a plain copy, BGRA8 a blit
             // (the driver converts), anything else (FP16 HDR) is skipped for now - the composite still runs on the

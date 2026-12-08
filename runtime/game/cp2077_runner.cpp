@@ -2359,7 +2359,12 @@ int run_cp2077(const RunnerConfig& cfg) {
     configure_frame_generation(cfg);
     // NPU upscaler: feature-flagged (CYPORT_NPU_UPSCALE=1, CYPORT_NPU_FRAME=WxH) and entirely optional - it logs one
     // line and reports unavailable when the libraries or the model are missing, exactly like frame generation.
-    gfx::npu::configure_from_environment();
+    gfx::npu::configure_from_environment(markers.upscaler_npu);
+    if (markers.upscaler_npu) {
+        // The launcher has no entry for the third implementation yet: a marker selects it for this run.
+        gfx::metal::set_mtlfx_upscaler(2);
+        CYP_LOGW(kTag, "MetalFX upscaler: NPU (Hexagon) selected by the cyport_upscaler marker");
+    }
     // Thermal governor: opt-in (CYPORT_THERMAL_GOV=1). Switches the MetalFX upscaler implementation when the ADPF
     // thermal headroom says the device is heading for throttling, and switches back once it has cooled; the switch
     // itself is applied per frame on the render thread (metal_runtime_present.inl).
