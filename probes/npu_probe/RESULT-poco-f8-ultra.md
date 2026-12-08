@@ -42,6 +42,30 @@ transport stub, and calls `QnnInterface_getProviders`. Verdicts it reports:
 
 The NNAPI and `/vendor` checks stay in the report as diagnostics, explicitly marked as "not the verdict".
 
+## Run of the corrected probe (2026-12-08, no QAIRT files supplied)
+
+```
+native_lib_dir=/data/app/~~u_V7hde2J8UWNRyDagnENA==/com.cyport.android.npuprobe-c8E3sy1yNYo9PUfKLWysew==/lib/arm64
+ADSP_LIBRARY_PATH=/data/app/~~u_V7hde2J8UWNRyDagnENA==/com.cyport.android.npuprobe-c8E3sy1yNYo9PUfKLWysew==/lib/arm64
+bundled libQnnHtp.so=MISSING
+bundled libQnnSystem.so=MISSING
+bundled libQnnHtpV81Stub.so=MISSING
+bundled libQnnHtpV81Skel.so=MISSING
+dlopen bundled libQnnHtp.so=FAIL dlopen failed: library "libQnnHtp.so" not found
+route_a=NOT_TESTED (the QNN client libraries are not in this APK)
+--- diagnostics (not the verdict) ---
+nnapi_device_count=1 (rc=0)
+nnapi_device[0]=nnapi-reference type=2 feature=1000008
+dlopen /vendor/lib64/libSNPE.so=FAIL ... is not accessible for the namespace "clns-10"
+node /dev/fastrpc-cdsp readable=1 open(RDWR)=FAIL Permission denied
+verdict=NEEDS_QNN_LIBS (put libQnnHtp.so, libQnnSystem.so, libQnnHtpV81Stub.so and libQnnHtpV81Skel.so into
+probes/npu_probe/libs/arm64-v8a/ and rebuild)
+```
+
+What this run proves about the mechanism: with `extractNativeLibs="true"` the app's native libraries really are on
+disk in `nativeLibraryDir`, `ADSP_LIBRARY_PATH` can be pointed at that directory, and `dlopen()` by bare name resolves
+from it (the probe's own `libnpuprobe.so` loads that way). The only missing piece is the four QAIRT files.
+
 ## What is still unmeasured
 
 `QnnDevice_create` + a real inference on the HTP backend. That needs the four QAIRT files and the SDK headers, neither
