@@ -293,5 +293,8 @@ Notes:
   it keeps the NPU graph purely convolutional.
 - Effective throughput (~2.2-2.35 TFLOP/s) is below the 4.0 TFLOP/s measured on a pure conv, as expected for a chain
   of small-channel layers: more per-layer overhead, less arithmetic intensity.
-- The 4-layer/16-channel variant built and compiled but its throughput run failed on the device; that data point is
-  missing rather than estimated.
+- The heavier variants were measured afterwards (the earlier "4x16 failed" was a wrong input list in the test config,
+  not a VTCM limit): 4 layers x 16 channels **1.13 ms avg** (1.08-1.21 over three runs) and 4 layers x 12 channels
+  **1.27 ms avg**, both at 540p. A 12-channel body with a 16-channel final layer is therefore not required for
+  capacity on this graph; the channel count barely moves the time, which says the chain is memory-bound rather than
+  arithmetic-bound.
