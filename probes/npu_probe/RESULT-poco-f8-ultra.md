@@ -81,3 +81,27 @@ python3 probes/npu_probe/build_and_run.py   # builds, installs, runs, prints npu
 
 A `QNN_PROVIDER_LOADED` verdict turns D3 from "not yet measured" into "feasible", and only then does an actual
 offload (e.g. VisionBoost-style upscaling or an NPU-side post-process) make sense to design.
+
+## Throughput (2026-12-08): the NPU runs, measured against CPU and GPU
+
+A hand-written QNN graph (`model/npu_model_bench.cpp`, Conv2d 3x3 + Relu, NHWC float32) compiled on the phone with
+`qnn-context-binary-generator` and executed with `qnn-net-run`, same graph on every backend, wall clock over N
+inferences, `--perf_profile high_performance`, phone in cold air:
+
+| graph | FLOPs/inf | backend | N | total | ms/inference |
+|---|---|---|---|---|---|
+| 1x64x64x16 -> 32ch | 37.7 M | HTP | 2000 | 11 s | 5.5 |
+| | | CPU | 2000 | 17 s | 8.5 |
+| | | GPU | 2000 | 11 s | 5.5 |
+| 1x128x128x32 -> 64ch | 604 M | HTP | 500 | 19 s | 38 |
+| | | CPU | 500 | 24 s | 48 |
+| | | GPU | 500 | 20 s | 40 |
+
+Honest reading: the Hexagon works and beats the CPU (1.55x and 1.26x) while roughly tying the GPU. These are float32
+convolutions, the worst case for the HTP whose advantage is quantized int8/int16; the small graph is dominated by
+per-inference overhead (one execute at a time in `qnn-net-run`). Deciding whether an upscaler belongs on the NPU needs
+a quantized variant at upscale-like sizes compared against the GPU cost of the same pass.
+
+Reproduce: build the model .so with the NDK (the SDK converter needs libc++.so.1 on the host, which is not installed
+here, and its model-lib generator ships only a Windows object-generator), push it with the QNN libs and the skels,
+generate the context binary, then run `qnn-net-run --num_inferences 500`.
