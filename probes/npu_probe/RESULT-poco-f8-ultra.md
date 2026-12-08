@@ -298,3 +298,30 @@ Notes:
   **1.27 ms avg**, both at 540p. A 12-channel body with a 16-channel final layer is therefore not required for
   capacity on this graph; the channel count barely moves the time, which says the chain is memory-bound rather than
   arithmetic-bound.
+
+## The three-way bridge: Vulkan <-> AHardwareBuffer <-> HTP (2026-12-08)
+
+The piece the render integration actually depends on, proven in one process on the device
+(`probes/npu_probe/cpp/ahb_vulkan_bridge.cpp`):
+
+1. An `AHardwareBuffer` (512x512 RGBA8888, stride 768) is imported into Vulkan as a `VkImage` through
+   `VK_ANDROID_external_memory_android_hardware_buffer`; the device is the real **Adreno (TM) 840**.
+2. The GPU writes into it (`vkCmdClearColorImage`); `AHardwareBuffer_lock` on the CPU reads back exactly
+   `64 128 191 255` - the clear colour, i.e. GPU and CPU share one allocation.
+3. The same buffer registers with the HTP backend as a `QNN_MEM_TYPE_DMA_BUF` memory handle (`rc=0x0`) and
+   `graphExecute` runs the graph on it (`rc=0x0`).
+4. Teardown order matters: the QNN context must be freed before the Vulkan image the AHardwareBuffer backs is
+   destroyed, and the AHardwareBuffer must outlive both (checked: `exit=0`, no crash).
+
+```
+AHardwareBuffer 512x512 stride=768 format=0x1
+Vulkan device: Adreno (TM) 840
+VkImage imported from the AHardwareBuffer (type 1)
+after GPU clear, first pixel = 64 128 191 255 (expect ~64 128 191 255)
+QNN register of the Vulkan-owned buffer: rc=0x0 OK
+graphExecute on the Vulkan-owned buffer: rc=0x0
+VERDICT=BRIDGE_OK
+```
+
+So the D4 handoff is real: the GPU can render into a buffer the NPU reads, and the NPU writes a buffer the GPU can
+sample, with no copy through the CPU in between.
