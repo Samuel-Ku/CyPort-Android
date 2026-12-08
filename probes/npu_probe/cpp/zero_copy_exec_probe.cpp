@@ -119,7 +119,8 @@ int main() {
         dcvs.setDcvsEnable = 0;
         dcvs.dcvsEnable = 0;
         dcvs.powerMode = QNN_HTP_PERF_INFRASTRUCTURE_POWERMODE_PERFORMANCE_MODE;
-        dcvs.setSleepLatency = 0;
+        dcvs.setSleepLatency = 1;
+        dcvs.sleepLatency = 100;   // microseconds; a zero latency fails validation on v79/v81
         dcvs.setSleepDisable = 0;
         dcvs.setBusParams = 1;
         dcvs.busVoltageCornerMin = DCVS_VOLTAGE_VCORNER_MAX_VOLTAGE_CORNER;
@@ -132,7 +133,15 @@ int main() {
         QnnHtpPerfInfrastructure_PowerConfig_t cfg = {};
         cfg.option = QNN_HTP_PERF_INFRASTRUCTURE_POWER_CONFIGOPTION_DCVS_V3;
         cfg.dcvsV3Config = dcvs;
-        const QnnHtpPerfInfrastructure_PowerConfig_t* cfgs[] = {&cfg, nullptr};
+        // The net-run extension also votes for a long RPC polling window so the fastrpc thread does not sleep between
+        // executes; v79/v81 validation appears to want it in the same call as the DCVS vote.
+        QnnHtpPerfInfrastructure_PowerConfig_t rpc = {};
+        rpc.option = QNN_HTP_PERF_INFRASTRUCTURE_POWER_CONFIGOPTION_RPC_POLLING_TIME;
+        rpc.rpcPollingTimeConfig = 9999;
+        QnnHtpPerfInfrastructure_PowerConfig_t ctl = {};
+        ctl.option = QNN_HTP_PERF_INFRASTRUCTURE_POWER_CONFIGOPTION_RPC_CONTROL_LATENCY;
+        ctl.rpcControlLatencyConfig = 100;
+        const QnnHtpPerfInfrastructure_PowerConfig_t* cfgs[] = {&cfg, &rpc, &ctl, nullptr};
         const uint64_t set_rc = infra->perfInfra.setPowerConfig(power_id, cfgs);
         std::printf("setPowerConfig rc=0x%llx\n", static_cast<unsigned long long>(set_rc));
         power_ok = set_rc == 0;

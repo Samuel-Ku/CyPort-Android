@@ -250,8 +250,16 @@ way:
   "DCVS disabled + max corners" and the canonical "performance mode + max corners" variants, with the config array
   null-terminated.
 
-So BURST was only demonstrable through `qnn-throughput-net-run` (which applies its profile through
-`libQnnHtpNetRunExtensions`), not through this API on this SDK build. The MEMHANDLE comparison therefore ran without
+Follow-ups tried after the first failure, all still `0x32c9`:
+
+- the canonical `PERFORMANCE_MODE` + max voltage corners variant;
+- `setSleepLatency = 1` / `sleepLatency = 100` us (a zero latency is rejected on newer architectures);
+- adding `RPC_POLLING_TIME = 9999` us and `RPC_CONTROL_LATENCY = 100` us in the same `setPowerConfig` call, which is
+  what the net-run extension votes for.
+
+So the DCVS_V3 vote is refused by this build regardless of the field combination. The pragmatic routes for D4 are the
+ones the SDK itself uses: call through `libQnnHtpNetRunExtensions.so` (the same library `qnn-throughput-net-run` uses),
+or raise the context priority through `QnnHtpContext_CustomConfig_t` instead of voting for voltage corners directly. The MEMHANDLE comparison therefore ran without
 pinned clocks; both paths were measured in the same session under identical conditions and the result repeated, but the
 absolute per-execute numbers should be re-taken once the profile can be held.
 
