@@ -610,6 +610,12 @@ bool ensure_targets(uint32_t w, uint32_t h) {
 // an image may take a display refresh, which is why it must not happen under the recording lock (it would stop
 // every thread that records). The engine's own state is only ever touched from the presenting thread.
 void plan(CypMTLCommandBuffer* cb, Frame& out) {
+    // Thermal governor: apply a pending switch of the MetalFX upscaler implementation here, on the render thread and
+    // before anything is encoded, so the upscaler's state is never touched from the sampling thread.
+    {
+        static uint64_t s_presented = 0;
+        ::cyport::gfx::metal::thermal_gov::poll_apply(++s_presented);
+    }
     CypCAMetalDrawable* d = cb->pending_present;
     if (!d || !d->composite || !framegen::armed()) return;
     // Back from the background: the engine's last frame is from before it (apply_surface_changes).

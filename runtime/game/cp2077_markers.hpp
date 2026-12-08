@@ -26,6 +26,9 @@ struct MarkerSettings {
     // cyport_cpu_split: D10 Prime/Performance split mode (0-3) for this run, overriding the launcher's A/B bits;
     // -1 = the file is not there.
     int cpu_split = -1;
+    // cyport_thermal_gov: the thermal governor (1) switches the MetalFX upscaler implementation when the ADPF thermal
+    // headroom approaches throttling; 0 = off, -1 = the file is not there (the env var can still enable it).
+    int thermal_gov = -1;
     bool gbuffer_null_fs = false;  // cyport_gbuffer_null_fs: G-buffer fragment shaders replaced (measurement)
     bool gbuffer_null_vs = false;  // cyport_gbuffer_null_vs: G-buffer vertex shaders replaced too (measurement)
     bool heap_placement = false;   // cyport_heap_placement: MTLHeap resources placed in the heap's blocks

@@ -52,6 +52,7 @@
 #include "../graphics/metal/metal_shaders.hpp"
 #include "../graphics/framegen/lsfg_host.hpp"
 #include "../graphics/npu/npu_upscaler.hpp"
+#include "../graphics/metal/thermal_governor.hpp"
 #include "../graphics/vulkan/gpu_turbo.hpp"
 #include "../graphics/vulkan/perf_hint.hpp"
 #include "../graphics/metal/spirv_relaxed.hpp"
@@ -2359,6 +2360,17 @@ int run_cp2077(const RunnerConfig& cfg) {
     // NPU upscaler: feature-flagged (CYPORT_NPU_UPSCALE=1, CYPORT_NPU_FRAME=WxH) and entirely optional - it logs one
     // line and reports unavailable when the libraries or the model are missing, exactly like frame generation.
     gfx::npu::configure_from_environment();
+    // Thermal governor: opt-in (CYPORT_THERMAL_GOV=1). Switches the MetalFX upscaler implementation when the ADPF
+    // thermal headroom says the device is heading for throttling, and switches back once it has cooled; the switch
+    // itself is applied per frame on the render thread (metal_runtime_present.inl).
+    {
+        const char* gov = ::getenv("CYPORT_THERMAL_GOV");
+        gfx::metal::thermal_gov::Config tgc;
+        // The marker (markers.thermal_gov) wins when present; the env var covers runs started from a shell.
+        tgc.enabled = markers.thermal_gov >= 0 ? (markers.thermal_gov != 0)
+                                               : (gov && gov[0] && gov[0] != '0');
+        gfx::metal::thermal_gov::configure(tgc);
+    }
 
     // The game's world: the Vulkan context the Metal runtime draws with, the loaded images, their stubs and the
     // symbol tables. Until the game's main() runs it is torn down with this function (start-up failures, the PSO
