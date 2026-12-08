@@ -960,11 +960,39 @@ void encode(CypMTLFXScaler* s, CypMTLCommandBuffer* cb) {
             s->sg_hist_valid = false;
         }
         if (impl == kImplNpu) {
-            // The composite pass and the ring handoff land next; until then the NPU implementation renders exactly like
-            // ours (and the setter already falls back when the ring is not ready), so no frame is ever dropped here.
+            // The NPU wrote (or is still writing) the residual for a previous frame; this pass folds it into the output.
+            // With no ready slot it outputs the plain base frame, so a switch never shows a black frame.
+            const bool out_is_storage = direct_out;
+            if (out_is_storage && npu_pass::ensure(g_vk->device(), s->color->vk_img.format, s->output->vk_img.format) &&
+                npu_pass::ready()) {
+                const int ready = npu::ready_slot();
+                npu_pass::Frame f;
+                f.color_view = s->color->array_view;
+                f.color_image = s->color->vk_img.image;
+                f.color_w = static_cast<uint32_t>(s->color->width);
+                f.color_h = static_cast<uint32_t>(s->color->height);
+                f.output_image = s->output->vk_img.image;
+                f.output_view = s->output->storage_view;
+                f.output_w = out_w;
+                f.output_h = out_h;
+                f.residual_view = ready >= 0 ? npu::slot_residual_view(ready) : VK_NULL_HANDLE;
+                f.residual_image = VK_NULL_HANDLE;  // the ring exposes the view; the image transition comes with it
+                if (npu_pass::record(cb->cmd, f)) {
+                    if (ready >= 0) npu::release_slot(ready);
+                    note_temporal(kImplNpu, static_cast<uint32_t>(s->color->width),
+                                  static_cast<uint32_t>(s->color->height), out_w, out_h);
+                    static std::atomic<uint32_t> s_npu_first{0};
+                    if (s_npu_first.fetch_add(1, std::memory_order_relaxed) == 0) {
+                        CYP_LOGI(kTag, "MTLFX NPU composite ran (encode %llu, residual %s)",
+                                 static_cast<unsigned long long>(s->encodes), ready >= 0 ? "ready" : "not yet");
+                    }
+                    s->reset = false;
+                    return;  // encode() is void: the frame is done
+                }
+            }
             static std::atomic<uint32_t> s_npu_fallback{0};
             if (s_npu_fallback.fetch_add(1, std::memory_order_relaxed) < 8) {
-                CYP_LOGW(kTag, "MTLFX NPU chosen but the composite pass is not wired yet: ours runs (encode %llu)",
+                CYP_LOGW(kTag, "MTLFX NPU chosen but the composite pass is not ready: ours runs (encode %llu)",
                          static_cast<unsigned long long>(s->encodes));
             }
         }
