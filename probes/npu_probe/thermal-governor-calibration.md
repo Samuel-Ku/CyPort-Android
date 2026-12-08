@@ -31,15 +31,23 @@ The downgrade threshold of 0.85 is therefore in the right place — the device c
 No switch was logged, and that is correct: the governor's baseline was SGSR2 (already the light mode), so the "hot"
 branch had nothing to switch to. A downgrade is only observable with the quality mode (TAAU) as the baseline.
 
-## Calibration problem found
+## Calibration: the three regimes, measured
 
-`kUpgradeBelow = 0.60` is **too strict for this device**: the headroom sat at 0.68-0.69 with the game idle on the title
-screen, i.e. it never entered the upgrade band, so a cooled-down device would stay in the light mode forever. The
-hysteresis band (0.60..0.85) also overlaps the idle reading, which is the opposite of what it should be.
+A standalone sampler (`/data/local/tmp/thermal_probe`, the same `AThermal_getThermalHeadroom` call without the game)
+with the game closed, 92 samples over 8 minutes while the device cooled from the benchmark:
 
-Before changing the constant, the honest measurement to make is a **long idle observation** (20-30 min after a benchmark
-run, game closed or on the title screen) to see where the headroom settles on a genuinely cool device. Then the upgrade
-threshold moves to something like "below the idle value by a margin" instead of a guessed number.
+| regime | headroom |
+|---|---|
+| device idle, game closed (settled) | **0.04 .. 0.15** (avg 0.10 in the last third) |
+| the game's menu (still rendering) | **0.65 .. 0.69** |
+| in-game benchmark | **0.95 .. 1.07** |
+
+So the earlier conclusion ("0.60 is too strict") was right, but for a different reason than guessed: the device does
+reach 0.06 when idle, yet **the game never gets there while it renders** - its own menu floor is ~0.65. The governor runs
+inside the game, so the usable band is menu (0.65) to load (1.05).
+
+`kUpgradeBelow` is therefore **0.75**: below the menu floor by 0.10 and below the downgrade threshold by the same
+margin, so "the load eased back to menu level" is what triggers the upgrade, not "the phone cooled in a drawer".
 
 ## The downgrade path, verified on the device
 

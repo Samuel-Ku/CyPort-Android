@@ -26,8 +26,12 @@ struct Config {
 };
 
 // Thresholds (headroom units; see above). Exposed for the log line and for calibration runs.
-constexpr float kDowngradeAbove = 0.85f;  // hot: approaching the severe threshold
-constexpr float kUpgradeBelow = 0.60f;    // cool again, with margin so it cannot flap around one value
+// Calibrated on the POCO F8 Ultra (2026-12-08, probes/npu_probe/thermal-governor-calibration.md):
+//   device idle (game closed) 0.04..0.15  |  the game's menu (still rendering) 0.65..0.69  |  in-game benchmark 0.95..1.07
+// The governor runs inside the game, so the relevant band is the last two rows: 0.85 marks real load, and 0.75 is below
+// the menu floor with a 0.10 margin, which a 0.60 threshold (true idle) would never reach while the game renders.
+constexpr float kDowngradeAbove = 0.85f;  // hot: heading for the severe threshold
+constexpr float kUpgradeBelow = 0.75f;    // back to menu-level load or cooler; 0.10 of margin from the downgrade
 constexpr int kDowngradeSamples = 3;      // 3 s of sustained heat
 constexpr int kUpgradeSamples = 10;       // 10 s of sustained cooling
 constexpr int kCooldownSec = 20;          // minimum spacing between two switches
