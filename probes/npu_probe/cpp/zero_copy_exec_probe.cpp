@@ -26,6 +26,7 @@
 #include "QnnGraph.h"
 #include "QnnHtpCommon.h"
 #include "QnnHtpDevice.h"
+#include "QnnHtpDeviceConfigShared.h"
 #include "QnnHtpPerfInfrastructure.h"
 #include "QnnInterface.h"
 #include "QnnMem.h"
@@ -84,7 +85,16 @@ int main() {
     Qnn_DeviceHandle_t device = nullptr;
     Qnn_ContextHandle_t context = nullptr;
     if (api.backendCreate(nullptr, nullptr, &backend) != 0 || !backend) return 3;
-    if (api.deviceCreate(nullptr, nullptr, &device) != 0 || !device) return 4;
+    QnnHtpDevice_CustomConfig_t htp_cfg = {};
+    htp_cfg.option = QNN_HTP_DEVICE_CONFIG_OPTION_ARCH;
+    htp_cfg.arch.deviceId = 0;
+    htp_cfg.arch.arch = QNN_HTP_DEVICE_ARCH_V81;
+    QnnDevice_Config_t dev_cfg = QNN_DEVICE_CONFIG_INIT;
+    dev_cfg.option = QNN_DEVICE_CONFIG_OPTION_CUSTOM;
+    dev_cfg.customConfig = &htp_cfg;
+    const QnnDevice_Config_t* dev_cfgs[] = {&dev_cfg, nullptr};
+    if (api.deviceCreate(nullptr, dev_cfgs, &device) != 0 || !device) return 4;
+    std::printf("deviceCreate with arch=V81 config\n");
     if (api.contextCreate(backend, device, nullptr, &context) != 0 || !context) return 5;
 
     // Hold the DSP at its maximum corners for the whole comparison (the equivalent of qnn-net-run's "burst"): with
@@ -92,14 +102,25 @@ int main() {
     QnnDevice_Infrastructure_t infra = nullptr;
     uint32_t power_id = 0;
     bool power_ok = false;
-    if (api.deviceGetInfrastructure(&infra) == 0 && infra &&
-        infra->perfInfra.createPowerConfigId(0, 0, &power_id) == 0) {
+    const uint64_t infra_rc = api.deviceGetInfrastructure(&infra);
+    std::printf("deviceGetInfrastructure rc=0x%llx infra=%p\n", static_cast<unsigned long long>(infra_rc),
+                static_cast<void*>(infra));
+    if (infra_rc == 0 && infra) {
+        std::printf("infraType=%d (PERF=%d)\n", static_cast<int>(infra->infraType),
+                    static_cast<int>(QNN_HTP_DEVICE_INFRASTRUCTURE_TYPE_PERF));
+    }
+    if (infra_rc == 0 && infra && infra->infraType == QNN_HTP_DEVICE_INFRASTRUCTURE_TYPE_PERF) {
+        const uint64_t id_rc = infra->perfInfra.createPowerConfigId(0, 0, &power_id);
+        std::printf("createPowerConfigId rc=0x%llx id=%u\n", static_cast<unsigned long long>(id_rc), power_id);
+        if (id_rc != 0) { /* fall through without power config */ }
+        else {
         QnnHtpPerfInfrastructure_DcvsV3_t dcvs = {};
         dcvs.contextId = 0;
-        dcvs.setDcvsEnable = 1;
-        dcvs.dcvsEnable = 0;                       // fixed performance, no DCVS ramping
-        dcvs.setSleepDisable = 1;
-        dcvs.sleepDisable = 1;                     // no sleep between executes
+        dcvs.setDcvsEnable = 0;
+        dcvs.dcvsEnable = 0;
+        dcvs.powerMode = QNN_HTP_PERF_INFRASTRUCTURE_POWERMODE_PERFORMANCE_MODE;
+        dcvs.setSleepLatency = 0;
+        dcvs.setSleepDisable = 0;
         dcvs.setBusParams = 1;
         dcvs.busVoltageCornerMin = DCVS_VOLTAGE_VCORNER_MAX_VOLTAGE_CORNER;
         dcvs.busVoltageCornerTarget = DCVS_VOLTAGE_VCORNER_MAX_VOLTAGE_CORNER;
@@ -111,8 +132,11 @@ int main() {
         QnnHtpPerfInfrastructure_PowerConfig_t cfg = {};
         cfg.option = QNN_HTP_PERF_INFRASTRUCTURE_POWER_CONFIGOPTION_DCVS_V3;
         cfg.dcvsV3Config = dcvs;
-        const QnnHtpPerfInfrastructure_PowerConfig_t* cfgs[] = {&cfg};
-        power_ok = infra->perfInfra.setPowerConfig(power_id, cfgs) == 0;
+        const QnnHtpPerfInfrastructure_PowerConfig_t* cfgs[] = {&cfg, nullptr};
+        const uint64_t set_rc = infra->perfInfra.setPowerConfig(power_id, cfgs);
+        std::printf("setPowerConfig rc=0x%llx\n", static_cast<unsigned long long>(set_rc));
+        power_ok = set_rc == 0;
+        }
     }
     std::printf("power config: %s\n", power_ok ? "fixed max corners" : "UNAVAILABLE (DCVS may ramp)");
 

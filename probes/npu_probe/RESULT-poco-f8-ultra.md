@@ -237,3 +237,24 @@ Caveats: `QnnHtpPerfInfrastructure` reported unavailable in these runs (`deviceG
 the comparison ran without pinned clocks; it is still a like-for-like comparison (both paths in the same run), and the
 result repeated over four runs. The remaining overhead (~0.95 ms for 151 MFLOPs) is dominated by per-execute setup
 rather than compute, which is the next thing to attack with a longer-running graph or async execution.
+
+## Programmatic power profile: the infrastructure API rejects this configuration (0x32c9)
+
+Trying to pin the DSP to burst from inside the probe (the audit's suggestion) got further than before but not all the
+way:
+
+- `QnnDevice_create` with `QnnHtpDevice_CustomConfig_t{option = ARCH, arch = QNN_HTP_DEVICE_ARCH_V81}`: accepted.
+- `deviceGetInfrastructure`: `rc=0x0`, `infraType=0` (`QNN_HTP_DEVICE_INFRASTRUCTURE_TYPE_PERF`).
+- `createPowerConfigId`: `rc=0x0`, id returned.
+- `setPowerConfig` with a `DCVS_V3` config: **`rc=0x32c9`** (HTP perf-infrastructure invalid argument), with both the
+  "DCVS disabled + max corners" and the canonical "performance mode + max corners" variants, with the config array
+  null-terminated.
+
+So BURST was only demonstrable through `qnn-throughput-net-run` (which applies its profile through
+`libQnnHtpNetRunExtensions`), not through this API on this SDK build. The MEMHANDLE comparison therefore ran without
+pinned clocks; both paths were measured in the same session under identical conditions and the result repeated, but the
+absolute per-execute numbers should be re-taken once the profile can be held.
+
+The architecture rules that follow are unchanged and worth carrying into D4: one graph per frame (a single
+`graphExecute` for the whole upscaler including the DepthToSpace pack), and `graphExecuteAsync` so the per-execute
+handoff hides behind the GPU pass instead of blocking the render thread.
