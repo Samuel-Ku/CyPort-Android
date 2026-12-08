@@ -81,3 +81,21 @@ I ThermalGov: manual switch to TAAU; automatic switching disabled for this sessi
 ```
 
 and the governor stayed out of the way for the rest of the session.
+
+## A cooled device does not cross the downgrade threshold - and that is correct
+
+Second benchmark run, started right after the 25-minute idle measurement (so the chip began cold). The headroom went
+0.77 -> 0.83 -> 0.83 and never crossed 0.85, so no switch fired; with TAAU as the baseline there was also nothing to
+upgrade to. The earlier runs (device already warm from a previous benchmark) reached 0.95-1.07 and did fire.
+
+That is the intended discrimination: the governor acts when the device is genuinely heating, not on every benchmark. A
+deterministic validation of the full cycle therefore needs **two benchmark runs back to back** - the first warms the
+chip, the second crosses 0.85 within seconds, and the return to menu level (< 0.75 for 10 s) afterwards should log the
+upgrade back to TAAU.
+
+## Status
+
+- Downgrade (TAAU -> SGSR2): verified on the device, end to end, including the renderer's confirmation.
+- Upgrade (SGSR2 -> TAAU): implemented and calibrated, not yet observed on the device for lack of a hot-then-cool cycle.
+- Manual override: verified.
+- Thresholds: 0.85 / 0.75, both from measurement (idle 0.04-0.15, menu 0.65-0.69, load 0.95-1.07).
