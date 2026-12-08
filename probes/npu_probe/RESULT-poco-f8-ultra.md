@@ -105,3 +105,32 @@ a quantized variant at upscale-like sizes compared against the GPU cost of the s
 Reproduce: build the model .so with the NDK (the SDK converter needs libc++.so.1 on the host, which is not installed
 here, and its model-lib generator ships only a Windows object-generator), push it with the QNN libs and the skels,
 generate the context binary, then run `qnn-net-run --num_inferences 500`.
+
+## Quantized throughput (2026-12-08): the NPU is 5-12x the CPU at int8, and only there
+
+Same measurement harness as above, but with `qnn-throughput-net-run` (repeated executions, no per-inference I/O setup)
+and a second, int8 model (`model/npu_model_quant.cpp`, one uint8 Conv2d 3x3 + Relu, per-tensor scale/offset).
+
+| graph | backend | avg us | min us | GFLOP/s (avg) | GFLOP/s (min) |
+|---|---|---|---|---|---|
+| **int8** 1x256x256x32 -> 32ch (1.21 GFLOPs) | **HTP** | 1523-1561 | 266-338 | ~780 | ~3900 |
+| | CPU | 8364-12904 | 3821-4042 | ~125 | ~305 |
+| float32 1x128x128x32 -> 64ch (0.60 GFLOPs) | HTP | 2557-3175 | 1423-1446 | ~215 | ~420 |
+| | GPU | 4340 | 1561 | ~140 | ~390 |
+| | CPU | 3675 | 1954 | ~165 | ~310 |
+
+Three consecutive int8 runs gave avg 1561 / 1523 / 1551 us and min 313 / 266 / 338 us, so the numbers are stable; the
+gap between avg and min is DSP scheduling jitter, not measurement noise.
+
+What it says:
+
+- **int8 is where the Hexagon wins**: ~1.55 ms average, 0.31 ms best case, i.e. ~780 GFLOP/s average and ~3.9 TFLOP/s
+  best case — 5x to 12x the CPU on identical work.
+- **float32 gives the NPU nothing**: HTP, GPU and CPU all land at ~0.3-0.4 TFLOP/s, within noise of each other.
+- **The GPU backend rejects the uint8 Conv2d graph** ("QnnModel::addNode() validating node conv1 failed"), so a
+  quantized NPU path has no GPU fallback at the same precision — that is a design constraint for any upscaler.
+- The earlier `qnn-net-run` numbers (5.5 ms, 38 ms) were dominated by per-inference buffer setup; this tool is the
+  right one and the numbers above supersede them.
+
+Consequence for D3: an NPU upscaler is only worth designing if it can be **quantized to int8 end to end**. In float32
+the NPU has no advantage over the GPU it would sit behind.
