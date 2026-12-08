@@ -2369,6 +2369,14 @@ int run_cp2077(const RunnerConfig& cfg) {
         // The marker (markers.thermal_gov) wins when present; the env var covers runs started from a shell.
         tgc.enabled = markers.thermal_gov >= 0 ? (markers.thermal_gov != 0)
                                                : (gov && gov[0] && gov[0] != '0');
+        if (markers.thermal_gov_test) {
+            // Validation thresholds: crossed within minutes even on a cold device (idle ~0.1, light load ~0.6).
+            tgc.downgrade_above = 0.30f;
+            tgc.upgrade_below = 0.20f;
+            tgc.downgrade_samples = 2;
+            tgc.upgrade_samples = 3;
+            tgc.cooldown_sec = 5;
+        }
         gfx::metal::thermal_gov::configure(tgc);
     }
 

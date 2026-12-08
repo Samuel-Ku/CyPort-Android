@@ -89,9 +89,15 @@ MarkerSettings read_marker_settings(const std::string& game_root, const std::str
     // The thermal governor without the launcher, for an A/B run from adb: the file holds 1 (on) or 0 (off).
     if (const std::string p = marker("cyport_thermal_gov"); file_exists(p)) {
         const auto words = read_words(p, 8);
-        const int v = words.empty() ? 1 : std::atoi(words.c_str());
-        m.thermal_gov = (v == 0) ? 0 : 1;
-        CYP_LOGW(kTag, "%s: thermal governor %s for this run", p.c_str(), m.thermal_gov ? "ON" : "OFF");
+        if (words.find("test") != std::string::npos) {
+            m.thermal_gov = 1;
+            m.thermal_gov_test = true;
+            CYP_LOGW(kTag, "%s: thermal governor ON in TEST thresholds (state-machine validation)", p.c_str());
+        } else {
+            const int v = words.empty() ? 1 : std::atoi(words.c_str());
+            m.thermal_gov = (v == 0) ? 0 : 1;
+            CYP_LOGW(kTag, "%s: thermal governor %s for this run", p.c_str(), m.thermal_gov ? "ON" : "OFF");
+        }
     }
     // D10: the Prime / Performance split without the launcher, for an A/B run from adb: the file holds the mode 0-3
     // (0 off, 1 frame threads -> Prime, 2 also runtime threads -> Performance, 3 both).

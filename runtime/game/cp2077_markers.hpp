@@ -29,6 +29,9 @@ struct MarkerSettings {
     // cyport_thermal_gov: the thermal governor (1) switches the MetalFX upscaler implementation when the ADPF thermal
     // headroom approaches throttling; 0 = off, -1 = the file is not there (the env var can still enable it).
     int thermal_gov = -1;
+    // The word "test" in the same marker: lower thresholds, to exercise the governor's state machine on a device that is
+    // too cold to reach the calibrated 0.85 (validation only).
+    bool thermal_gov_test = false;
     bool gbuffer_null_fs = false;  // cyport_gbuffer_null_fs: G-buffer fragment shaders replaced (measurement)
     bool gbuffer_null_vs = false;  // cyport_gbuffer_null_vs: G-buffer vertex shaders replaced too (measurement)
     bool heap_placement = false;   // cyport_heap_placement: MTLHeap resources placed in the heap's blocks

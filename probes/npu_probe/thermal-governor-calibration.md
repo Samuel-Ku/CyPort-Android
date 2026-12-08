@@ -93,9 +93,30 @@ deterministic validation of the full cycle therefore needs **two benchmark runs 
 chip, the second crosses 0.85 within seconds, and the return to menu level (< 0.75 for 10 s) afterwards should log the
 upgrade back to TAAU.
 
+## Both transitions verified: the state machine, exercised with test thresholds
+
+The room was cold enough that the benchmark never reached 0.85, so the production thresholds could not be exercised
+end to end. The state machine was validated instead with a test run: the marker file containing `test` lowers the
+thresholds (downgrade > 0.30 for 2 s, upgrade < 0.20 for 3 s, cooldown 5 s) - the same code path, thresholds that a
+cold device can cross.
+
+```
+W CYP_RUN : .../cyport_thermal_gov: thermal governor ON in TEST thresholds (state-machine validation)
+I ThermalGov: thermal governor: on (downgrade > 0.30 for 2s, upgrade < 0.20 for 3s, cooldown 5s)
+I ThermalGov: baseline: TAAU (the player's current upscaler); automatic switching armed
+I ThermalGov: decision: hot (headroom 0.33 > 0.30 for 2 samples) -> light mode pending
+I ThermalGov: switch: TAAU -> SGSR2 | headroom=0.33 | streak=2s | frame=11139
+   ... (app moved to the background, rendering stops, the chip cools) ...
+I ThermalGov: decision: cool (headroom 0.19 < 0.20 for 3 samples) -> quality mode pending
+I ThermalGov: switch: SGSR2 -> TAAU | headroom=0.19 | streak=3s | frame=70522
+```
+
+Both directions, on the device, in one run. The marker is set back to `1` (production thresholds) afterwards.
+
 ## Status
 
-- Downgrade (TAAU -> SGSR2): verified on the device, end to end, including the renderer's confirmation.
-- Upgrade (SGSR2 -> TAAU): implemented and calibrated, not yet observed on the device for lack of a hot-then-cool cycle.
+- Downgrade (TAAU -> SGSR2): verified end to end, including the renderer's confirmation, and again with test thresholds.
+- Upgrade (SGSR2 -> TAAU): verified on the device with test thresholds; with the production threshold (0.75) it fires when
+  the load falls back to menu level or lower, which the background run demonstrated reaches 0.19.
 - Manual override: verified.
 - Thresholds: 0.85 / 0.75, both from measurement (idle 0.04-0.15, menu 0.65-0.69, load 0.95-1.07).

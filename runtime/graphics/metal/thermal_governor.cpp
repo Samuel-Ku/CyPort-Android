@@ -20,6 +20,7 @@ constexpr uint32_t kModeQuality = 0;  // ours: TAAU + RCAS
 constexpr uint32_t kModeLight = 1;    // SGSR 2
 
 struct State {
+    Config cfg;  // thresholds and sample counts for this run
     std::atomic<bool> enabled{false};
     std::atomic<bool> stop{false};
     std::atomic<uint32_t> desired{kModeQuality};
@@ -66,26 +67,27 @@ void sample_once(int64_t now) {
     if (s.manual_override.load(std::memory_order_relaxed)) return;
 
     // The header defines 1.0 as the severe threshold, so "hot" is a large value and "cool" a small one.
-    if (headroom > kDowngradeAbove) {
+    const Config& cfg = state().cfg;
+    if (headroom > cfg.downgrade_above) {
         const int streak = s.hot_streak.fetch_add(1, std::memory_order_relaxed) + 1;
         s.cool_streak.store(0, std::memory_order_relaxed);
-        if (streak >= kDowngradeSamples && s.desired.load(std::memory_order_relaxed) != kModeLight) {
+        if (streak >= cfg.downgrade_samples && s.desired.load(std::memory_order_relaxed) != kModeLight) {
             const int64_t since = now - s.last_switch_ns.load(std::memory_order_relaxed);
-            if (since >= int64_t(kCooldownSec) * 1'000'000'000) {
+            if (since >= int64_t(cfg.cooldown_sec) * 1'000'000'000) {
                 s.desired.store(kModeLight, std::memory_order_relaxed);
                 CYP_LOGI(kTag, "decision: hot (headroom %.2f > %.2f for %d samples) -> light mode pending", headroom,
-                         kDowngradeAbove, streak);
+                         cfg.downgrade_above, streak);
             }
         }
-    } else if (headroom < kUpgradeBelow) {
+    } else if (headroom < cfg.upgrade_below) {
         const int streak = s.cool_streak.fetch_add(1, std::memory_order_relaxed) + 1;
         s.hot_streak.store(0, std::memory_order_relaxed);
-        if (streak >= kUpgradeSamples && s.desired.load(std::memory_order_relaxed) != kModeQuality) {
+        if (streak >= cfg.upgrade_samples && s.desired.load(std::memory_order_relaxed) != kModeQuality) {
             const int64_t since = now - s.last_switch_ns.load(std::memory_order_relaxed);
-            if (since >= int64_t(kCooldownSec) * 1'000'000'000) {
+            if (since >= int64_t(cfg.cooldown_sec) * 1'000'000'000) {
                 s.desired.store(kModeQuality, std::memory_order_relaxed);
                 CYP_LOGI(kTag, "decision: cool (headroom %.2f < %.2f for %d samples) -> quality mode pending", headroom,
-                         kUpgradeBelow, streak);
+                         cfg.upgrade_below, streak);
             }
         }
     } else {
@@ -108,6 +110,7 @@ void run() {
 void configure(const Config& cfg) {
     std::lock_guard<std::mutex> guard(sampler_mtx());
     State& s = state();
+    s.cfg = cfg;
     s.enabled.store(cfg.enabled);
     if (!cfg.enabled) {
         CYP_LOGI(kTag, "thermal governor: off");
@@ -118,7 +121,7 @@ void configure(const Config& cfg) {
     sampler() = std::thread(run);
     sampler().detach();
     CYP_LOGI(kTag, "thermal governor: on (downgrade > %.2f for %ds, upgrade < %.2f for %ds, cooldown %ds)",
-             kDowngradeAbove, kDowngradeSamples, kUpgradeBelow, kUpgradeSamples, kCooldownSec);
+             cfg.downgrade_above, cfg.downgrade_samples, cfg.upgrade_below, cfg.upgrade_samples, cfg.cooldown_sec);
 }
 
 void shutdown() {
@@ -158,7 +161,7 @@ void poll_apply(uint64_t frame) {
     const uint32_t desired = static_cast<uint32_t>(s.desired.load(std::memory_order_relaxed));
     if (desired == applied) return;
     const int64_t since = now_ns() - s.last_switch_ns.load(std::memory_order_relaxed);
-    if (since < int64_t(kCooldownSec) * 1'000'000'000) return;
+    if (since < int64_t(s.cfg.cooldown_sec) * 1'000'000'000) return;
 
     set_mtlfx_upscaler(desired);
     s.applied.store(desired, std::memory_order_relaxed);

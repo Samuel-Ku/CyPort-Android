@@ -21,10 +21,6 @@
 // render thread so the upscaler's state is never touched from two threads.
 namespace cyport::gfx::metal::thermal_gov {
 
-struct Config {
-    bool enabled = false;  // opt-in: CYPORT_THERMAL_GOV=1
-};
-
 // Thresholds (headroom units; see above). Exposed for the log line and for calibration runs.
 // Calibrated on the POCO F8 Ultra (2026-12-08, probes/npu_probe/thermal-governor-calibration.md):
 //   device idle (game closed) 0.04..0.15  |  the game's menu (still rendering) 0.65..0.69  |  in-game benchmark 0.95..1.07
@@ -35,6 +31,18 @@ constexpr float kUpgradeBelow = 0.75f;    // back to menu-level load or cooler; 
 constexpr int kDowngradeSamples = 3;      // 3 s of sustained heat
 constexpr int kUpgradeSamples = 10;       // 10 s of sustained cooling
 constexpr int kCooldownSec = 20;          // minimum spacing between two switches
+
+struct Config {
+    bool enabled = false;  // opt-in: CYPORT_THERMAL_GOV=1
+
+    // The thresholds above are the calibrated defaults; a test run (the marker file containing "test") lowers them so
+    // the state machine itself can be exercised on a device that is too cold to reach 0.85.
+    float downgrade_above = kDowngradeAbove;
+    float upgrade_below = kUpgradeBelow;
+    int downgrade_samples = kDowngradeSamples;
+    int upgrade_samples = kUpgradeSamples;
+    int cooldown_sec = kCooldownSec;
+};
 
 // Starts (or stops) the sampling thread. Safe from the runner before the first frame.
 void configure(const Config& cfg);
