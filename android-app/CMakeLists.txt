@@ -45,6 +45,7 @@ add_library(cyport SHARED
     "${RUNTIME_DIR}/graphics/vulkan/gpu_turbo.cpp"
     "${RUNTIME_DIR}/graphics/vulkan/perf_hint.cpp"
     "${RUNTIME_DIR}/graphics/framegen/lsfg_host.cpp"
+    "${RUNTIME_DIR}/graphics/npu/npu_upscaler.cpp"
     "${RUNTIME_DIR}/graphics/metal/metal_shaders.cpp"
     "${RUNTIME_DIR}/graphics/metal/air_decode.cpp"
     "${RUNTIME_DIR}/graphics/metal/air_layout.cpp"
