@@ -195,6 +195,11 @@ bool record(VkCommandBuffer cmd, const Frame& f) {
     base.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
     VkDescriptorImageInfo res = base;
     res.imageView = has_residual ? f.residual_view : f.color_view;  // the shader ignores it when has_residual == 0
+    // imageStore writes through a storage image: the layout must be GENERAL for the write and the renderer's next
+    // sampling pass expects the frame readable, so both sides get a barrier.
+    transition(cmd, f.output_image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, 0, VK_ACCESS_SHADER_WRITE_BIT,
+               VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+
     VkDescriptorImageInfo out = {};
     out.imageView = f.output_view;
     out.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
@@ -228,6 +233,10 @@ bool record(VkCommandBuffer cmd, const Frame& f) {
     const uint32_t groups_x = (f.output_w + 7) / 8;
     const uint32_t groups_y = (f.output_h + 7) / 8;
     vkCmdDispatch(cmd, groups_x, groups_y, 1);
+
+    transition(cmd, f.output_image, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+               VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+               VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
 
     if (has_residual) {
         // Back to GENERAL so the NPU can write the next result into the same image.

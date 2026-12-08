@@ -460,6 +460,62 @@ bool slot_valid(int slot) {
     return slot >= 0 && slot < kSlots && state().slots[slot].state.load() != static_cast<int>(SlotState::Free);
 }
 
+VkSemaphore export_semaphore() {
+#if CYP_HAVE_QNN
+    static std::mutex m;
+    static VkSemaphore sem = VK_NULL_HANDLE;
+    std::lock_guard<std::mutex> lk(m);
+    if (sem != VK_NULL_HANDLE || state().ring.device == VK_NULL_HANDLE) return sem;
+    auto get_fd = reinterpret_cast<PFN_vkGetSemaphoreFdKHR>(vkGetDeviceProcAddr(state().ring.device, "vkGetSemaphoreFdKHR"));
+    if (!get_fd) return VK_NULL_HANDLE;  // the driver has no SYNC_FD export
+    VkExportSemaphoreCreateInfo export_info = {VK_STRUCTURE_TYPE_EXPORT_SEMAPHORE_CREATE_INFO};
+    export_info.handleTypes = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT;
+    VkSemaphoreCreateInfo info = {VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
+    info.pNext = &export_info;
+    if (vkCreateSemaphore(state().ring.device, &info, nullptr, &sem) != VK_SUCCESS) return VK_NULL_HANDLE;
+    CYP_LOGI(kTag, "NPU handoff: exportable SYNC_FD semaphore created");
+    return sem;
+#else
+    return VK_NULL_HANDLE;
+#endif
+}
+
+int take_fence_fd() {
+#if CYP_HAVE_QNN
+    VkSemaphore sem = export_semaphore();
+    if (sem == VK_NULL_HANDLE) return -1;
+    auto get_fd = reinterpret_cast<PFN_vkGetSemaphoreFdKHR>(vkGetDeviceProcAddr(state().ring.device, "vkGetSemaphoreFdKHR"));
+    if (!get_fd) return -1;
+    VkSemaphoreGetFdInfoKHR fd_info = {VK_STRUCTURE_TYPE_SEMAPHORE_GET_FD_INFO_KHR};
+    fd_info.semaphore = sem;
+    fd_info.handleType = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT;
+    int fd = -1;
+    // Valid only while the semaphore is pending signal, i.e. right after the submit that signals it; the export also
+    // resets the semaphore to unsignaled, so the same object is reused next frame.
+    if (get_fd(state().ring.device, &fd_info, &fd) != VK_SUCCESS) return -1;
+    return fd;
+#else
+    return -1;
+#endif
+}
+
+std::atomic<int>& pending_slot() {
+    static std::atomic<int> pending{-1};
+    return pending;
+}
+
+void set_pending_slot(int slot) {
+    pending_slot().store(slot);
+}
+
+bool has_pending_slot() {
+    return pending_slot().load() >= 0;
+}
+
+int take_pending_slot() {
+    return pending_slot().exchange(-1);
+}
+
 VkImage slot_input_image(int slot) {
     return (slot >= 0 && slot < kSlots) ? state().slots[slot].input.image() : VK_NULL_HANDLE;
 }

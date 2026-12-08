@@ -401,8 +401,12 @@ void cb_submit_locked(CypMTLCommandBuffer* cb, PendingPresent& pp, fg_present::F
             wait_sems[n_wait] = cb->acquire_sem;
             wait_stages[n_wait++] = wait_stage;
         }
-        VkSemaphore signal_sems[1 + fg_present::kMaxGen];
+        VkSemaphore signal_sems[2 + fg_present::kMaxGen];
         uint32_t n_signal = 0;
+        // NPU handoff: the frame's input image is blitted during encoding; this submit signals the exportable fence the
+        // NPU worker waits on (see npu_upscaler.h: export_semaphore/take_fence_fd).
+        const bool npu_handoff = ::cyport::gfx::npu::has_pending_slot();
+        VkSemaphore npu_sem = npu_handoff ? ::cyport::gfx::npu::export_semaphore() : VK_NULL_HANDLE;
         VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
         si.commandBufferCount = 1;
         si.pCommandBuffers = &cb->cmd;
@@ -423,9 +427,15 @@ void cb_submit_locked(CypMTLCommandBuffer* cb, PendingPresent& pp, fg_present::F
         si.waitSemaphoreCount = n_wait;
         si.pWaitSemaphores = n_wait ? wait_sems : nullptr;
         si.pWaitDstStageMask = n_wait ? wait_stages : nullptr;
+        if (npu_sem != VK_NULL_HANDLE) signal_sems[n_signal++] = npu_sem;
         si.signalSemaphoreCount = n_signal;
         si.pSignalSemaphores = n_signal ? signal_sems : nullptr;
         sub_res = vkQueueSubmit(g_vk->graphics_queue(), 1, &si, cb->fence);
+        if (sub_res == VK_SUCCESS && npu_sem != VK_NULL_HANDLE) {
+            // Only valid while pending signal: the export transfers ownership and resets the semaphore for reuse.
+            const int fd = ::cyport::gfx::npu::take_fence_fd();
+            ::cyport::gfx::npu::submit_slot(::cyport::gfx::npu::take_pending_slot(), fd);
+        }
     }
     qlock.unlock();
     cb->queued_ns = mono_now_ns();

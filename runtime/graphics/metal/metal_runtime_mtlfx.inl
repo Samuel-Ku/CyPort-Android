@@ -963,6 +963,47 @@ void encode(CypMTLFXScaler* s, CypMTLCommandBuffer* cb) {
             // The NPU wrote (or is still writing) the residual for a previous frame; this pass folds it into the output.
             // With no ready slot it outputs the plain base frame, so a switch never shows a black frame.
             const bool out_is_storage = direct_out;
+            // Handoff: copy this frame into the slot the NPU worker will read. RGBA8 is a plain copy, BGRA8 a blit
+            // (the driver converts), anything else (FP16 HDR) is skipped for now - the composite still runs on the
+            // base frame, and the format converter lands with the HDR path.
+            const VkFormat color_fmt = s->color->vk_img.format;
+            const bool copyable = color_fmt == VK_FORMAT_R8G8B8A8_UNORM;
+            const bool blittable = copyable || color_fmt == VK_FORMAT_B8G8R8A8_UNORM;
+            int handoff_slot = -1;
+            if (blittable) {
+                handoff_slot = npu::acquire_slot();
+                const VkImage dst = handoff_slot >= 0 ? npu::slot_input_image(handoff_slot) : VK_NULL_HANDLE;
+                if (dst != VK_NULL_HANDLE) {
+                    cmd_transition_image(cb->cmd, s->color->vk_img.image, VK_IMAGE_ASPECT_COLOR_BIT, 1, 1,
+                                         VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+                    cmd_transition_image(cb->cmd, dst, VK_IMAGE_ASPECT_COLOR_BIT, 1, 1, VK_IMAGE_LAYOUT_UNDEFINED,
+                                         VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+                    VkImageBlit blit{};
+                    blit.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+                    blit.srcOffsets[1] = {static_cast<int32_t>(s->color->width), static_cast<int32_t>(s->color->height), 1};
+                    blit.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+                    blit.dstOffsets[1] = {static_cast<int32_t>(s->color->width), static_cast<int32_t>(s->color->height), 1};
+                    vkCmdBlitImage(cb->cmd, s->color->vk_img.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dst,
+                                   VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit, VK_FILTER_NEAREST);
+                    // Release: the tiles leave GMEM before the cDSP reads the buffer (dstAccessMask 0).
+                    VkImageMemoryBarrier release_barrier = {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+                    release_barrier.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+                    release_barrier.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+                    release_barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                    release_barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                    release_barrier.image = dst;
+                    release_barrier.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+                    release_barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+                    release_barrier.dstAccessMask = 0;
+                    vkCmdPipelineBarrier(cb->cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                         VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr, 0, nullptr, 1,
+                                         &release_barrier);
+                    npu::set_pending_slot(handoff_slot);  // the submit path signals the fence and queues the job
+                } else if (handoff_slot >= 0) {
+                    npu::release_slot(handoff_slot);  // no free slot: backpressure, this frame runs without residual
+                    handoff_slot = -1;
+                }
+            }
             if (out_is_storage && npu_pass::ensure(g_vk->device(), s->color->vk_img.format, s->output->vk_img.format) &&
                 npu_pass::ready()) {
                 const int ready = npu::ready_slot();

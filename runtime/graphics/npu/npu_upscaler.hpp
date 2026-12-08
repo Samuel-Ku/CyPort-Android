@@ -70,6 +70,19 @@ void submit_slot(int slot, int sync_fd);
 int ready_slot();
 void release_slot(int slot);
 
+// The fence that tells the NPU worker when the GPU finished writing this frame's input image. Created lazily with the
+// ring's device as an exportable SYNC_FD semaphore; the renderer signals it in its own submit and then calls
+// take_fence_fd(), which exports the fd and leaves the semaphore unsignaled (Vulkan transfers ownership).
+VkSemaphore export_semaphore();
+// Exports the sync fd of the last signalled submit, or -1 when it is not available (no submit yet, driver refused).
+int take_fence_fd();
+
+// Handoff bookkeeping between the encode pass (records the blit, marks the slot) and the submit path (signals the
+// semaphore, exports the fd, hands the job to the worker).
+void set_pending_slot(int slot);
+bool has_pending_slot();
+int take_pending_slot();
+
 // The images of a slot, for the render and composite passes (VK_NULL_HANDLE when out of range or not created).
 VkImage slot_input_image(int slot);
 VkImageView slot_residual_view(int slot);
