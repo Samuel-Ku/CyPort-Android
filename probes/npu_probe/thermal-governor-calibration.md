@@ -41,8 +41,35 @@ Before changing the constant, the honest measurement to make is a **long idle ob
 run, game closed or on the title screen) to see where the headroom settles on a genuinely cool device. Then the upgrade
 threshold moves to something like "below the idle value by a margin" instead of a guessed number.
 
-## Next test: the downgrade path
+## The downgrade path, verified on the device
 
-Set the upscaler implementation to the quality mode (TAAU / "ours") in the game's graphics settings, run the benchmark
-again: the governor should log `[ThermalGov] switch: TAAU -> SGSR2 | headroom=... | streak=3s | frame=...` within a few
-seconds of crossing 0.85.
+Restarted the game with TAAU saved as the upscaler (the governor then takes TAAU as its baseline and arms), ran the
+benchmark. Three log lines, in order:
+
+```
+I ThermalGov: baseline: TAAU (the player's current upscaler); automatic switching armed
+I ThermalGov: decision: hot (headroom 0.89 > 0.85 for 3 samples) -> light mode pending
+I ThermalGov: switch: TAAU -> SGSR2 | headroom=0.89 | streak=3s | frame=139542
+I CYP_MTL : MetalFX temporal upscaler: ours (TAAU + RCAS) -> SGSR 2 (from the next encode)
+```
+
+So the whole chain works: ADPF headroom -> hysteresis decision -> switch applied on the render thread -> the renderer
+confirms the new implementation.
+
+**Honest caveat**: at these benchmark settings the game was not using the MetalFX temporal upscaler at all
+(`MetalFX temporal encodes=0 ... FSR or none`), so the swap changed the installed implementation but not the picture. This
+proves the control path, not a visual or FPS effect. To measure the effect, the game must actually use the MetalFX
+temporal path (its own setting), and then compare TAAU against SGSR 2 under load.
+
+**Upgrade path still unverified**: it needs ten consecutive samples below 0.60, and the idle reading was 0.68-0.69, so on
+this device it would never fire. That threshold needs the long idle measurement before it is changed.
+
+## Manual override, as specified
+
+Switching the implementation by hand in the game's settings produced exactly the specified behaviour:
+
+```
+I ThermalGov: manual switch to TAAU; automatic switching disabled for this session
+```
+
+and the governor stayed out of the way for the rest of the session.
