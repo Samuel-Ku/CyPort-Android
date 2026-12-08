@@ -180,3 +180,33 @@ is rejected by this backend build. Registration is ~1 ms, i.e. a one-off per buf
 
 Still to measure: binding the registered handle to a graph input tensor and timing `graphExecute` with the buffer
 (zero-copy per-frame path) against the client-buffer copy path.
+
+## MEMHANDLE vs RAW on graphExecute (2026-12-08): registration proven, the per-frame win is not yet isolated
+
+`cpp/zero_copy_exec_probe.cpp` composes a model whose input tensor is shaped exactly like an RGBA8888 512x512 frame
+buffer, registers that buffer as `QNN_MEM_TYPE_DMA_BUF`, binds it to the input tensor as
+`QNN_TENSORMEMTYPE_MEMHANDLE`, and alternates RAW (client buffer) against MEMHANDLE executions in the same session,
+with the DSP pinned to its maximum corners through `QnnHtpPerfInfrastructure` (DCVS disabled, max bus/core voltage).
+
+What works:
+
+- `QnnMem_register` of the AHardwareBuffer fd: `rc=0x0` (~1 ms, one-off).
+- Binding the handle to the graph input and executing: `graphExecute rc=0x0` in both paths.
+- The comparison runs cleanly at 200 executions per path.
+
+What the numbers say, and why they are not the answer yet:
+
+| graph | RAW avg | MEMHANDLE avg | verdict |
+|---|---|---|---|
+| conv 3x3, 512x512x4 -> 512x512x8 (two app outputs) | 1.65 ms | 1.56 ms | no measurable difference |
+| same graph with a 1x1 output (stride 512) | 281 ms | 281 ms | pathological, isolates nothing |
+
+The first row is confounded: the two app-visible outputs are still client buffers, so every execute copies ~4 MB back
+(~1.6 ms at the observed rate), which hides the 1 MB input copy that MEMHANDLE removes. The second row tried to make the
+output negligible by using stride 512, but that convolution is a pathological case for the HTP (281 ms) and measures
+nothing useful.
+
+So: the zero-copy bridge is **proven functional**, and its per-frame benefit is **not yet measured**. The clean next
+experiment is to bind the app-visible output as a mem handle as well (a second registered buffer in a format the graph
+expects, or a graph whose output is a small realistic tensor such as a downscaled 256x256x8), so the copy that
+dominates today disappears from both sides and the remaining difference is the handoff itself.
