@@ -28,6 +28,7 @@ struct State {
     std::atomic<int> hot_streak{0};
     std::atomic<int> cool_streak{0};
     std::atomic<bool> manual_override{false};
+    std::atomic<bool> baseline_taken{false};
     std::atomic<int64_t> last_switch_ns{0};
     std::atomic<uint32_t> switches{0};
 };
@@ -129,11 +130,22 @@ void poll_apply(uint64_t frame) {
     State& s = state();
     if (!s.enabled.load(std::memory_order_relaxed)) return;
 
-    // The player's own choice wins for the rest of the session: if the implementation is not the one the governor
-    // applied, someone changed it by hand and the governor steps aside (one note in the log, not one per frame).
     MtlfxUpscaleState ups{};
     get_mtlfx_upscale_state(ups);
     const uint32_t chosen = ups.chosen;
+
+    // The first frame establishes the baseline: whatever the player has selected is where the governor starts from,
+    // not a manual change (the launcher's saved setting is applied before the first frame, so reading it later would
+    // otherwise look like a hand switch).
+    if (!s.baseline_taken.exchange(true)) {
+        s.applied.store(chosen, std::memory_order_relaxed);
+        s.desired.store(chosen, std::memory_order_relaxed);
+        CYP_LOGI(kTag, "baseline: %s (the player's current upscaler); automatic switching armed", mode_name(chosen));
+        return;
+    }
+
+    // The player's own choice wins for the rest of the session: if the implementation is not the one the governor
+    // applied, someone changed it by hand and the governor steps aside (one note in the log, not one per frame).
     const uint32_t applied = static_cast<uint32_t>(s.applied.load(std::memory_order_relaxed));
     if (chosen != applied) {
         if (!s.manual_override.exchange(true)) {
