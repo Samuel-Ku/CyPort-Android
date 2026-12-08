@@ -1,47 +1,65 @@
 # NPU probe result — POCO F8 Ultra (25102PCBEG), HyperOS 4.0 / Android 17
 
-Measured with `build_and_run.py` on 2026-12-07, app package `com.cyport.android.npuprobe`, ordinary app UID, no root,
-no vendor SDK installed, SELinux enforcing.
+> **Correction (2026-12-08).** The first version of this file concluded "NPU blocked, no SDK can change it". That was
+> wrong, and the probe behind it was testing the wrong route. It only looked at the phone's own vendor libraries
+> (`/vendor/lib64/libSNPE.so`, a hypothetical `/vendor/lib64/libQnnHtp.so`) and never at the supported one: shipping
+> the QNN client libraries **inside the APK**. Android's linker namespace blocking a `/vendor` `dlopen()` is standard
+> isolation, not a hardware verdict. The probe now tests the bundled path; what it can and cannot establish is below.
 
+## What the measurements do establish
+
+Measured on 2026-12-07 with `build_and_run.py`, package `com.cyport.android.npuprobe`, ordinary app UID, no root,
+SELinux enforcing:
+
+| Check | Result | Reading |
+|---|---|---|
+| `ANeuralNetworks_getDeviceCount` | 1 device, `nnapi-reference`, type 2 (CPU) | NNAPI has no vendor accelerator here. Google deprecated NNAPI in Android 15+, so OEMs stopped writing HTP drivers for it — this says nothing about QNN. |
+| `dlopen("/vendor/lib64/libSNPE.so")` | `not accessible for the namespace "clns-10"` | Expected Android isolation. A normal app cannot load a vendor private library, and it should not try. |
+| `libQnnHtp.so` in `/vendor/lib64` | absent | Normal: HyperOS does not ship the QNN runtime. QAIRT is a developer SDK, not a system component. |
+| `open("/dev/fastrpc-cdsp", O_RDWR)` | `EACCES` for the app UID | The bare device-node route is closed to an app; QNN reaches the cDSP through its own transport and the signed skeleton, which is exactly what route A tests. |
+
+None of these four rows is evidence that the Hexagon is unreachable from an app.
+
+## Route A — the supported path (what the probe now tests)
+
+The way QNN/LiteRT/ONNX Runtime reach the HTP on a retail phone without root:
+
+1. the app packages the QNN client libraries in `jniLibs/arm64-v8a` — `libQnnHtp.so`, `libQnnSystem.so`,
+   `libQnnHtpV81Stub.so` (Hexagon v81 = SM8850) and the `libQnnHtpV81Skel.so` skeleton;
+2. before the backend loads, the app sets `ADSP_LIBRARY_PATH` to its own native library directory (the libraries must
+   be extracted to real files, hence `android:extractNativeLibs="true"` in the probe manifest);
+3. the HTP backend loads the skeleton onto the cDSP over fastrpc and exposes a QNN device to the app.
+
+The probe now implements steps 1-2 and the first half of 3: it dlopens `libQnnHtp.so` from the APK, loads the v81
+transport stub, and calls `QnnInterface_getProviders`. Verdicts it reports:
+
+- `NEEDS_QNN_LIBS` — no QNN files were packaged (the current state of this checkout: QAIRT is Qualcomm-licensed and is
+  not committed);
+- `QNN_BUNDLE_INCOMPLETE` — files are there but `libQnnHtp.so` did not load;
+- `QNN_LOADED_NO_PROVIDER` — the runtime loaded but returned no backend;
+- `QNN_PROVIDER_LOADED` — the HTP provider is reachable in-process; the next step is `QnnDevice_create` and an
+  inference, which needs the SDK headers.
+
+The NNAPI and `/vendor` checks stay in the report as diagnostics, explicitly marked as "not the verdict".
+
+## What is still unmeasured
+
+`QnnDevice_create` + a real inference on the HTP backend. That needs the four QAIRT files and the SDK headers, neither
+of which is in this environment. One caveat from Qualcomm's documentation: the DSP will only load a **signed**
+skeleton in production mode; an unsigned development skeleton may be refused on a retail unit even though the client
+libraries load fine.
+
+## To finish the measurement
+
+```sh
+mkdir -p probes/npu_probe/libs/arm64-v8a
+cp <QAIRT>/lib/aarch64-android/libQnnHtp.so \
+   <QAIRT>/lib/aarch64-android/libQnnSystem.so \
+   <QAIRT>/lib/aarch64-android/libQnnHtpV81Stub.so \
+   <QAIRT>/lib/hexagon-v81/unsigned/libQnnHtpV81Skel.so \
+   probes/npu_probe/libs/arm64-v8a/
+python3 probes/npu_probe/build_and_run.py   # builds, installs, runs, prints npu_caps.txt
 ```
-sdk=37
-device=Xiaomi 25102PCBEG
-soc=QTI SM8850
-nnapi_device_count=1 (rc=0)
-nnapi_device[0]=nnapi-reference type=2 feature=1000008
-dlopen libQnnHtp.so=FAIL dlopen failed: library "libQnnHtp.so" not found
-dlopen libQnnHtpV81Stub.so=FAIL dlopen failed: library "libQnnHtpV81Stub.so" not found
-dlopen libSNPE.so=FAIL dlopen failed: library "libSNPE.so" not found
-dlopen libcdsprpc.so=FAIL dlopen failed: library "libcdsprpc.so" not found
-dlopen /vendor/lib64/libSNPE.so=FAIL ... is not accessible for the namespace "clns-10"
-file /vendor/lib64/libSNPE.so readable=1
-file /vendor/lib/rfsa/adsp/libSnpeHtpV81Skel.so readable=1
-file /odm/lib/rfsa/adsp/libSnpeHtpV81Skel.so readable=1
-file /system_ext/lib64/litert/libQnnHtpV75Skel.so readable=1
-node /dev/fastrpc-cdsp readable=1 open(RDWR)=FAIL Permission denied
-node /dev/fastrpc-adsp readable=0 (no access at all)
-node /dev/fastrpc-cdsp-secure readable=0 (no access at all)
-verdict=BLOCKED
-```
 
-## What it means
-
-- **NNAPI is not a route.** The framework exposes exactly one device, `nnapi-reference` (type 2 = CPU). There is no
-  vendor NPU accelerator for an app to use, so NNAPI cannot offload anything to the Hexagon on this build.
-- **The vendor stack exists but is out of reach.** SNPE (`/vendor/lib64/libSNPE.so`) and the HTP v81 DSP skeleton
-  (`/vendor/lib/rfsa/adsp/libSnpeHtpV81Skel.so`) are on the phone and world-readable, but an app cannot load them:
-  the sonames are not in the app's search path, and the absolute path is refused by the dynamic-linker namespace
-  (`clns-10`). QNN (`libQnnHtp.so`) is not on the phone at all.
-- **The DSP device node is denied.** `/dev/fastrpc-cdsp` is readable but `open(O_RDWR)` returns `EACCES` for the app
-  UID; the adsp and secure nodes are not readable at all. Even with the libraries loadable, the DSP channel is closed
-  by SELinux / device permissions.
-
-## Consequence for the spec
-
-The NPU pillar of issue #4 is **closed with evidence, before any QNN SDK, model or runtime code was needed**. The gate
-was not about latency or quality: a normal sideloaded app on this retail HyperOS build cannot reach the Hexagon at all.
-Only a system-signed/privileged app, a vendor allow-list entry, or root could change that, and all three are outside
-this project's scope.
-
-The probe stays in the tree: rerun it after a HyperOS update (it takes seconds) — if a future build exposes an NNAPI
-accelerator or opens the fastrpc node, the NPU work in the spec becomes worth revisiting.
+A `QNN_PROVIDER_LOADED` verdict turns D3 from "not yet measured" into "feasible", and only then does an actual
+offload (e.g. VisionBoost-style upscaling or an NPU-side post-process) make sense to design.

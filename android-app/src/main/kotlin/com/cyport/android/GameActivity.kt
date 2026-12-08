@@ -1218,16 +1218,21 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
         val marker = File(File(gameRoot).parentFile, "cyport_auto_continue")
         if (!marker.exists()) return
         val handler = Handler(Looper.getMainLooper())
-        val endAt = System.currentTimeMillis() + 120_000L
+        val endAt = System.currentTimeMillis() + 180_000L
+        var step = 0
         val press = object : Runnable {
             override fun run() {
                 if (System.currentTimeMillis() > endAt) {
                     CyPortJni.nativeSetGamepadState(0, 0f, 0f, 0f, 0f, 0f, 0f)
                     return
                 }
-                CyPortJni.nativeSetGamepadState(1, 0f, 0f, 0f, 0f, 0f, 0f)  // BTN_A = bit 0
-                handler.postDelayed({ CyPortJni.nativeSetGamepadState(0, 0f, 0f, 0f, 0f, 0f, 0f) }, 150L)
-                handler.postDelayed(this, 3000L)
+                // The guest's controller mapping is not guaranteed to start at A: walk every face/d-pad/menu bit in
+                // turn, one per press, so a boot screen that waits for "any button" is hit whichever bit it reads.
+                val mask = 1 shl (step % 12)
+                step++
+                CyPortJni.nativeSetGamepadState(mask, 0f, 0f, 0f, 0f, 0f, 0f)
+                handler.postDelayed({ CyPortJni.nativeSetGamepadState(0, 0f, 0f, 0f, 0f, 0f, 0f) }, 220L)
+                handler.postDelayed(this, 1600L)
             }
         }
         handler.postDelayed(press, 6000L)

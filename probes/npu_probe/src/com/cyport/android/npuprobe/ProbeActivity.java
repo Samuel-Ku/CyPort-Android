@@ -16,7 +16,7 @@ public class ProbeActivity extends Activity {
         System.loadLibrary("npuprobe");
     }
 
-    private static native String[] nativeRun();
+    private static native String[] nativeRun(String nativeLibraryDir);
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -27,7 +27,7 @@ public class ProbeActivity extends Activity {
         sb.append("device=").append(Build.MANUFACTURER).append(' ').append(Build.MODEL).append('\n');
         sb.append("soc=").append(Build.SOC_MANUFACTURER).append(' ').append(Build.SOC_MODEL).append('\n');
         try {
-            String[] lines = nativeRun();
+            String[] lines = nativeRun(getApplicationInfo().nativeLibraryDir);
             if (lines != null) {
                 for (String line : lines) {
                     sb.append(line).append('\n');

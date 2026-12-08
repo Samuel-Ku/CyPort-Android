@@ -2,7 +2,7 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="com.cyport.android.npuprobe">
 
-    <application android:label="CyPort NPU probe" android:hasCode="true">
+    <application android:label="CyPort NPU probe" android:hasCode="true" android:extractNativeLibs="true">
         <activity android:name=".ProbeActivity" android:exported="true">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />

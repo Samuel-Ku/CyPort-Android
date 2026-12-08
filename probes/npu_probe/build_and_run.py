@@ -66,9 +66,18 @@ def main() -> int:
     unaligned, aligned, signed = WORK / "unaligned.apk", WORK / "aligned.apk", WORK / "npu_probe.apk"
     run([AAPT2, "link", "-I", PLATFORM_JAR, "--manifest", PROBE_DIR / "AndroidManifest.xml",
          "--min-sdk-version", "31", "--target-sdk-version", "35", "-o", unaligned])
+    # QNN client libraries (QAIRT SDK) are user-supplied: they are Qualcomm-licensed and never committed. Drop them in
+    # probes/npu_probe/libs/arm64-v8a/ and they are packaged like any other jniLib, so ADSP_LIBRARY_PATH can point at
+    # the extracted directory at run time. Without them the probe reports NEEDS_QNN_LIBS instead of a verdict.
+    extra_libs = sorted((PROBE_DIR / "libs" / "arm64-v8a").glob("*.so")) if (PROBE_DIR / "libs" / "arm64-v8a").is_dir() else []
+    for lib in extra_libs:
+        shutil.copy2(lib, WORK / "apk" / "lib" / "arm64-v8a" / lib.name)
+    print(f"QNN libraries packaged: {[l.name for l in extra_libs] or 'none (probe will report NEEDS_QNN_LIBS)'}")
+
     with zipfile.ZipFile(unaligned, "a", compression=zipfile.ZIP_DEFLATED) as zf:
         zf.write(WORK / "dex" / "classes.dex", "classes.dex")
-        zf.write(so, "lib/arm64-v8a/libnpuprobe.so")
+        for lib in sorted((WORK / "apk" / "lib" / "arm64-v8a").glob("*.so")):
+            zf.write(lib, f"lib/arm64-v8a/{lib.name}")
     run([ZIPALIGN, "-f", "4", unaligned, aligned])
 
     keystore = ROOT / "work" / "debug.keystore"

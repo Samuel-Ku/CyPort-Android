@@ -1,13 +1,20 @@
 // NPU feasibility probe for CyPort-Android (spec issue #4, decision D3).
 //
 // Answers one question before any runtime work: can a normal sideloaded app on this retail phone reach the Hexagon
-// NPU at all? It checks, in order:
-//   1. NNAPI - the only NPU path that needs no vendor SDK and no root: which accelerators does the framework expose?
-//   2. The vendor libraries - QNN (libQnnHtp.so, absent on this phone) and SNPE (libSNPE.so + the HTP v81 skel in
-//      /vendor/lib/rfsa/adsp): are they even loadable from an app's linker namespace?
-//   3. The DSP device nodes - /dev/fastrpc-* opened read-write as the app's UID: this is where SELinux or the device
-//      permissions decide the question, whatever the libraries say.
-// The report goes to logcat ("CYP_NPU") and to npu_caps.txt in the app's external files directory.
+// NPU? Two routes exist, and they are NOT the same question:
+//
+//   A. The supported route: the QNN runtime (QAIRT SDK) is shipped INSIDE the APK (jniLibs/arm64-v8a), the app sets
+//      ADSP_LIBRARY_PATH to its own native library directory, and the HTP backend loads the v81 skeleton onto the
+//      cDSP through fastrpc. This is how LiteRT/GenAI/ONNX Runtime QNN work on retail phones, and it needs no root
+//      and no vendor library from /vendor.
+//   B. The unsupported route: dlopen() the phone's own /vendor/lib64/libSNPE.so or a QNN library the OEM happened to
+//      ship. Android's linker namespaces (clns-*) block that for every normal app since Android 7, so a failure here
+//      says nothing about route A.
+//
+// The first version of this probe only tested route B and reported "blocked", which was wrong: it never put the QNN
+// client libraries into the APK. This version tests route A first and keeps route B only as a diagnostic.
+//
+// Report goes to logcat ("CYP_NPU") and to npu_caps.txt in the app's external files directory.
 
 #include <android/log.h>
 #include <dlfcn.h>
@@ -18,15 +25,16 @@
 #include <android/NeuralNetworks.h>
 
 #include <cerrno>
+#include <cstdint>
 #include <cstdarg>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <string>
 #include <vector>
 
 namespace {
 
-constexpr const char* kTag = "CYP_NPU";
 std::vector<std::string> g_lines;
 
 void add(const char* fmt, ...) {
@@ -39,6 +47,83 @@ void add(const char* fmt, ...) {
 }
 
 bool g_nnapi_accelerator = false;
+bool g_qnn_loaded = false;      // libQnnHtp.so came from the app itself
+bool g_qnn_provider = false;    // QnnInterface_getProviders returned at least one backend
+bool g_qnn_bundled_any = false; // at least one QNN file sits in the app's native library directory
+
+// ---- route A: the QNN client that the app ships itself ------------------------------------------------------------
+
+// QNN's entry point. The real signature is
+//   Qnn_ErrorHandle_t QnnInterface_getProviders(const QnnInterface_t*** providerList, uint32_t* numProviders)
+// with Qnn_ErrorHandle_t a 64-bit integer. Only the count is used here: reading the provider structs needs the SDK
+// headers, which this probe deliberately does not vendor.
+using QnnInterfaceGetProvidersFn = uint64_t (*)(const void*** providerList, uint32_t* numProviders);
+
+bool file_there(const std::string& dir, const char* name) {
+    const std::string p = dir + "/" + name;
+    const bool ok = ::access(p.c_str(), R_OK) == 0;
+    add("bundled %s=%s", name, ok ? "present" : "MISSING");
+    return ok;
+}
+
+void probe_bundled_qnn(const std::string& lib_dir) {
+    add("native_lib_dir=%s", lib_dir.c_str());
+    if (lib_dir.empty()) {
+        add("bundled_qnn=SKIPPED (no native library dir)");
+        return;
+    }
+
+    // The HTP backend hands the DSP skeleton path to the kernel through this variable, so it has to point at a real
+    // directory (extractNativeLibs=true in the manifest) before libQnnHtp.so is loaded.
+    ::setenv("ADSP_LIBRARY_PATH", lib_dir.c_str(), 1);
+    const char* adsp = ::getenv("ADSP_LIBRARY_PATH");
+    add("ADSP_LIBRARY_PATH=%s", adsp ? adsp : "(unset)");
+
+    // Every file is reported, so no short-circuit: the point is to list what is missing, not to stop at the first.
+    bool any = file_there(lib_dir, "libQnnHtp.so");
+    any = file_there(lib_dir, "libQnnSystem.so") || any;
+    any = file_there(lib_dir, "libQnnHtpV81Stub.so") || any;
+    any = file_there(lib_dir, "libQnnHtpV81Skel.so") || any;
+    g_qnn_bundled_any = any;
+
+    void* htp = ::dlopen("libQnnHtp.so", RTLD_NOW | RTLD_LOCAL);
+    if (!htp) {
+        const char* err = ::dlerror();
+        add("dlopen bundled libQnnHtp.so=FAIL %s", err ? err : "?");
+        add("route_a=NOT_TESTED (the QNN client libraries are not in this APK)");
+        return;
+    }
+    g_qnn_loaded = true;
+    add("dlopen bundled libQnnHtp.so=OK");
+
+    // The transport stub is loaded by the HTP backend itself; loading it here as well proves it resolves from the
+    // same directory the backend will look in.
+    if (void* stub = ::dlopen("libQnnHtpV81Stub.so", RTLD_NOW | RTLD_LOCAL)) {
+        add("dlopen bundled libQnnHtpV81Stub.so=OK");
+        ::dlclose(stub);
+    } else {
+        const char* err = ::dlerror();
+        add("dlopen bundled libQnnHtpV81Stub.so=FAIL %s", err ? err : "?");
+    }
+
+    auto get_providers = reinterpret_cast<QnnInterfaceGetProvidersFn>(::dlsym(htp, "QnnInterface_getProviders"));
+    if (!get_providers) {
+        add("QnnInterface_getProviders=missing");
+        return;
+    }
+    const void** providers = nullptr;
+    uint32_t count = 0;
+    const uint64_t rc = get_providers(&providers, &count);
+    add("QnnInterface_getProviders rc=0x%llx providers=%u", static_cast<unsigned long long>(rc), count);
+    if (rc == 0 && count > 0 && providers) {
+        g_qnn_provider = true;
+        add("route_a=PROVIDER_LOADED (next: QnnDevice_create from the HTP provider, needs the SDK headers)");
+    } else {
+        add("route_a=PROVIDER_EMPTY (libQnnHtp.so loaded but no backend was returned)");
+    }
+}
+
+// ---- route B: the phone's own vendor libraries (diagnostic only) ----------------------------------------------------
 
 void probe_nnapi() {
     uint32_t count = 0;
@@ -113,24 +198,38 @@ void probe_files() {
 }  // namespace
 
 extern "C" JNIEXPORT jobjectArray JNICALL
-Java_com_cyport_android_npuprobe_ProbeActivity_nativeRun(JNIEnv* env, jclass /*clazz*/) {
+Java_com_cyport_android_npuprobe_ProbeActivity_nativeRun(JNIEnv* env, jclass /*clazz*/, jstring lib_dir) {
     g_lines.clear();
+    g_qnn_loaded = g_qnn_provider = g_qnn_bundled_any = false;
+    g_nnapi_accelerator = false;
+
+    const char* dir = lib_dir ? env->GetStringUTFChars(lib_dir, nullptr) : nullptr;
+    const std::string lib_dir_str = dir ? dir : "";
+    if (dir) env->ReleaseStringUTFChars(lib_dir, dir);
+
+    // Route A first: this is the one that is supposed to work on a retail phone.
+    probe_bundled_qnn(lib_dir_str);
+
+    // Route B and NNAPI, kept as diagnostics: they explain why the naive "use the phone's own libraries" attempt
+    // fails, which is expected and is not a verdict on route A.
+    add("--- diagnostics (not the verdict) ---");
     probe_nnapi();
-    probe_dlopen("libQnnHtp.so");
-    probe_dlopen("libQnnHtpV81Stub.so");
+    probe_dlopen("libQnnHtp.so");  // resolves from the APK if bundled, from /vendor otherwise
     probe_dlopen("libSNPE.so");
     probe_dlopen("libcdsprpc.so");
     probe_dlopen("/vendor/lib64/libSNPE.so");
     probe_files();
 
-    // Verdict: NNAPI accelerator, or a loadable vendor library with a writable DSP node.
-    const bool nnapi_acc = g_nnapi_accelerator;
-    bool snpe_ok = false, dsp_ok = false;
-    for (const auto& l : g_lines) {
-        if (l.find("dlopen libSNPE.so=OK") == 0 || l.find("dlopen /vendor/lib64/libSNPE.so=OK") == 0) snpe_ok = true;
-        if (l.find("node /dev/fastrpc-cdsp") == 0 && l.find("open(RDWR)=ok") != std::string::npos) dsp_ok = true;
+    if (g_qnn_provider) {
+        add("verdict=QNN_PROVIDER_LOADED");
+    } else if (g_qnn_loaded) {
+        add("verdict=QNN_LOADED_NO_PROVIDER");
+    } else if (g_qnn_bundled_any) {
+        add("verdict=QNN_BUNDLE_INCOMPLETE (files present but libQnnHtp.so did not load)");
+    } else {
+        add("verdict=NEEDS_QNN_LIBS (put libQnnHtp.so, libQnnSystem.so, libQnnHtpV81Stub.so and "
+            "libQnnHtpV81Skel.so into probes/npu_probe/libs/arm64-v8a/ and rebuild)");
     }
-    add("verdict=%s", nnapi_acc ? "NNAPI_ACCELERATOR" : (snpe_ok && dsp_ok) ? "SNPE_REACHABLE" : "BLOCKED");
 
     jobjectArray arr = env->NewObjectArray(static_cast<jsize>(g_lines.size()), env->FindClass("java/lang/String"),
                                            nullptr);
