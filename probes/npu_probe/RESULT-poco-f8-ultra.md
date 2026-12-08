@@ -158,3 +158,25 @@ the float graph was fed as float32, which the HTP has no native path for. Re-mea
 - **At peak the NPU beats the GPU by ~3.6x** on identical fp16 work and the CPU by ~28-42x at int8.
 - **int8 is ~2x fp16 per FLOP** (4.0 vs 2.05 TFLOP/s) - quantized remains the target, with a demonstrated fp16 fallback.
 - The earlier avg/min "jitter" was DCVS ramping, not scheduler noise: it collapses under BURST.
+
+## Zero-copy bridge (2026-12-08): AHardwareBuffer registers with the HTP backend via ION / DMA-BUF, not CUSTOM
+
+The last open question for an NPU upscaler was whether the frame can reach the cDSP without a CPU round-trip. The probe
+(`cpp/zero_copy_probe.cpp`) allocates an `AHardwareBuffer`, takes its native handle and fd, and registers it with the
+HTP backend against a context loaded from a compiled binary. Results are unambiguous:
+
+| allocation | mem type | result |
+|---|---|---|
+| RGBA8888, GPU_SAMPLED_IMAGE + CPU_READ/WRITE | `QNN_MEM_TYPE_CUSTOM` + `QnnHtpMem_SharedBufferConfig_t` | `0x1f41` `QNN_MEM_ERROR_INVALID_HANDLE` |
+| same | `QNN_MEM_TYPE_ION` + `ionInfo.fd` | **`rc=0x0`, 0.94-1.15 ms** |
+| same | `QNN_MEM_TYPE_DMA_BUF` + `{fd, mapped}` | **`rc=0x0`, 0.81 ms** |
+| CPU_READ/WRITE only, or GPU only, or vendor usage bit | CUSTOM | rejected |
+| `AHARDWAREBUFFER_FORMAT_BLOB` | - | allocation fails (`-22`) |
+
+So the working recipe is: allocate with **GPU usage + `CPU_READ_OFTEN`/`CPU_WRITE_OFTEN`** (usage `0x133`), take the fd
+from `AHardwareBuffer_getNativeHandle` (resolved from `libandroid.so`, it is not in the NDK headers), and register as
+`QNN_MEM_TYPE_ION` or `QNN_MEM_TYPE_DMA_BUF`. The `QnnHtpMem_SharedBufferConfig_t` custom path that the headers suggest
+is rejected by this backend build. Registration is ~1 ms, i.e. a one-off per buffer, not a per-frame cost.
+
+Still to measure: binding the registered handle to a graph input tensor and timing `graphExecute` with the buffer
+(zero-copy per-frame path) against the client-buffer copy path.
