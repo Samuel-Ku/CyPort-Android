@@ -1,0 +1,54 @@
+// NPU residual composite: the last stage of the upscale pipeline that runs on the Hexagon.
+//
+// The NPU writes a 16-channel uint8 residual map at the input resolution (W_in x H_in). Those 16 channels are stored as
+// W_out x H_out RGBA8 (W_out = 2*W_in, H_out = 2*H_in), one byte per channel, laid out contiguously as
+// [y_in][x_in][16 bytes]. A 2x2 block of output pixels therefore does NOT map to a 2x2 block of texels: the four
+// sub-pixel values for one input pixel sit in four consecutive texels of a single row.
+//
+// For output pixel (x, y): in_px = (x >> 1, y >> 1), sub = ((y & 1) << 1) | (x & 1), and
+//   linear = (in_px.y * W_in + in_px.x) * 4 + sub
+//   texel  = (linear % W_out, linear / W_out)
+// - a plain integer unpack, which replaces a DepthToSpace node the backend does not support anyway.
+//
+// The residual is signed with zero_point 128 (0.50196 in UNORM): 128 means no change, below darkens, above brightens.
+// `has_residual` is 0 on the first frame after the upscaler is switched on (the ring is still filling), and the pass
+// then outputs the plain bilinear base frame - no black frame, no stutter on the switch.
+
+#version 450
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(binding = 0) uniform sampler2D u_base_frame;     // the frame as rendered, W_in x H_in
+layout(binding = 1) uniform sampler2D u_residual_map;   // the NPU output, W_out x H_out RGBA8
+layout(binding = 2, rgba8) uniform writeonly image2D u_output;
+
+layout(push_constant) uniform Push {
+    int w_in;
+    int h_in;
+    int w_out;
+    int h_out;
+    float residual_scale;
+    int has_residual;
+} pc;
+
+void main() {
+    const ivec2 out_px = ivec2(gl_GlobalInvocationID.xy);
+    if (out_px.x >= pc.w_out || out_px.y >= pc.h_out) return;
+
+    // Bilinear base frame, sampled at the centre of the output pixel.
+    const vec2 uv = (vec2(out_px) + 0.5) / vec2(pc.w_out, pc.h_out);
+    vec3 base_rgb = textureLod(u_base_frame, uv, 0.0).rgb;
+
+    vec3 final_rgb = base_rgb;
+    if (pc.has_residual != 0) {
+        const ivec2 in_px = out_px >> 1;
+        const int sub = ((out_px.y & 1) << 1) | (out_px.x & 1);
+        const int linear = (in_px.y * pc.w_in + in_px.x) * 4 + sub;
+        const ivec2 res_coord = ivec2(linear % pc.w_out, linear / pc.w_out);
+        // 128/255 removes the zero point of the quantized residual.
+        const vec3 res = texelFetch(u_residual_map, res_coord, 0).rgb - vec3(128.0 / 255.0);
+        final_rgb = clamp(base_rgb + res * pc.residual_scale, 0.0, 1.0);
+    }
+
+    imageStore(u_output, out_px, vec4(final_rgb, 1.0));
+}

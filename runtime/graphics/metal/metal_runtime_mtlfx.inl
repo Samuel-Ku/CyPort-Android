@@ -92,7 +92,11 @@ constexpr float kRcasSharp = 0.80f;   // exp2(-0.32 stops): crisp detail recover
 // Implementation of the temporal scaler (set_mtlfx_upscaler; the spatial scaler always uses ours).
 constexpr uint32_t kImplOurs = 0;
 constexpr uint32_t kImplSgsr2 = 1;
-constexpr const char* kImplNames[2] = {"ours (TAAU + RCAS)", "SGSR 2"};
+// The third implementation is the NPU upscaler (npu_upscaler.*): the Hexagon writes the residual, this pass composes it
+// (shaders/npu_composite.comp). It is selectable but falls back to ours whenever the NPU ring is not ready, so choosing
+// it on a device without the model can never produce a black frame.
+constexpr uint32_t kImplNpu = 2;
+constexpr const char* kImplNames[3] = {"ours (TAAU + RCAS)", "SGSR 2", "NPU (Hexagon)"};
 std::atomic<uint32_t> g_impl{kImplOurs};
 // What the last temporal encode did, for the in-game panel (get_mtlfx_upscale_state).
 std::atomic<int64_t> g_last_temporal_ns{0};
@@ -955,6 +959,15 @@ void encode(CypMTLFXScaler* s, CypMTLCommandBuffer* cb) {
             s->hist_valid = false;
             s->sg_hist_valid = false;
         }
+        if (impl == kImplNpu) {
+            // The composite pass and the ring handoff land next; until then the NPU implementation renders exactly like
+            // ours (and the setter already falls back when the ring is not ready), so no frame is ever dropped here.
+            static std::atomic<uint32_t> s_npu_fallback{0};
+            if (s_npu_fallback.fetch_add(1, std::memory_order_relaxed) < 8) {
+                CYP_LOGW(kTag, "MTLFX NPU chosen but the composite pass is not wired yet: ours runs (encode %llu)",
+                         static_cast<unsigned long long>(s->encodes));
+            }
+        }
         if (impl == kImplSgsr2) {
             const auto frame_dim = [](float content, uint64_t tex) {
                 return static_cast<uint32_t>(std::clamp<uint64_t>(static_cast<uint64_t>(content), 1, std::max<uint64_t>(tex, 1)));
@@ -1131,7 +1144,17 @@ void encode(CypMTLFXScaler* s, CypMTLCommandBuffer* cb) {
 }  // namespace mtlfx
 
 void set_mtlfx_upscaler(uint32_t impl) {
-    if (impl > mtlfx::kImplSgsr2) impl = mtlfx::kImplOurs;
+    if (impl > mtlfx::kImplNpu) impl = mtlfx::kImplOurs;
+    if (impl == mtlfx::kImplNpu && !::cyport::gfx::npu::wanted()) {
+        // Transparent fallback: the NPU is asked for but the ring (model, libraries, buffers) is not ready this run.
+        static bool s_noted = false;
+        if (!s_noted) {
+            s_noted = true;
+            CYP_LOGI(kTag, "MetalFX temporal upscaler: NPU chosen but %s; ours runs",
+                     ::cyport::gfx::npu::status_text().c_str());
+        }
+        impl = mtlfx::kImplOurs;
+    }
     const uint32_t prev = mtlfx::g_impl.exchange(impl, std::memory_order_relaxed);
     if (prev != impl) {
         CYP_LOGI(kTag, "MetalFX temporal upscaler: %s -> %s (from the next encode)", mtlfx::kImplNames[prev],

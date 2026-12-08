@@ -1,6 +1,7 @@
 #include "metal_api.hpp"
 #include "metal_shaders.hpp"
 #include "thermal_governor.hpp"
+#include "../npu/npu_upscaler.hpp"
 #include "metal_rt_guard.hpp"
 #include "../../game/cp2077_cvars.hpp"
 
