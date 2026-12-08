@@ -33,14 +33,12 @@ constexpr int32_t kBiasOffset = 0;
 uint8_t g_weights[kWeights];
 int32_t g_bias[kOutC];
 uint32_t g_conv_dilation[2] = {1, 1};
-uint32_t g_conv_pad[4] = {0, 0, 0, 0};
-// Stride equal to the input size: a 3x3 kernel over 512x512 with stride 512 produces exactly one output pixel, so the
-// execute cost is the input handoff rather than the output copy.
-uint32_t g_conv_stride[2] = {512, 512};
+uint32_t g_conv_pad[4] = {1, 1, 1, 1};
+uint32_t g_conv_stride[2] = {1, 1};
 uint32_t g_dims_in[4] = {1, kInH, kInW, kInC};
 uint32_t g_dims_w[4] = {3, 3, kInC, kOutC};
 uint32_t g_dims_b[1] = {kOutC};
-uint32_t g_dims_conv_out[4] = {1, 1, 1, kOutC};
+uint32_t g_dims_conv_out[4] = {1, kInH, kInW, kOutC};
 uint32_t g_dims_out[4] = {1, 1, 1, kOutC};
 uint32_t g_dims_2[1] = {2};
 uint32_t g_dims_22[2] = {2, 2};
@@ -124,17 +122,10 @@ ModelError_t QnnModel_composeGraphs(Qnn_BackendHandle_t backendHandle, QNN_INTER
          .scalarParam = {.dataType = QNN_DATATYPE_UINT_32, .uint32Value = 1}}};
 
     const char* conv_inputs[] = {"input_0", "conv_w", "conv_b"};
-    Qnn_Tensor_t conv_out[] = {tensor("conv_out", QNN_TENSOR_TYPE_NATIVE, QNN_DATATYPE_UFIXED_POINT_8, 4,
+    Qnn_Tensor_t conv_out[] = {tensor("output_0", QNN_TENSOR_TYPE_APP_READ, QNN_DATATYPE_UFIXED_POINT_8, 4,
                                       g_dims_conv_out, nullptr, 0, quant(kActScale, kActOffset))};
     VALIDATE(bench.addNode(QNN_OPCONFIG_VERSION_1, "conv1", "qti.aisw", "Conv2d", conv_params, 4, conv_inputs, 3,
                            conv_out, 1),
-             err);
-
-    const char* relu_inputs[] = {"conv_out"};
-    Qnn_Tensor_t relu_out[] = {tensor("output_0", QNN_TENSOR_TYPE_APP_READ, QNN_DATATYPE_UFIXED_POINT_8, 4,
-                                      g_dims_out, nullptr, 0, quant(kActScale, kActOffset))};
-    VALIDATE(bench.addNode(QNN_OPCONFIG_VERSION_1, "relu1", "qti.aisw", "Relu", nullptr, 0, relu_inputs, 1,
-                           relu_out, 1),
              err);
 
     QnnModel* models[] = {&bench};

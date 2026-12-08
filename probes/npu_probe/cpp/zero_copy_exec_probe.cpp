@@ -136,97 +136,102 @@ int main() {
                 graphs[0]->numInputTensors, graphs[0]->numOutputTensors);
     if (fin != 0) return 9;
 
-    // Input tensor shaped like the frame buffer, and output tensors sized from the graph's own description.
+    // Input tensor shaped like an RGBA8888 512x512 frame buffer, output shaped like an RGBA8888 1024x512 buffer:
+    // 512*512*8 uint8 == 1024*512*4 bytes, so the tensor maps one-to-one onto the buffer with no packing step.
     Qnn_Tensor_t input_raw = graphs[0]->inputTensors[0];
-    const uint32_t in_bytes = kWidth * kHeight * kChannels;
-    std::vector<uint8_t> in_buf(in_bytes, 7);
+    const uint32_t in_elems = kWidth * kHeight * kChannels;
+    const uint32_t out_elems = kWidth * kHeight * kOutChannels;
+    std::vector<uint8_t> in_buf(in_elems, 7);
+    std::vector<uint8_t> out_buf(out_elems, 0);
+    input_raw.v1.memType = QNN_TENSORMEMTYPE_RAW;
+    input_raw.v1.clientBuf.data = in_buf.data();
+    input_raw.v1.clientBuf.dataSize = in_elems;
 
-    std::vector<std::vector<uint8_t>> out_bufs;
-    std::vector<Qnn_Tensor_t> outputs;
-    for (uint32_t i = 0; i < graphs[0]->numOutputTensors; ++i) {
-        Qnn_Tensor_t t = graphs[0]->outputTensors[i];
-        if (t.v1.type != QNN_TENSOR_TYPE_APP_READ) continue;
-        size_t elems = 1;
-        for (uint32_t d = 0; d < t.v1.rank; ++d) elems *= t.v1.dimensions[d];
-        out_bufs.emplace_back(elems, 0);  // every tensor in this model is uint8
-        t.v1.memType = QNN_TENSORMEMTYPE_RAW;
-        t.v1.clientBuf.data = out_bufs.back().data();
-        t.v1.clientBuf.dataSize = static_cast<uint32_t>(out_bufs.back().size());
-        outputs.push_back(t);
-        std::printf("app output %s elems=%zu\n", t.v1.name ? t.v1.name : "?", elems);
-    }
-    const uint32_t num_out = static_cast<uint32_t>(outputs.size());
-    Qnn_Tensor_t* out_ptr = outputs.data();
-
-    // 1. RAW path: exactly what the runtime does today when it hands the backend a client pointer.
-    Qnn_Tensor_t input = input_raw;
-    input.v1.memType = QNN_TENSORMEMTYPE_RAW;
-    input.v1.clientBuf.data = in_buf.data();
-    input.v1.clientBuf.dataSize = in_bytes;
-    Qnn_Tensor_t in_arrays_raw[1] = {input};
-    api.graphExecute(graph, in_arrays_raw, 1, out_ptr, num_out, nullptr, nullptr);
-
-    // 2. MEMHANDLE path: a real AHardwareBuffer registered as a DMA-BUF, no host copy per execute.
-    AHardwareBuffer_Desc desc = {};
-    desc.width = kWidth;
-    desc.height = kHeight;
-    desc.layers = 1;
-    desc.format = AHARDWAREBUFFER_FORMAT_R8G8B8A8_UNORM;
-    desc.usage = AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE | AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN |
-                 AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN;
-    AHardwareBuffer* buffer = nullptr;
-    if (AHardwareBuffer_allocate(&desc, &buffer) != 0 || !buffer) return 10;
-    AHardwareBuffer_Desc got = {};
-    AHardwareBuffer_describe(buffer, &got);
-    std::printf("buffer %ux%u stride=%u\n", got.width, got.height, got.stride);
+    Qnn_Tensor_t out_raw = graphs[0]->outputTensors[0];
+    std::printf("app output %s type=%d elems=%u\n", out_raw.v1.name ? out_raw.v1.name : "?", out_raw.v1.type,
+                out_elems);
+    out_raw.v1.memType = QNN_TENSORMEMTYPE_RAW;
+    out_raw.v1.clientBuf.data = out_buf.data();
+    out_raw.v1.clientBuf.dataSize = out_elems;
 
     void* android_lib = ::dlopen("libandroid.so", RTLD_NOW | RTLD_LOCAL);
     auto get_native_handle =
         android_lib ? reinterpret_cast<GetNativeHandleFn>(::dlsym(android_lib, "AHardwareBuffer_getNativeHandle"))
                     : nullptr;
-    const NativeHandleLayout* handle = get_native_handle ? get_native_handle(buffer) : nullptr;
-    if (!handle || handle->numFds < 1) return 11;
-    const int fd = handle->data[0];
+    if (!get_native_handle) return 10;
 
-    void* mapped = nullptr;
-    if (AHardwareBuffer_lock(buffer, AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN, -1, nullptr, &mapped) != 0 || !mapped)
-        return 12;
-    std::memset(mapped, 7, in_bytes);
-    AHardwareBuffer_unlock(buffer, nullptr);
+    auto alloc_buffer = [&](uint32_t w, uint32_t h, AHardwareBuffer** out) {
+        AHardwareBuffer_Desc d = {};
+        d.width = w;
+        d.height = h;
+        d.layers = 1;
+        d.format = AHARDWAREBUFFER_FORMAT_R8G8B8A8_UNORM;
+        d.usage = AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE | AHARDWAREBUFFER_USAGE_GPU_FRAMEBUFFER |
+                  AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN | AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN;
+        if (AHardwareBuffer_allocate(&d, out) != 0 || !*out) return false;
+        AHardwareBuffer_Desc got = {};
+        AHardwareBuffer_describe(*out, &got);
+        std::printf("buffer %ux%u stride=%u\n", got.width, got.height, got.stride);
+        return true;
+    };
 
-    uint32_t dims[4] = {1, kHeight, kWidth, kChannels};
-    Qnn_MemDescriptor_t mem = QNN_MEM_DESCRIPTOR_INIT;
-    mem.memShape.numDim = 4;
-    mem.memShape.dimSize = dims;
-    mem.memShape.shapeConfig = nullptr;
-    mem.dataType = QNN_DATATYPE_UINT_8;
-    mem.memType = QNN_MEM_TYPE_DMA_BUF;
-    mem.dmaBufInfo.fd = fd;
-    mem.dmaBufInfo.data = nullptr;  // the backend maps from the fd; a stale CPU mapping would defeat the purpose
-    Qnn_MemHandle_t mem_handle = nullptr;
-    const uint64_t reg = api.memRegister(context, &mem, 1, &mem_handle);
-    std::printf("memRegister(DMA_BUF) rc=0x%llx\n", static_cast<unsigned long long>(reg));
-    if (reg != 0 || !mem_handle) return 13;
+    AHardwareBuffer* in_buffer = nullptr;
+    AHardwareBuffer* out_buffer = nullptr;
+    if (!alloc_buffer(kWidth, kHeight, &in_buffer)) return 11;
+    if (!alloc_buffer(kWidth * 2, kHeight, &out_buffer)) return 12;
+
+    const NativeHandleLayout* in_handle_h = get_native_handle(in_buffer);
+    const NativeHandleLayout* out_handle_h = get_native_handle(out_buffer);
+    if (!in_handle_h || in_handle_h->numFds < 1 || !out_handle_h || out_handle_h->numFds < 1) return 13;
+
+    auto register_fd = [&](int fd, uint32_t w, uint32_t h, uint32_t c, Qnn_MemHandle_t* out) {
+        uint32_t d[4] = {1, h, w, c};
+        Qnn_MemDescriptor_t m = QNN_MEM_DESCRIPTOR_INIT;
+        m.memShape.numDim = 4;
+        m.memShape.dimSize = d;
+        m.memShape.shapeConfig = nullptr;
+        m.dataType = QNN_DATATYPE_UINT_8;
+        m.memType = QNN_MEM_TYPE_DMA_BUF;
+        m.dmaBufInfo.fd = fd;
+        m.dmaBufInfo.data = nullptr;
+        return api.memRegister(context, &m, 1, out);
+    };
+    Qnn_MemHandle_t in_handle = nullptr;
+    Qnn_MemHandle_t out_handle = nullptr;
+    const uint64_t reg_in = register_fd(in_handle_h->data[0], kWidth, kHeight, kChannels, &in_handle);
+    const uint64_t reg_out = register_fd(out_handle_h->data[0], kWidth, kHeight, kOutChannels, &out_handle);
+    std::printf("memRegister in rc=0x%llx out rc=0x%llx\n", static_cast<unsigned long long>(reg_in),
+                static_cast<unsigned long long>(reg_out));
+    if (reg_in != 0 || reg_out != 0) return 14;
 
     Qnn_Tensor_t input_mem = input_raw;
     input_mem.v1.memType = QNN_TENSORMEMTYPE_MEMHANDLE;
-    input_mem.v1.memHandle = mem_handle;
-    Qnn_Tensor_t in_arrays_mem[1] = {input_mem};
-    const uint64_t warm = api.graphExecute(graph, in_arrays_mem, 1, out_ptr, num_out, nullptr, nullptr);
-    std::printf("graphExecute(MEMHANDLE) warm-up rc=0x%llx\n", static_cast<unsigned long long>(warm));
-    if (warm != 0) return 14;
+    input_mem.v1.memHandle = in_handle;
+    Qnn_Tensor_t out_mem = out_raw;
+    out_mem.v1.memType = QNN_TENSORMEMTYPE_MEMHANDLE;
+    out_mem.v1.memHandle = out_handle;
+
+    Qnn_Tensor_t in_raw_arr[1] = {input_raw};
+    Qnn_Tensor_t out_raw_arr[1] = {out_raw};
+    Qnn_Tensor_t in_mem_arr[1] = {input_mem};
+    Qnn_Tensor_t out_mem_arr[1] = {out_mem};
+    const uint64_t warm_raw = api.graphExecute(graph, in_raw_arr, 1, out_raw_arr, 1, nullptr, nullptr);
+    const uint64_t warm_mem = api.graphExecute(graph, in_mem_arr, 1, out_mem_arr, 1, nullptr, nullptr);
+    std::printf("warm-up RAW rc=0x%llx MEM rc=0x%llx\n", static_cast<unsigned long long>(warm_raw),
+                static_cast<unsigned long long>(warm_mem));
+    if (warm_raw != 0 || warm_mem != 0) return 15;
 
     // 3. Alternate the two paths so thermal and clock drift hit both equally.
     double t_raw = 0, t_mem = 0, min_raw = 1e9, min_mem = 1e9;
     for (int i = 0; i < kIters; ++i) {
         double a = now_ms();
-        api.graphExecute(graph, in_arrays_raw, 1, out_ptr, num_out, nullptr, nullptr);
+        api.graphExecute(graph, in_raw_arr, 1, out_raw_arr, 1, nullptr, nullptr);
         double d = now_ms() - a;
         t_raw += d;
         if (d < min_raw) min_raw = d;
 
         a = now_ms();
-        api.graphExecute(graph, in_arrays_mem, 1, out_ptr, num_out, nullptr, nullptr);
+        api.graphExecute(graph, in_mem_arr, 1, out_mem_arr, 1, nullptr, nullptr);
         d = now_ms() - a;
         t_mem += d;
         if (d < min_mem) min_mem = d;
@@ -235,8 +240,10 @@ int main() {
     std::printf("MEMHANDLE avg=%.3f ms min=%.3f ms\n", t_mem / kIters, min_mem);
     std::printf("VERDICT=%s\n", t_mem < t_raw * 0.9 ? "MEMHANDLE_FASTER" : "NO_MEASURABLE_DIFFERENCE");
 
-    api.memDeRegister(&mem_handle, 1);
-    AHardwareBuffer_release(buffer);
+    api.memDeRegister(&in_handle, 1);
+    api.memDeRegister(&out_handle, 1);
+    // buffers are released above
+    AHardwareBuffer_release(out_buffer);
     api.contextFree(context, nullptr);
     api.deviceFree(device);
     api.backendFree(backend);

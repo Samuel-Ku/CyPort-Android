@@ -210,3 +210,30 @@ So: the zero-copy bridge is **proven functional**, and its per-frame benefit is 
 experiment is to bind the app-visible output as a mem handle as well (a second registered buffer in a format the graph
 expects, or a graph whose output is a small realistic tensor such as a downscaled 256x256x8), so the copy that
 dominates today disappears from both sides and the remaining difference is the handoff itself.
+
+## Two-sided MEMHANDLE measured (2026-12-08): ~25-30 % off the per-execute handoff
+
+The earlier one-sided test was confounded by the app-visible outputs still being client buffers. Now both sides are
+bound: the model has a single app output, the input buffer is RGBA8888 512x512 (1 MB) and the output buffer is
+RGBA8888 1024x512 (2,097,152 bytes = exactly the 512x512x8 uint8 tensor), both registered as `QNN_MEM_TYPE_DMA_BUF`
+and bound as `QNN_TENSORMEMTYPE_MEMHANDLE`. RAW and MEMHANDLE executions alternate in the same session.
+
+Graph: conv 3x3, 512x512x4 -> 512x512x8 uint8, 151 MFLOPs (~0.04 ms of pure compute at the measured int8 rate, so the
+numbers below are almost entirely handoff and per-execute overhead).
+
+| run | RAW avg | MEMHANDLE avg | RAW min | MEMHANDLE min |
+|---|---|---|---|---|
+| 1 | 1.259 ms | **0.963 ms** | 0.864 | 0.917 |
+| 2 | 1.276 ms | **0.964 ms** | 0.996 | 0.926 |
+| 3 | 1.278 ms | **0.955 ms** | 1.167 | 0.918 |
+| earlier | 1.709 ms | 1.193 ms | 1.255 | 0.963 |
+
+So binding both sides removes **~0.3 ms of the ~1.0-1.3 ms** per-execute cost at this size, consistently across runs:
+the FastRPC copy of 1 MB in + 2 MB out is real and MEMHANDLE takes most of it away. Scaling to a 1920x1080 frame
+(8.3 MB in + 8.3 MB out, ~16.6 MB) at the same copy rate puts the RAW path at several milliseconds per frame — half a
+60 FPS budget — which is the concrete argument for the two-sided mem-handle design in D4.
+
+Caveats: `QnnHtpPerfInfrastructure` reported unavailable in these runs (`deviceGetInfrastructure` returned non-zero), so
+the comparison ran without pinned clocks; it is still a like-for-like comparison (both paths in the same run), and the
+result repeated over four runs. The remaining overhead (~0.95 ms for 151 MFLOPs) is dominated by per-execute setup
+rather than compute, which is the next thing to attack with a longer-running graph or async execution.
