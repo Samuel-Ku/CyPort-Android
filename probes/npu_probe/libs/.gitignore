@@ -1,0 +1,6 @@
+# QAIRT/QNN libraries are Qualcomm-licensed and must not be committed.
+# Drop them in libs/arm64-v8a/*.so to build a probe that tests the supported route.
+*
+!.gitignore
+!*/
+!*/README.md
