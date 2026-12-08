@@ -39,6 +39,7 @@ add_library(cyport SHARED
     "${RUNTIME_DIR}/frameworks/frameworks_ext.cpp"
     "${RUNTIME_DIR}/audio/audio_shim.cpp"
     "${RUNTIME_DIR}/graphics/vulkan/vk_context.cpp"
+    "${RUNTIME_DIR}/graphics/vulkan/ahb_image.cpp"
     "${RUNTIME_DIR}/graphics/vulkan/gpu_allocator.cpp"
     "${RUNTIME_DIR}/graphics/vulkan/vk_dispatch.cpp"
     "${RUNTIME_DIR}/graphics/vulkan/vk_driver_loader.cpp"
