@@ -1,18 +1,21 @@
 #include "npu_upscaler.hpp"
 
 #include <dlfcn.h>
+#include <poll.h>
+#include <unistd.h>
 
 #include <atomic>
+#include <condition_variable>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <mutex>
+#include <thread>
 #include <vector>
 
 #include "../../core/logger.hpp"
+#include "../vulkan/ahb_image.hpp"
 
-// QAIRT is not vendored (its headers are not redistributable with this port), so the module compiles to a stub unless
-// the build points at a local SDK copy. A build without them still starts the game: the upscaler simply reports
-// unavailable, exactly like a missing frame-generation library.
 #if __has_include("QnnInterface.h")
 #define CYP_HAVE_QNN 1
 #include <android/hardware_buffer.h>
@@ -22,7 +25,6 @@
 #include "QnnDevice.h"
 #include "QnnGraph.h"
 #include "QnnHtpDevice.h"
-#include "QnnHtpDeviceConfigShared.h"
 #include "QnnInterface.h"
 #include "QnnMem.h"
 #include "QnnTypes.h"
@@ -34,20 +36,35 @@ namespace cyport::gfx::npu {
 namespace {
 
 constexpr const char* kTag = "NPU";
+constexpr int kSlots = 2;
+
+struct Slot {
+    vk::AhbImage input;
+    vk::AhbImage residual;
+#if CYP_HAVE_QNN
+    Qnn_MemHandle_t in_mem = nullptr;
+    Qnn_MemHandle_t out_mem = nullptr;
+    Qnn_Tensor_t in_tensor{};
+    Qnn_Tensor_t out_tensor{};
+#endif
+    std::atomic<int> state{static_cast<int>(SlotState::Free)};
+};
 
 struct State {
     Config cfg;
+    RingConfig ring;
+    bool ring_created = false;
+    Slot slots[kSlots];
     std::atomic<bool> armed{false};
-    std::atomic<bool> have_buffers{false};
-    std::string reason;      // why the upscaler is not armed, or the last failure
-    std::string last_shape;  // "WxH" of the bound buffers, for the panel
+    std::atomic<uint32_t> frames{0};
+    std::atomic<uint32_t> failures{0};
+    std::string reason;  // why the upscaler is not armed, or the last failure
 };
 
 State& state() {
     static State s;
     return s;
 }
-
 std::mutex& lock() {
     static std::mutex m;
     return m;
@@ -57,14 +74,40 @@ bool enabled() {
     return state().cfg.enabled;
 }
 
+
+// One NPU job: a slot index and the exported sync fence of the submit that filled its input image.
+struct Job {
+    int slot = -1;
+    int sync_fd = -1;
+};
+
+std::deque<Job>& jobs() {
+    static std::deque<Job> q;
+    return q;
+}
+std::mutex& jobs_mtx() {
+    static std::mutex m;
+    return m;
+}
+std::condition_variable& jobs_cv() {
+    static std::condition_variable cv;
+    return cv;
+}
+std::atomic<bool>& worker_stop() {
+    static std::atomic<bool> stop{false};
+    return stop;
+}
+std::thread& worker() {
+    static std::thread t;
+    return t;
+}
+
 #if CYP_HAVE_QNN
 
 using GetProvidersFn = uint64_t (*)(const void*** providerList, uint32_t* numProviders);
 using ComposeFn = int (*)(Qnn_BackendHandle_t, QNN_INTERFACE_VER_TYPE, Qnn_ContextHandle_t, const void*, uint32_t,
                           void***, uint32_t*, bool, QnnLog_Callback_t, QnnLog_Level_t);
-using FreeGraphsFn = int (*)(void**, uint32_t);
 
-// GraphInfo_t as the model wrapper declares it: the qti model API is stable across releases.
 struct GraphInfo {
     Qnn_GraphHandle_t graph;
     const char* graphName;
@@ -75,19 +118,13 @@ struct GraphInfo {
 };
 
 struct Qnn {
-    void* htp = nullptr;                 // libQnnHtp.so
-    void* model = nullptr;               // libqnn_anime.so
-    void* android = nullptr;             // libandroid.so, for AHardwareBuffer_getNativeHandle
+    void* htp = nullptr;
+    void* model = nullptr;
     QNN_INTERFACE_VER_TYPE api{};
     Qnn_BackendHandle_t backend = nullptr;
     Qnn_DeviceHandle_t device = nullptr;
     Qnn_ContextHandle_t context = nullptr;
     Qnn_GraphHandle_t graph = nullptr;
-    Qnn_Tensor_t input{};
-    Qnn_Tensor_t output{};
-    Qnn_MemHandle_t in_mem = nullptr;
-    Qnn_MemHandle_t out_mem = nullptr;
-    FreeGraphsFn free_graphs = nullptr;
     void** graphs = nullptr;
 };
 
@@ -96,70 +133,43 @@ Qnn& qnn() {
     return q;
 }
 
-struct NativeHandleLayout {
-    int version;
-    int numFds;
-    int numInts;
-    int data[0];
-};
-using GetNativeHandleFn = const NativeHandleLayout* (*)(AHardwareBuffer*);
-
-int buffer_fd(AHardwareBuffer* buffer) {
-    auto& q = qnn();
-    if (!q.android) return -1;
-    auto get_native_handle = reinterpret_cast<GetNativeHandleFn>(::dlsym(q.android, "AHardwareBuffer_getNativeHandle"));
-    if (!get_native_handle) return -1;
-    const NativeHandleLayout* h = get_native_handle(buffer);
-    return (h && h->numFds > 0) ? h->data[0] : -1;
-}
-
-// Registers one AHardwareBuffer as a DMA-BUF memory handle. Measured on the POCO F8 Ultra: QNN_MEM_TYPE_CUSTOM with
-// QnnHtpMem_SharedBufferConfig_t is rejected (0x1f41), ION/DMA-BUF with the raw fd works (~1 ms).
-Qnn_MemHandle_t register_buffer(Qnn_ContextHandle_t context, AHardwareBuffer* buffer, uint32_t w, uint32_t h,
-                                uint32_t channels, uint64_t* rc_out) {
-    const int fd = buffer_fd(buffer);
-    if (fd < 0) {
-        if (rc_out) *rc_out = ~0ull;
-        return nullptr;
-    }
-    uint32_t dims[4] = {1, h, w, channels};
-    Qnn_MemDescriptor_t mem = QNN_MEM_DESCRIPTOR_INIT;
-    mem.memShape.numDim = 4;
-    mem.memShape.dimSize = dims;
-    mem.memShape.shapeConfig = nullptr;
-    mem.dataType = QNN_DATATYPE_UINT_8;
-    mem.memType = QNN_MEM_TYPE_DMA_BUF;
-    mem.dmaBufInfo.fd = fd;
-    mem.dmaBufInfo.data = nullptr;  // the backend maps from the fd; a CPU mapping would defeat the handoff
-    Qnn_MemHandle_t handle = nullptr;
-    const uint64_t rc = qnn().api.memRegister(context, &mem, 1, &handle);
-    if (rc_out) *rc_out = rc;
-    return rc == 0 ? handle : nullptr;
-}
-
-void clear_buffers_locked() {
-    auto& q = qnn();
-    if (q.in_mem) {
-        q.api.memDeRegister(&q.in_mem, 1);
-        q.in_mem = nullptr;
-    }
-    if (q.out_mem) {
-        q.api.memDeRegister(&q.out_mem, 1);
-        q.out_mem = nullptr;
+// Waits for the GPU's fence (poll on the exported SYNC_FD), then runs the graph on the slot. Owning the fence descriptor
+// is why it is closed here and nowhere else.
+void worker_run() {
+    while (!worker_stop().load()) {
+        Job job;
+        {
+            std::unique_lock<std::mutex> lk(jobs_mtx());
+            jobs_cv().wait(lk, [] { return worker_stop().load() || !jobs().empty(); });
+            if (worker_stop().load()) break;
+            job = jobs().front();
+            jobs().pop_front();
+        }
+        if (job.sync_fd >= 0) {
+            struct pollfd pfd = {job.sync_fd, POLLIN, 0};
+            const int r = ::poll(&pfd, 1, 1000);  // one frame of slack, then run anyway
+            if (r <= 0) {
+                CYP_LOGW(kTag, "fence for slot %d not signalled (%d); running anyway", job.slot, r);
+            }
+            ::close(job.sync_fd);
+        }
+        Slot& s = state().slots[job.slot];
+        Qnn_Tensor_t in[1] = {s.in_tensor};
+        Qnn_Tensor_t out[1] = {s.out_tensor};
+        const uint64_t rc = qnn().api.graphExecute(qnn().graph, in, 1, out, 1, nullptr, nullptr);
+        if (rc != 0) {
+            state().failures.fetch_add(1);
+            s.state.store(static_cast<int>(SlotState::Free));  // do not stall the ring on a failed execute
+            continue;
+        }
+        s.state.store(static_cast<int>(SlotState::Ready));
+        state().frames.fetch_add(1);
     }
 }
 
-Qnn_Tensor_t tensor_with_handle(const Qnn_Tensor_t& described, Qnn_MemHandle_t handle) {
-    Qnn_Tensor_t t = described;
-    t.v1.memType = QNN_TENSORMEMTYPE_MEMHANDLE;
-    t.v1.memHandle = handle;
-    return t;
-}
-
-bool open_libraries(Config& cfg) {
+bool open_libraries(const Config& cfg) {
     auto& q = qnn();
     const std::string dir = cfg.lib_dir.empty() ? std::string() : cfg.lib_dir + "/";
-    q.android = ::dlopen("libandroid.so", RTLD_NOW | RTLD_LOCAL);
     q.htp = ::dlopen((dir + "libQnnHtp.so").c_str(), RTLD_NOW | RTLD_LOCAL);
     if (!q.htp) {
         state().reason = std::string("libQnnHtp.so: ") + (dlerror() ? dlerror() : "not found");
@@ -173,7 +183,6 @@ bool open_libraries(Config& cfg) {
         return false;
     }
     q.api = static_cast<const QnnInterface_t*>(providers[0])->QNN_INTERFACE_VER_NAME;
-
     q.model = ::dlopen((dir + cfg.model_name).c_str(), RTLD_NOW | RTLD_LOCAL);
     if (!q.model) {
         state().reason = cfg.model_name + ": " + (dlerror() ? dlerror() : "not found");
@@ -182,14 +191,12 @@ bool open_libraries(Config& cfg) {
     return true;
 }
 
-bool build_graph(Config& cfg) {
+bool build_graph() {
     auto& q = qnn();
     if (q.api.backendCreate(nullptr, nullptr, &q.backend) != 0 || !q.backend) {
         state().reason = "QnnBackend_create failed";
         return false;
     }
-    // The HTP device must be created with an architecture or SoC config, otherwise device-level features (and the
-    // performance infrastructure) are unavailable.
     QnnHtpDevice_CustomConfig_t htp_cfg = {};
     htp_cfg.option = QNN_HTP_DEVICE_CONFIG_OPTION_SOC;
     htp_cfg.socModel = 88;  // SM8850 / Hexagon v81
@@ -206,7 +213,6 @@ bool build_graph(Config& cfg) {
         return false;
     }
     auto compose = reinterpret_cast<ComposeFn>(::dlsym(q.model, "QnnModel_composeGraphs"));
-    q.free_graphs = reinterpret_cast<FreeGraphsFn>(::dlsym(q.model, "QnnModel_freeGraphsInfo"));
     if (!compose) {
         state().reason = "model has no QnnModel_composeGraphs";
         return false;
@@ -218,11 +224,9 @@ bool build_graph(Config& cfg) {
         state().reason = "composeGraphs failed";
         return false;
     }
-    // The wrapper returns an array of GraphInfo pointers; one graph is all we ship.
     auto* info = reinterpret_cast<GraphInfo**>(q.graphs)[0];
     q.graph = info->graph;
-    const uint64_t fin = q.api.graphFinalize(q.graph, nullptr, nullptr);
-    if (fin != 0) {
+    if (q.api.graphFinalize(q.graph, nullptr, nullptr) != 0) {
         state().reason = "graphFinalize failed";
         return false;
     }
@@ -230,9 +234,42 @@ bool build_graph(Config& cfg) {
         state().reason = "the graph must have one input and at least one output";
         return false;
     }
-    q.input = info->inputTensors[0];
-    q.output = info->outputTensors[0];
+    for (int i = 0; i < kSlots; ++i) {
+        state().slots[i].in_tensor = info->inputTensors[0];
+        state().slots[i].out_tensor = info->outputTensors[0];
+    }
     return true;
+}
+
+// Registers one AHardwareBuffer as a DMA-BUF memory handle. QNN_MEM_TYPE_CUSTOM with QnnHtpMem_SharedBufferConfig_t is
+// rejected by this backend (0x1f41); ION/DMA-BUF with the raw fd works (~1 ms, measured).
+Qnn_MemHandle_t register_ahb(vk::AhbImage& image, uint32_t w, uint32_t h, uint32_t channels) {
+    if (image.fd() < 0) return nullptr;
+    uint32_t dims[4] = {1, h, w, channels};
+    Qnn_MemDescriptor_t mem = QNN_MEM_DESCRIPTOR_INIT;
+    mem.memShape.numDim = 4;
+    mem.memShape.dimSize = dims;
+    mem.memShape.shapeConfig = nullptr;
+    mem.dataType = QNN_DATATYPE_UINT_8;
+    mem.memType = QNN_MEM_TYPE_DMA_BUF;
+    mem.dmaBufInfo.fd = image.fd();
+    mem.dmaBufInfo.data = nullptr;
+    Qnn_MemHandle_t handle = nullptr;
+    if (qnn().api.memRegister(qnn().context, &mem, 1, &handle) != 0) return nullptr;
+    return handle;
+}
+
+void deregister_slot(void* user) {
+    auto* slot = static_cast<Slot*>(user);
+    if (!slot) return;
+    if (slot->in_mem) {
+        qnn().api.memDeRegister(&slot->in_mem, 1);
+        slot->in_mem = nullptr;
+    }
+    if (slot->out_mem) {
+        qnn().api.memDeRegister(&slot->out_mem, 1);
+        slot->out_mem = nullptr;
+    }
 }
 
 #endif  // CYP_HAVE_QNN
@@ -244,7 +281,6 @@ void configure(const Config& cfg) {
     State& s = state();
     s.cfg = cfg;
     s.armed = false;
-    s.have_buffers = false;
     s.reason.clear();
     if (!cfg.enabled) {
         CYP_LOGI(kTag, "NPU upscaler: disabled by config");
@@ -256,12 +292,17 @@ void configure(const Config& cfg) {
         CYP_LOGI(kTag, "NPU upscaler: %s; unavailable in this run", s.reason.c_str());
         return;
     }
-    if (!open_libraries(s.cfg) || !build_graph(s.cfg)) {
+    if (!open_libraries(s.cfg) || !build_graph()) {
         CYP_LOGW(kTag, "NPU upscaler: unavailable in this run (%s)", s.reason.c_str());
         return;
     }
+    worker_stop().store(false);
+    if (!worker().joinable()) {
+        worker() = std::thread(worker_run);
+        worker().detach();
+    }
     s.armed = true;
-    CYP_LOGI(kTag, "NPU upscaler armed: HTP graph for %ux%u frames", s.cfg.width, s.cfg.height);
+    CYP_LOGI(kTag, "NPU upscaler armed: HTP graph, %d-slot ring", kSlots);
 #else
     s.reason = "built without QAIRT headers";
     CYP_LOGI(kTag, "NPU upscaler: %s; unavailable in this run", s.reason.c_str());
@@ -273,23 +314,19 @@ void configure_from_environment() {
     const char* flag = ::getenv("CYPORT_NPU_UPSCALE");
     cfg.enabled = flag && flag[0] && flag[0] != '0';
     cfg.model_name = "libqnn_anime.so";
-    // The module ships in libcyport.so, which the loader must map from the app's native library directory: that is where
-    // the QNN libraries and the model sit too.
     Dl_info info = {};
     if (::dladdr(reinterpret_cast<void*>(&configure_from_environment), &info) && info.dli_fname) {
         const std::string path(info.dli_fname);
         const size_t slash = path.rfind('/');
         if (slash != std::string::npos) cfg.lib_dir = path.substr(0, slash);
     }
-    if (const char* wh = ::getenv("CYPORT_NPU_FRAME")) {
-        // "WxH" of the upscaler's input; the graph is compiled for exactly one size.
-        const unsigned w = static_cast<unsigned>(::strtoul(wh, nullptr, 10));
-        const char* x = ::strchr(wh, 'x');
-        const unsigned h = x ? static_cast<unsigned>(::strtoul(x + 1, nullptr, 10)) : 0;
-        cfg.width = w;
-        cfg.height = h;
-    }
     configure(cfg);
+}
+
+void shutdown() {
+    worker_stop().store(true);
+    jobs_cv().notify_all();
+    destroy_ring();
 }
 
 bool armed() {
@@ -297,7 +334,7 @@ bool armed() {
 }
 
 bool wanted() {
-    return enabled() && state().armed.load() && state().have_buffers.load();
+    return enabled() && state().armed.load() && state().ring_created;
 }
 
 const char* engine_name() {
@@ -308,62 +345,127 @@ std::string status_text() {
     const State& s = state();
     if (!s.cfg.enabled) return "off";
     if (!s.armed) return "!" + (s.reason.empty() ? std::string("unavailable") : s.reason);
-    if (!s.have_buffers) return "armed, no buffers";
-    return "running " + s.last_shape;
+    if (!s.ring_created) return "armed, no buffers";
+    char buf[160];
+    std::snprintf(buf, sizeof(buf), "%ux%u, %u frame%s, %u failure%s", s.ring.width, s.ring.height,
+                  s.frames.load(), s.frames.load() == 1 ? "" : "s", s.failures.load(),
+                  s.failures.load() == 1 ? "" : "s");
+    return buf;
 }
 
-bool set_buffers(void* input, void* output) {
+bool create_ring(const RingConfig& cfg) {
     std::lock_guard<std::mutex> guard(lock());
     State& s = state();
-    if (!s.armed || !input || !output) return false;
+    if (!s.armed.load() || cfg.width == 0 || cfg.height == 0) return false;
+    destroy_ring();  // no-op on the first call; the resolution-change path goes through the same ordering
 #if CYP_HAVE_QNN
-    auto& q = qnn();
-    clear_buffers_locked();
-    uint64_t rc_in = 0, rc_out = 0;
-    q.in_mem = register_buffer(q.context, static_cast<AHardwareBuffer*>(input), s.cfg.width, s.cfg.height, 4, &rc_in);
-    q.out_mem = register_buffer(q.context, static_cast<AHardwareBuffer*>(output), s.cfg.width, s.cfg.height, 4, &rc_out);
-    if (!q.in_mem || !q.out_mem) {
-        s.reason = "memRegister failed";
-        CYP_LOGW(kTag, "NPU upscaler: buffer registration failed (in 0x%llx, out 0x%llx)",
-                 static_cast<unsigned long long>(rc_in), static_cast<unsigned long long>(rc_out));
-        clear_buffers_locked();
-        return false;
+    // Input: the rendered frame, RGBA at render resolution. Residual: the graph's 16-channel map at the same
+    // resolution, which is exactly W*2 x H*2 RGBA bytes, so the composite pass can fetch it as a normal texture.
+    const uint64_t usage = cfg.usage;
+    for (int i = 0; i < kSlots; ++i) {
+        Slot& slot = s.slots[i];
+        vk::AhbImage::Desc in_desc;
+        in_desc.width = cfg.width;
+        in_desc.height = cfg.height;
+        in_desc.usage = usage;
+        if (!slot.input.create(cfg.physical, cfg.device, in_desc)) {
+            s.reason = "input buffer";
+            destroy_ring();
+            return false;
+        }
+        vk::AhbImage::Desc out_desc;
+        out_desc.width = cfg.width * 2;
+        out_desc.height = cfg.height * 2;
+        out_desc.usage = usage;
+        if (!slot.residual.create(cfg.physical, cfg.device, out_desc)) {
+            s.reason = "residual buffer";
+            destroy_ring();
+            return false;
+        }
+        slot.in_mem = register_ahb(slot.input, cfg.width, cfg.height, 4);
+        slot.out_mem = register_ahb(slot.residual, cfg.width, cfg.height, 16);
+        if (!slot.in_mem || !slot.out_mem) {
+            s.reason = "memRegister";
+            CYP_LOGW(kTag, "NPU upscaler: registration failed for slot %d", i);
+            destroy_ring();
+            return false;
+        }
+        slot.in_tensor.v1.memType = QNN_TENSORMEMTYPE_MEMHANDLE;
+        slot.in_tensor.v1.memHandle = slot.in_mem;
+        slot.out_tensor.v1.memType = QNN_TENSORMEMTYPE_MEMHANDLE;
+        slot.out_tensor.v1.memHandle = slot.out_mem;
+        slot.input.set_release_hook(&deregister_slot, &slot);
+        slot.state.store(static_cast<int>(SlotState::Free));
     }
-    s.last_shape = std::to_string(s.cfg.width) + "x" + std::to_string(s.cfg.height);
-    s.have_buffers = true;
+    s.ring = cfg;
+    s.ring_created = true;
+    CYP_LOGI(kTag, "ring: %d slots of %ux%u input, %ux%u residual", kSlots, cfg.width, cfg.height, cfg.width * 2,
+             cfg.height * 2);
     return true;
 #else
-    (void)input;
-    (void)output;
+    (void)cfg;
     return false;
 #endif
 }
 
-void clear_buffers() {
-    std::lock_guard<std::mutex> guard(lock());
-#if CYP_HAVE_QNN
-    clear_buffers_locked();
-#endif
-    state().have_buffers = false;
+void destroy_ring() {
+    State& s = state();
+    s.ring_created = false;
+    for (int i = 0; i < kSlots; ++i) {
+        // The AhbImage destructor runs the NPU deregistration hook, then destroys Vulkan, then the AHardwareBuffer.
+        s.slots[i].input.destroy();
+        s.slots[i].residual.destroy();
+        s.slots[i].state.store(static_cast<int>(SlotState::Free));
+    }
 }
 
-bool upscale() {
-    if (!wanted()) return false;
-#if CYP_HAVE_QNN
-    auto& q = qnn();
-    Qnn_Tensor_t in[1] = {tensor_with_handle(q.input, q.in_mem)};
-    Qnn_Tensor_t out[1] = {tensor_with_handle(q.output, q.out_mem)};
-    // Synchronous for now: the present path calls this on its own thread and the graph is ~1 ms. executeAsync with a
-    // callback lands with the render integration, where the frame ring hides the latency.
-    const uint64_t rc = q.api.graphExecute(q.graph, in, 1, out, 1, nullptr, nullptr);
-    if (rc != 0) {
-        state().reason = "graphExecute failed";
-        return false;
+int acquire_slot() {
+    for (int i = 0; i < kSlots; ++i) {
+        int expected = static_cast<int>(SlotState::Free);
+        if (state().slots[i].state.compare_exchange_strong(expected, static_cast<int>(SlotState::InFlight))) return i;
     }
-    return true;
+    return -1;
+}
+
+void submit_slot(int slot, int sync_fd) {
+    if (slot < 0 || slot >= kSlots) {
+        if (sync_fd >= 0) ::close(sync_fd);
+        return;
+    }
+#if CYP_HAVE_QNN
+    {
+        std::lock_guard<std::mutex> lk(jobs_mtx());
+        jobs().push_back(Job{slot, sync_fd});
+    }
+    jobs_cv().notify_one();
 #else
-    return false;
+    if (sync_fd >= 0) ::close(sync_fd);
+    (void)slot;
 #endif
+}
+
+int ready_slot() {
+    for (int i = 0; i < kSlots; ++i) {
+        if (state().slots[i].state.load() == static_cast<int>(SlotState::Ready)) return i;
+    }
+    return -1;
+}
+
+void release_slot(int slot) {
+    if (slot < 0 || slot >= kSlots) return;
+    state().slots[slot].state.store(static_cast<int>(SlotState::Free));
+}
+
+bool slot_valid(int slot) {
+    return slot >= 0 && slot < kSlots && state().slots[slot].state.load() != static_cast<int>(SlotState::Free);
+}
+
+VkImage slot_input_image(int slot) {
+    return (slot >= 0 && slot < kSlots) ? state().slots[slot].input.image() : VK_NULL_HANDLE;
+}
+
+VkImageView slot_residual_view(int slot) {
+    return (slot >= 0 && slot < kSlots) ? state().slots[slot].residual.view() : VK_NULL_HANDLE;
 }
 
 }  // namespace cyport::gfx::npu

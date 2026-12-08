@@ -1,57 +1,78 @@
 #pragma once
 
+#include <vulkan/vulkan.h>
+
 #include <cstdint>
 #include <string>
 
-// NPU upscaler: the HTP side of the upscale pipeline, the sibling of the frame-generation host next door.
+// NPU upscaler: the HTP side of the upscale pipeline, a sibling of the frame-generation host.
 //
-// The graph is an Anime4K-class compact CNN (seven 3x3 convolutions with concatenated ReLU splits, a 1x1 head over all
-// of them, and a four-channel residual at input resolution). It is built as a QAIRT model library (libqnn_anime.so,
-// weights inside) and runs on the Hexagon through libQnnHtp.so. Nothing here links against QAIRT: everything is opened
-// with dlopen from the app's native library directory, and a missing library or model means "the upscaler is
-// unavailable in this run", with the reason in the log, never a game that fails to start.
+// The graph is an Anime4K-class compact CNN built as a QAIRT model library (weights inside), running on the Hexagon
+// through libQnnHtp.so. Nothing here links against QAIRT: everything is opened with dlopen and a missing library or
+// model means "the upscaler is unavailable in this run", with the reason in the log, never a game that fails to start.
 //
-// The frame handoff is zero-copy: both buffers are AHardwareBuffers registered once as DMA-BUF memory handles and bound
-// to the graph tensors, so the render thread never copies a frame through the CPU.
+// The frame handoff is zero-copy in both directions: each slot owns two AHardwareBuffers (input frame, residual map)
+// imported into Vulkan through vk::AhbImage and registered with the HTP backend as DMA-BUF memory handles. The GPU
+// renders into the input image, the NPU reads it and writes the residual, and the composite pass samples the residual.
 //
-// The present path drives it: configure() once at start, set_buffers() on start and on every resolution change (the
-// registration costs about a millisecond and must never happen per frame), upscale() for every frame.
+// Threading: the render thread owns the slots and the Vulkan objects; a worker thread of this module waits for the
+// exported sync fence, runs the graph and marks the slot ready. The two never touch the same slot at the same time -
+// the slot state is the handshake.
 namespace cyport::gfx::npu {
 
 struct Config {
     std::string lib_dir;     // the app's native library directory: libQnnHtp.so, the HTP skel/stub, libqnn_anime.so
     std::string model_name;  // model library file name inside lib_dir; empty = the upscaler is unavailable this run
-    uint32_t width = 0;      // input frame width (the graph is compiled for one resolution)
-    uint32_t height = 0;     // input frame height
     bool enabled = false;    // the feature flag; off means the present path never calls in
 };
 
 // Before the first frame (the runner). Opens the libraries and builds the context; failure is logged, not fatal.
 void configure(const Config& cfg);
-
-// The runner's variant: reads CYPORT_NPU_UPSCALE (0/1), derives the library directory from this module's own location
-// (libcyport.so lives in the app's native library directory, next to libQnnHtp.so and the model), and configures.
-// Never throws, never blocks the start: the result is one log line and armed().
+// The runner's variant: reads CYPORT_NPU_UPSCALE (0/1) and derives the library directory from this module's location.
 void configure_from_environment();
+void shutdown();
 
-// The libraries are loaded and a graph exists (it may still fail later, like the frame generator's armed()).
 bool armed();
-// The upscaler is asked for and can run now (enabled, armed and holding buffers).
 bool wanted();
-// The engine's name for the log and the in-game panel: "NPU".
 const char* engine_name();
-// One line for the in-game panel; a leading "!" marks a failure.
 std::string status_text();
 
-// Registers the frame buffers (borrowed, not owned) and binds them to the graph tensors. Called on start and on every
-// resolution change; the buffers must stay alive until the next call or until the upscaler is disabled.
-// `input` and `output` are AHardwareBuffer*: input is the rendered frame (RGBA8888, width x height), output is the
-// residual tensor written by the graph (RGBA8888, width x height, four sub-pixel values per input pixel).
-bool set_buffers(void* input, void* output);
-void clear_buffers();
+// State of one slot, visible to the render thread and the worker.
+enum class SlotState : int {
+    Free = 0,           // the render thread may render into it
+    InFlight = 1,       // the NPU worker owns it (waiting for the fence or executing)
+    Ready = 2,          // the residual is written and may be sampled by the composite pass
+};
 
-// One inference on the registered buffers. Returns false when the upscaler cannot run this frame; the caller then
-// draws the base frame without the residual, so a frame is never dropped because of the NPU.
-bool upscale();
+struct RingConfig {
+    VkPhysicalDevice physical = VK_NULL_HANDLE;
+    VkDevice device = VK_NULL_HANDLE;
+    uint32_t width = 0;   // input frame (the game's render resolution)
+    uint32_t height = 0;
+    // AHardwareBuffer usage for both buffers; the CPU bits are required for HTP registration.
+    uint64_t usage = 0;
+};
+
+// Creates (or recreates, on a resolution change) the two-slot ring: input and residual buffers imported into Vulkan and
+// registered with the NPU. Render thread only, and only while no slot is in use. destroy_ring() releases everything in
+// the order the device requires (NPU handles, then Vulkan, then the AHardwareBuffers).
+bool create_ring(const RingConfig& cfg);
+void destroy_ring();
+
+// The slot to render this frame into, or -1 when both are still owned by the NPU. Backpressure: the caller then skips
+// the NPU for this frame (base frame only) instead of blocking the GPU.
+int acquire_slot();
+// Hands a slot to the NPU worker after the submit that signals its fence. `sync_fd` is an exported SYNC_FD from that
+// submit and is owned by the worker from here on (it closes it); pass -1 when there is no fence to wait for.
+void submit_slot(int slot, int sync_fd);
+// The slot whose residual is ready to be sampled (the previous frame's), or -1 when there is none. The composite pass
+// must call release_slot() after consuming it.
+int ready_slot();
+void release_slot(int slot);
+
+// The images of a slot, for the render and composite passes (VK_NULL_HANDLE when out of range or not created).
+VkImage slot_input_image(int slot);
+VkImageView slot_residual_view(int slot);
+bool slot_valid(int slot);
 
 }  // namespace cyport::gfx::npu
