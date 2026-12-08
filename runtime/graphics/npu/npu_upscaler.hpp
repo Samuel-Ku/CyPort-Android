@@ -29,6 +29,11 @@ struct Config {
 // Before the first frame (the runner). Opens the libraries and builds the context; failure is logged, not fatal.
 void configure(const Config& cfg);
 
+// The runner's variant: reads CYPORT_NPU_UPSCALE (0/1), derives the library directory from this module's own location
+// (libcyport.so lives in the app's native library directory, next to libQnnHtp.so and the model), and configures.
+// Never throws, never blocks the start: the result is one log line and armed().
+void configure_from_environment();
+
 // The libraries are loaded and a graph exists (it may still fail later, like the frame generator's armed()).
 bool armed();
 // The upscaler is asked for and can run now (enabled, armed and holding buffers).

@@ -51,6 +51,7 @@
 #include "../graphics/metal/metal_rt_guard.hpp"
 #include "../graphics/metal/metal_shaders.hpp"
 #include "../graphics/framegen/lsfg_host.hpp"
+#include "../graphics/npu/npu_upscaler.hpp"
 #include "../graphics/vulkan/gpu_turbo.hpp"
 #include "../graphics/vulkan/perf_hint.hpp"
 #include "../graphics/metal/spirv_relaxed.hpp"
@@ -2355,6 +2356,9 @@ int run_cp2077(const RunnerConfig& cfg) {
     configure_metal(cfg, markers);
     const gfx::vk::VkDriverConfig vk_driver = configure_driver(cfg, markers);
     configure_frame_generation(cfg);
+    // NPU upscaler: feature-flagged (CYPORT_NPU_UPSCALE=1, CYPORT_NPU_FRAME=WxH) and entirely optional - it logs one
+    // line and reports unavailable when the libraries or the model are missing, exactly like frame generation.
+    gfx::npu::configure_from_environment();
 
     // The game's world: the Vulkan context the Metal runtime draws with, the loaded images, their stubs and the
     // symbol tables. Until the game's main() runs it is torn down with this function (start-up failures, the PSO

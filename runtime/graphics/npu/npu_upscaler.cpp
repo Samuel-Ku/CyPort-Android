@@ -3,6 +3,7 @@
 #include <dlfcn.h>
 
 #include <atomic>
+#include <cstdlib>
 #include <cstring>
 #include <mutex>
 #include <vector>
@@ -265,6 +266,30 @@ void configure(const Config& cfg) {
     s.reason = "built without QAIRT headers";
     CYP_LOGI(kTag, "NPU upscaler: %s; unavailable in this run", s.reason.c_str());
 #endif
+}
+
+void configure_from_environment() {
+    Config cfg;
+    const char* flag = ::getenv("CYPORT_NPU_UPSCALE");
+    cfg.enabled = flag && flag[0] && flag[0] != '0';
+    cfg.model_name = "libqnn_anime.so";
+    // The module ships in libcyport.so, which the loader must map from the app's native library directory: that is where
+    // the QNN libraries and the model sit too.
+    Dl_info info = {};
+    if (::dladdr(reinterpret_cast<void*>(&configure_from_environment), &info) && info.dli_fname) {
+        const std::string path(info.dli_fname);
+        const size_t slash = path.rfind('/');
+        if (slash != std::string::npos) cfg.lib_dir = path.substr(0, slash);
+    }
+    if (const char* wh = ::getenv("CYPORT_NPU_FRAME")) {
+        // "WxH" of the upscaler's input; the graph is compiled for exactly one size.
+        const unsigned w = static_cast<unsigned>(::strtoul(wh, nullptr, 10));
+        const char* x = ::strchr(wh, 'x');
+        const unsigned h = x ? static_cast<unsigned>(::strtoul(x + 1, nullptr, 10)) : 0;
+        cfg.width = w;
+        cfg.height = h;
+    }
+    configure(cfg);
 }
 
 bool armed() {
