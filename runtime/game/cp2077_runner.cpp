@@ -2399,6 +2399,12 @@ int run_cp2077(const RunnerConfig& cfg) {
         gfx::metal::set_mtlfx_upscaler(2);
         CYP_LOGW(kTag, "MetalFX upscaler: NPU (Hexagon) selected by the cyport_upscaler marker");
     }
+    if (markers.console_mode && !markers.upscaler_npu && !markers.upscaler_gpu) {
+        // The console preset starts from the cheapest implementation, so the first frame already favours the floor; the
+        // governor gives the more expensive one back once the frame time has headroom.
+        gfx::metal::set_mtlfx_upscaler(0);
+        CYP_LOGW(kTag, "MetalFX upscaler: ours selected by the console preset (the cheaper one)");
+    }
     // Thermal governor: opt-in (CYPORT_THERMAL_GOV=1). Switches the MetalFX upscaler implementation when the ADPF
     // thermal headroom says the device is heading for throttling, and switches back once it has cooled; the switch
     // itself is applied per frame on the render thread (metal_runtime_present.inl).
@@ -2408,6 +2414,21 @@ int run_cp2077(const RunnerConfig& cfg) {
         // The marker (markers.thermal_gov) wins when present; the env var covers runs started from a shell.
         tgc.enabled = markers.thermal_gov >= 0 ? (markers.thermal_gov != 0)
                                                : (gov && gov[0] && gov[0] != '0');
+        if (markers.console_mode) {
+            // The console preset is the governor with a frame-time floor and a starting point that values the floor over
+            // image quality: ours is the cheapest implementation, so the first downgrade is already in place and every
+            // later decision asks whether quality can be afforded.
+            tgc.enabled = true;
+            if (markers.console_fps >= 60) {
+                tgc.slow_above_ms = 18.0f;   // a 60 fps floor: 16.7 ms is the budget
+                tgc.fast_below_ms = 14.0f;
+            } else {
+                tgc.slow_above_ms = 34.0f;   // a 30 fps floor
+                tgc.fast_below_ms = 27.0f;
+            }
+            CYP_LOGW(kTag, "console preset: governor with a %d fps floor (slow above %.1f ms, quality back below %.1f ms)",
+                     markers.console_fps, tgc.slow_above_ms, tgc.fast_below_ms);
+        }
         if (markers.thermal_gov_test) {
             // Validation thresholds: crossed within minutes even on a cold device (idle ~0.1, light load ~0.6).
             tgc.downgrade_above = 0.30f;

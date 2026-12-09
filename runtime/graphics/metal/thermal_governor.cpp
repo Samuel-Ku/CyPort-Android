@@ -29,6 +29,7 @@ struct State {
     std::atomic<float> last_frame_ms{NAN};
     std::atomic<uint64_t> frame_us_total{0};
     std::atomic<uint32_t> frame_us_count{0};
+    std::atomic<uint32_t> frame_over_budget{0};
     std::atomic<int> hot_streak{0};
     std::atomic<int> cool_streak{0};
     std::atomic<bool> manual_override{false};
@@ -69,6 +70,8 @@ void sample_once(int64_t now) {
     // signal with the tighter latency: three seconds of a broken floor is already visible to the player.
     const uint32_t frames = s.frame_us_count.exchange(0, std::memory_order_relaxed);
     const uint64_t total_us = s.frame_us_total.exchange(0, std::memory_order_relaxed);
+    const uint32_t over_budget = s.frame_over_budget.exchange(0, std::memory_order_relaxed);
+    const float stutter_ratio = frames > 0 ? static_cast<float>(over_budget) / static_cast<float>(frames) : 0.0f;
     const float frame_ms = frames > 0 ? static_cast<float>(total_us) / frames / 1000.0f : NAN;
     if (!std::isnan(frame_ms)) s.last_frame_ms.store(frame_ms, std::memory_order_relaxed);
     if (!std::isnan(headroom)) s.last_headroom.store(headroom, std::memory_order_relaxed);
@@ -79,7 +82,8 @@ void sample_once(int64_t now) {
     // Both inputs share the sample counts and the cooldown; only the thresholds differ. "Worse" wins, so a cool device
     // that still cannot hold the floor is downgraded anyway.
     const bool hot = !std::isnan(headroom) && headroom > cfg.downgrade_above;
-    const bool slow = !std::isnan(frame_ms) && frame_ms > cfg.slow_above_ms;
+    const bool stutter = frames > 0 && stutter_ratio > cfg.stutter_ratio;
+    const bool slow = (!std::isnan(frame_ms) && frame_ms > cfg.slow_above_ms) || stutter;
     if (hot || slow) {
         const int streak = s.hot_streak.fetch_add(1, std::memory_order_relaxed) + 1;
         s.cool_streak.store(0, std::memory_order_relaxed);
@@ -88,8 +92,10 @@ void sample_once(int64_t now) {
             if (since >= int64_t(cfg.cooldown_sec) * 1'000'000'000) {
                 s.desired.store(kModeLight, std::memory_order_relaxed);
                 CYP_LOGI(kTag,
-                         "decision: %s (headroom %.2f, frame %.1f ms, %d samples) -> light mode pending",
-                         slow ? (hot ? "hot and slow" : "slow") : "hot", headroom, frame_ms, streak);
+                         "decision: %s (headroom %.2f, frame %.1f ms, %u/%u over %.0f ms, %d samples) -> light mode "
+                         "pending",
+                         slow ? (hot ? "hot and slow" : (stutter ? "stuttering" : "slow")) : "hot", headroom, frame_ms,
+                         over_budget, frames, cfg.stutter_ms, streak);
             }
         }
     } else if ((std::isnan(headroom) || headroom < cfg.upgrade_below) &&
@@ -128,6 +134,7 @@ void report_frame_time_ms(float ms) {
     if (!s.enabled.load(std::memory_order_relaxed) || !(ms > 0.0f) || ms > 1000.0f) return;
     s.frame_us_total.fetch_add(static_cast<uint64_t>(ms * 1000.0f), std::memory_order_relaxed);
     s.frame_us_count.fetch_add(1, std::memory_order_relaxed);
+    if (ms > s.cfg.stutter_ms) s.frame_over_budget.fetch_add(1, std::memory_order_relaxed);
 }
 
 float last_frame_ms() {

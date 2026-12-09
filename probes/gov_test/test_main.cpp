@@ -63,6 +63,20 @@ int main() {
     for (int i = 60; i < 66; ++i) { feed(0.95f, 16.0f); sample_once(T0 + i * 1'000'000'000LL); }
     expect(s.desired.load() == 1, "hot with 60 fps: downgrade on the thermal signal");
 
+    // 6. Comfortable average, visible stutter: 9 frames of 16 ms and one of 80 ms average 22 ms, well inside the fast
+    // band, but the window is below 30 fps once a second - exactly the hitch the average hides.
+    s.desired.store(0);
+    s.hot_streak.store(0);
+    s.cool_streak.store(0);
+    s.last_switch_ns.store(T0 + 60'000'000'000LL);
+    for (int i = 80; i < 84; ++i) {
+        cyport::gfx::vulkan::perf_hint::g_test_headroom = 0.30f;
+        for (int f = 0; f < 9; ++f) report_frame_time_ms(16.0f);
+        report_frame_time_ms(80.0f);
+        sample_once(T0 + i * 1'000'000'000LL);
+    }
+    expect(s.desired.load() == 1, "9x16 ms + 1x80 ms per window on a cool device: stutter downgrades");
+
     std::printf("\n%s\n", failures == 0 ? "VERDICT=PASS" : "VERDICT=FAIL");
     return failures == 0 ? 0 : 1;
 }

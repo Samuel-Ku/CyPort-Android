@@ -32,6 +32,12 @@ struct MarkerSettings {
     // The word "test" in the same marker: lower thresholds, to exercise the governor's state machine on a device that is
     // too cold to reach the calibrated 0.85 (validation only).
     bool thermal_gov_test = false;
+
+    // cyport_console: the console preset. Enables the governor's frame-time floor and starts from the cheapest upscaler,
+    // so the frame rate is held first and quality is given back only when there is room. The value picks the floor:
+    // "1"/"30" -> 30 fps, "60" -> 60 fps.
+    bool console_mode = false;
+    int console_fps = 30;
     // cyport_upscaler: "npu" selects the Hexagon upscaler for this run (the launcher entry is not built yet).
     bool upscaler_npu = false;
     bool upscaler_gpu = false;  // the Adreno fp16 implementation (gpu_upscale.*): the no-NPU fallback

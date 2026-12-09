@@ -41,6 +41,10 @@ struct Config {
     // oscillate around the floor.
     float slow_above_ms = 34.0f;   // ~29 fps: below this the floor is broken
     float fast_below_ms = 27.0f;   // ~37 fps: enough margin to give quality back
+    // Stutter: the average hides the frames the player actually notices. A window in which more than this fraction of
+    // frames took longer than stutter_ms counts as slow even when the average is comfortable.
+    float stutter_ms = 50.0f;      // ~20 fps: a hitch, not a dip
+    float stutter_ratio = 0.05f;   // 5% of the window
 
     // The thresholds above are the calibrated defaults; a test run (the marker file containing "test") lowers them so
     // the state machine itself can be exercised on a device that is too cold to reach 0.85.

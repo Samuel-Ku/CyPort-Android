@@ -97,6 +97,13 @@ MarkerSettings read_marker_settings(const std::string& game_root, const std::str
                  m.upscaler_npu ? "NPU (Hexagon)" : "unchanged");
     }
     // The thermal governor without the launcher, for an A/B run from adb: the file holds 1 (on) or 0 (off).
+    if (const std::string p = marker("cyport_console"); file_exists(p)) {
+        const auto words = read_words(p, 16);
+        m.console_mode = true;
+        m.console_fps = words.find("60") != std::string::npos ? 60 : 30;
+        CYP_LOGW(kTag, "%s: console preset ON (floor %d fps: cheapest upscaler first, quality given back with headroom)",
+                 p.c_str(), m.console_fps);
+    }
     if (const std::string p = marker("cyport_thermal_gov"); file_exists(p)) {
         const auto words = read_words(p, 8);
         if (words.find("test") != std::string::npos) {
