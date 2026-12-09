@@ -393,6 +393,7 @@ struct CypMTLCommandBuffer : objc::ObjcObject {
     VkSemaphore acquire_sem = VK_NULL_HANDLE;
     VkSemaphore render_done_sem = VK_NULL_HANDLE;
     VkFence fence = VK_NULL_HANDLE;
+    int npu_input_slot = -1;  // this command buffer recorded the NPU input write
     CypCAMetalDrawable* pending_present = nullptr;
     bool swapchain_transitioned = false;
     bool committed = false;

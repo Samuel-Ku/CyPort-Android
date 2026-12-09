@@ -151,11 +151,12 @@ void worker_run() {
         }
         if (job.sync_fd >= 0) {
             struct pollfd pfd = {job.sync_fd, POLLIN, 0};
-            const int r = ::poll(&pfd, 1, 1000);  // one frame of slack, then run anyway
-            if (r <= 0) {
-                CYP_LOGW(kTag, "fence for slot %d not signalled (%d); running anyway", job.slot, r);
-            }
+            const int r = ::poll(&pfd, 1, 1000);
             ::close(job.sync_fd);
+            if (r != 1 || !(pfd.revents & POLLIN) || (pfd.revents & (POLLERR | POLLHUP | POLLNVAL))) {
+                abandon_slot(job.slot);
+                continue;
+            }
         }
         Slot& s = state().slots[job.slot];
         Qnn_Tensor_t in[1] = {s.in_tensor};
@@ -661,14 +662,21 @@ bool slot_valid(int slot) {
     return slot >= 0 && slot < kSlots && state().slots[slot].state.load() != static_cast<int>(SlotState::Free);
 }
 
+namespace {
+#if CYP_HAVE_QNN
+// Both accessors run under the graphics queue mutex. On export failure the payload may still be signalled: never
+// signal this semaphore again. Like the ring, its lifetime is the game process.
+bool export_failed = false;
+#endif
+}  // namespace
+
 VkSemaphore export_semaphore() {
 #if CYP_HAVE_QNN
-    static std::mutex m;
     static VkSemaphore sem = VK_NULL_HANDLE;
-    std::lock_guard<std::mutex> lk(m);
+    if (export_failed) return VK_NULL_HANDLE;
     if (sem != VK_NULL_HANDLE || state().ring.device == VK_NULL_HANDLE) return sem;
     auto get_fd = reinterpret_cast<PFN_vkGetSemaphoreFdKHR>(vkGetDeviceProcAddr(state().ring.device, "vkGetSemaphoreFdKHR"));
-    if (!get_fd) return VK_NULL_HANDLE;  // the driver has no SYNC_FD export
+    if (!get_fd) return VK_NULL_HANDLE;
     VkExportSemaphoreCreateInfo export_info = {VK_STRUCTURE_TYPE_EXPORT_SEMAPHORE_CREATE_INFO};
     export_info.handleTypes = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT;
     VkSemaphoreCreateInfo info = {VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
@@ -681,40 +689,25 @@ VkSemaphore export_semaphore() {
 #endif
 }
 
-int take_fence_fd() {
+std::optional<int> take_fence_fd() {
 #if CYP_HAVE_QNN
     VkSemaphore sem = export_semaphore();
-    if (sem == VK_NULL_HANDLE) return -1;
+    if (sem == VK_NULL_HANDLE) return std::nullopt;
     auto get_fd = reinterpret_cast<PFN_vkGetSemaphoreFdKHR>(vkGetDeviceProcAddr(state().ring.device, "vkGetSemaphoreFdKHR"));
-    if (!get_fd) return -1;
     VkSemaphoreGetFdInfoKHR fd_info = {VK_STRUCTURE_TYPE_SEMAPHORE_GET_FD_INFO_KHR};
     fd_info.semaphore = sem;
     fd_info.handleType = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT;
     int fd = -1;
-    // Valid only while the semaphore is pending signal, i.e. right after the submit that signals it; the export also
-    // resets the semaphore to unsignaled, so the same object is reused next frame.
-    if (get_fd(state().ring.device, &fd_info, &fd) != VK_SUCCESS) return -1;
-    return fd;
-#else
-    return -1;
+    if (get_fd && get_fd(state().ring.device, &fd_info, &fd) == VK_SUCCESS) return fd;
+    export_failed = true;
 #endif
+    return std::nullopt;
 }
 
-std::atomic<int>& pending_slot() {
-    static std::atomic<int> pending{-1};
-    return pending;
-}
-
-void set_pending_slot(int slot) {
-    pending_slot().store(slot);
-}
-
-bool has_pending_slot() {
-    return pending_slot().load() >= 0;
-}
-
-int take_pending_slot() {
-    return pending_slot().exchange(-1);
+void abandon_slot(int slot) {
+    // Keep it unavailable: without completion proof even re-recording into the same AHB could race the GPU.
+    state().failures.fetch_add(1);
+    CYP_LOGW(kTag, "NPU handoff: GPU completion unconfirmed for slot %d; slot quarantined", slot);
 }
 
 VkImage slot_input_image(int slot) {

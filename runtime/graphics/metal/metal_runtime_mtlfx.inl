@@ -1064,7 +1064,7 @@ void encode(CypMTLFXScaler* s, CypMTLCommandBuffer* cb) {
             const bool copyable = color_fmt == VK_FORMAT_R8G8B8A8_UNORM;
             const bool blittable = copyable || color_fmt == VK_FORMAT_B8G8R8A8_UNORM;
             int handoff_slot = -1;
-            if (blittable) {
+            if (blittable && cb->npu_input_slot < 0) {
                 handoff_slot = npu::acquire_slot();
                 const VkImage dst = handoff_slot >= 0 ? npu::slot_input_image(handoff_slot) : VK_NULL_HANDLE;
                 if (dst != VK_NULL_HANDLE) {
@@ -1092,7 +1092,9 @@ void encode(CypMTLFXScaler* s, CypMTLCommandBuffer* cb) {
                     vkCmdPipelineBarrier(cb->cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
                                          VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr, 0, nullptr, 1,
                                          &release_barrier);
-                    npu::set_pending_slot(handoff_slot);  // the submit path signals the fence and queues the job
+                    cmd_transition_image(cb->cmd, s->color->vk_img.image, VK_IMAGE_ASPECT_COLOR_BIT, 1, 1,
+                                         VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL);
+                    cb->npu_input_slot = handoff_slot;
                 } else if (handoff_slot >= 0) {
                     npu::release_slot(handoff_slot);  // no free slot: backpressure, this frame runs without residual
                     handoff_slot = -1;

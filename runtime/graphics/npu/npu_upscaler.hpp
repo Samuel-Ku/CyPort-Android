@@ -3,6 +3,7 @@
 #include "../vulkan/vk_context.hpp"  // VK_NO_PROTOTYPES: calls go through the port's dispatch pointers
 
 #include <cstdint>
+#include <optional>
 #include <string>
 
 // NPU upscaler: the HTP side of the upscale pipeline, a sibling of the frame-generation host.
@@ -76,7 +77,8 @@ void destroy_ring();
 // the NPU for this frame (base frame only) instead of blocking the GPU.
 int acquire_slot();
 // Hands a slot to the NPU worker after the submit that signals its fence. `sync_fd` is an exported SYNC_FD from that
-// submit and is owned by the worker from here on (it closes it); pass -1 when there is no fence to wait for.
+// submit and is owned by the worker from here on (it closes it). Vulkan's successful export of -1 means the
+// GPU has already finished, not that an export failed.
 void submit_slot(int slot, int sync_fd);
 // The slot whose residual is ready to be sampled (the previous frame's), or -1 when there is none. The composite pass
 // must call release_slot() after consuming it.
@@ -87,14 +89,10 @@ void release_slot(int slot);
 // ring's device as an exportable SYNC_FD semaphore; the renderer signals it in its own submit and then calls
 // take_fence_fd(), which exports the fd and leaves the semaphore unsignaled (Vulkan transfers ownership).
 VkSemaphore export_semaphore();
-// Exports the sync fd of the last signalled submit, or -1 when it is not available (no submit yet, driver refused).
-int take_fence_fd();
-
-// Handoff bookkeeping between the encode pass (records the blit, marks the slot) and the submit path (signals the
-// semaphore, exports the fd, hands the job to the worker).
-void set_pending_slot(int slot);
-bool has_pending_slot();
-int take_pending_slot();
+// Exports a SYNC_FD. An empty result is failure; a successful -1 means already signalled.
+std::optional<int> take_fence_fd();
+// No proof of completion: quarantine the slot rather than racing GPU writes or handing it to HTP.
+void abandon_slot(int slot);
 
 // The images of a slot, for the render and composite passes (VK_NULL_HANDLE when out of range or not created).
 VkImage slot_input_image(int slot);
