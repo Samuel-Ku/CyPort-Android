@@ -65,6 +65,32 @@ non-zero pixels (measured: min -0.47, max +0.19, mean -0.009, 6.9% non-zero). A 
 means the weights are wrong - the reference caught three such bugs (a clipping kernel, a transposed weight layout and
 an unsigned encoding applied to the signed output).
 
+## 2c. GPU fallback: prove the fp16 convolution on the Adreno without the game
+
+If the NPU stays closed, the same network runs on the Adreno in half precision. The probe checks that shader on the
+device and prints the same statistics as the numpy reference:
+
+```bash
+# once, on the desk:
+python3 tools/npu_weights.py --preset sharpen --export-fp16 /tmp/weights.bin -o /tmp/gen.cpp
+# on the device:
+adb push probes/npu_probe/../.. # build first: see below
+```
+
+Build and run:
+
+```bash
+NDK=/home/stealth/src/CyPort-Android/.deps/android-sdk/ndk/26.3.11579264/toolchains/llvm/prebuilt/linux-x86_64/bin
+$NDK/aarch64-linux-android34-clang++ -std=c++17 -O2 probes/npu_probe/cpp/gpu_conv_probe.cpp \
+  -o /tmp/gpu_conv_probe -lvulkan -I runtime/graphics/metal/shaders -static-libstdc++
+adb -s 192.168.2.233:5555 push /tmp/gpu_conv_probe /tmp/weights.bin /data/local/tmp/
+adb -s 192.168.2.233:5555 shell 'cd /data/local/tmp && ./gpu_conv_probe weights.bin 1280 720'
+```
+
+Expected (the reference's numbers for the same step-edge frame): `min -0.47 max +0.19 mean ~-0.009 nonzero ~7%` and
+`VERDICT=CONV_RAN`. Different numbers mean the shader's weight layout or padding disagrees with the reference - which
+is exactly what the probe is for.
+
 ## 3. Trained weights (after step 2 shows the residual)
 
 `tools/npu_weights.py` takes the trained arrays (int8 weights, biases, zero_point 128 on the output) and writes the
