@@ -58,3 +58,30 @@ Verification is one log read: the port logs the driver's whole extension list (`
 3. **`tile_memory_heap`** is the cheapest power win, and power is what a sustained 30 fps is really limited by on a
    phone.
 4. **`data_graph_model`** is the only remaining path to the NPU from an app that does not fight the firmware.
+
+## 2026-12-09 (device): the GPU upscaler path is parked
+
+Measured on the phone with the in-game benchmark (MetalFX + dynamic resolution, target 30, 51-65% of 1280x720),
+same settings for both runs:
+
+| implementation | average fps | min fps | full-screen presentation |
+|---|---:|---:|---|
+| renderer's own TAAU (kImplOurs) | 39.20 | 23.79 | yes |
+| GPU CNN path (kImplGpu, embedded weights) | 32.30 | 24.96 | **no** - 1280x720 in the top-left corner |
+
+Two separate problems, both real:
+
+1. cost: the GPU path is four full-frame passes (upload -> convolution -> store -> composite) where TAAU is two, so
+   it loses ~7 fps on this GPU;
+2. presentation: with the GPU path the frame lands unscaled in the corner of the 2608x1200 drawable, even though the
+   composite dispatches at the output image's own extent. Something in how the game consumes the scaler output
+   differs between the early-return implementations and the renderer's own path; it needs a real investigation, not
+   a guess.
+
+Decision: the marker `gpu` stays for experiments, the default is `taau`. The GPU path served its purpose (it proved
+the shader chain and the weight pipeline end to end, including the embedded-weights packaging) but it is not a
+performance path on this device.
+
+The next lever for the console experience is ANF frame generation: the driver accepts the FG technique on this phone
+(CreateTechnique and DispatchTechnique both succeed), and frame generation does not compete with whichever upscaler
+runs.
