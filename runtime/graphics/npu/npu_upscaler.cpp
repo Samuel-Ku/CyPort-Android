@@ -6,6 +6,9 @@
 
 #include <atomic>
 #include <condition_variable>
+#include <cstdarg>
+#include <fcntl.h>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <deque>
@@ -167,12 +170,37 @@ void worker_run() {
     }
 }
 
+// QNN's own log lines (the graph wrapper explains exactly which node failed validation and why) were being discarded
+// by passing a null callback; forwarding them into the runtime log is what makes a compose failure diagnosable.
+void qnn_log_callback(const char* fmt, QnnLog_Level_t level, uint64_t /*timestamp*/, va_list args) {
+    char buf[1024];
+    std::vsnprintf(buf, sizeof(buf), fmt, args);
+    if (level <= QNN_LOG_LEVEL_ERROR) {
+        CYP_LOGE(kTag, "QNN: %s", buf);
+    } else {
+        CYP_LOGW(kTag, "QNN: %s", buf);
+    }
+}
+
 bool open_libraries(const Config& cfg) {
     auto& q = qnn();
-    // The cDSP's FastRPC driver dlopens the HTP skel (libQnnHtpV81Skel.so) from the directory in ADSP_LIBRARY_PATH, so it
-    // must point at the app's native library directory before the backend initialises the DSP.
-    if (!cfg.lib_dir.empty()) ::setenv("ADSP_LIBRARY_PATH", cfg.lib_dir.c_str(), 1);
+    // The cDSP's FastRPC driver loads the skel from ADSP_LIBRARY_PATH in the app's own context, so it must hold the app's
+    // native library directory and nothing else: adding the vendor RFSA paths fails on HyperOS with an SELinux denial
+    // (untrusted_app may not search /vendor/dsp), which the DSP reports as a device config error.
+    if (!cfg.lib_dir.empty()) {
+        ::setenv("ADSP_LIBRARY_PATH", cfg.lib_dir.c_str(), 1);
+        CYP_LOGI(kTag, "ADSP_LIBRARY_PATH=%s", ::getenv("ADSP_LIBRARY_PATH"));
+    }
     const std::string dir = cfg.lib_dir.empty() ? std::string() : cfg.lib_dir + "/";
+    // Preload the DSP stub into the global namespace: libQnnHtp.so opens it by bare name, and inside the app's linker
+    // namespace that lookup can miss even though the file sits next to it.
+    if (!cfg.lib_dir.empty()) {
+        if (void* stub = ::dlopen((dir + "libQnnHtpV81Stub.so").c_str(), RTLD_NOW | RTLD_GLOBAL)) {
+            CYP_LOGI(kTag, "DSP stub preloaded");
+        } else {
+            CYP_LOGW(kTag, "DSP stub preload failed: %s", dlerror() ? dlerror() : "?");
+        }
+    }
     q.htp = ::dlopen((dir + "libQnnHtp.so").c_str(), RTLD_NOW | RTLD_LOCAL);
     if (!q.htp) {
         state().reason = std::string("libQnnHtp.so: ") + (dlerror() ? dlerror() : "not found");
@@ -196,35 +224,76 @@ bool open_libraries(const Config& cfg) {
 
 bool build_graph() {
     auto& q = qnn();
-    if (q.api.backendCreate(nullptr, nullptr, &q.backend) != 0 || !q.backend) {
+    const uint64_t rc_backend = q.api.backendCreate(nullptr, nullptr, &q.backend);
+    if (rc_backend != 0 || !q.backend) {
         state().reason = "QnnBackend_create failed";
+        CYP_LOGW(kTag, "backendCreate rc=0x%llx", static_cast<unsigned long long>(rc_backend));
         return false;
     }
+    // The architecture config is what the probes validated against (SOC-by-number made graph validation fail with
+    // rc=4 inside the app while the same model compiled fine through the generator).
     QnnHtpDevice_CustomConfig_t htp_cfg = {};
-    htp_cfg.option = QNN_HTP_DEVICE_CONFIG_OPTION_SOC;
-    htp_cfg.socModel = 88;  // SM8850 / Hexagon v81
+    htp_cfg.option = QNN_HTP_DEVICE_CONFIG_OPTION_ARCH;
+    htp_cfg.arch.deviceId = 0;
+    htp_cfg.arch.arch = QNN_HTP_DEVICE_ARCH_V81;
     QnnDevice_Config_t dev_cfg = QNN_DEVICE_CONFIG_INIT;
     dev_cfg.option = QNN_DEVICE_CONFIG_OPTION_CUSTOM;
     dev_cfg.customConfig = &htp_cfg;
     const QnnDevice_Config_t* dev_cfgs[] = {&dev_cfg, nullptr};
-    if (q.api.deviceCreate(nullptr, dev_cfgs, &q.device) != 0 || !q.device) {
+    const uint64_t rc_device = q.api.deviceCreate(nullptr, dev_cfgs, &q.device);
+    if (rc_device != 0 || !q.device) {
         state().reason = "QnnDevice_create failed";
+        CYP_LOGW(kTag, "deviceCreate rc=0x%llx", static_cast<unsigned long long>(rc_device));
         return false;
     }
-    if (q.api.contextCreate(q.backend, q.device, nullptr, &q.context) != 0 || !q.context) {
+    const uint64_t rc_context = q.api.contextCreate(q.backend, q.device, nullptr, &q.context);
+    if (rc_context != 0 || !q.context) {
         state().reason = "QnnContext_create failed";
+        CYP_LOGW(kTag, "contextCreate rc=0x%llx", static_cast<unsigned long long>(rc_context));
         return false;
     }
+    // Direct graph creation first: the wrapper hides its error code, and the code is what names the cause.
+    {
+        Qnn_GraphHandle_t probe = nullptr;
+        const uint64_t rc_gc = q.api.graphCreate(q.context, "cyport_probe", nullptr, &probe);
+        CYP_LOGW(kTag, "graphCreate probe rc=0x%llx (context=%p)", static_cast<unsigned long long>(rc_gc),
+                 static_cast<void*>(q.context));
+        // The graph is left alone: freeing it would need the interface's graphFree, which this version does not expose.
+    }
+
     auto compose = reinterpret_cast<ComposeFn>(::dlsym(q.model, "QnnModel_composeGraphs"));
     if (!compose) {
         state().reason = "model has no QnnModel_composeGraphs";
         return false;
     }
     uint32_t num_graphs = 0;
-    if (compose(q.backend, q.api, q.context, nullptr, 0, &q.graphs, &num_graphs, true, nullptr, QNN_LOG_LEVEL_ERROR) !=
-            0 ||
-        num_graphs == 0) {
+    // The model wrapper explains a failure with printf, which an Android app's stdout throws away. Capture it around
+    // the call so a compose failure is diagnosable from the log rather than a bare error code.
+    int saved_stdout = ::dup(STDOUT_FILENO);
+    int out_pipe[2] = {-1, -1};
+    if (saved_stdout >= 0 && ::pipe(out_pipe) == 0) {
+        ::fcntl(out_pipe[0], F_SETFL, O_NONBLOCK);
+        ::dup2(out_pipe[1], STDOUT_FILENO);
+        ::close(out_pipe[1]);
+    }
+    const int rc_compose =
+        compose(q.backend, q.api, q.context, nullptr, 0, &q.graphs, &num_graphs, true, &qnn_log_callback,
+                QNN_LOG_LEVEL_ERROR);
+    if (saved_stdout >= 0 && out_pipe[0] >= 0) {
+        std::fflush(stdout);
+        ::dup2(saved_stdout, STDOUT_FILENO);
+        ::close(saved_stdout);
+        char captured[4096];
+        const ssize_t n = ::read(out_pipe[0], captured, sizeof(captured) - 1);
+        ::close(out_pipe[0]);
+        if (n > 0) {
+            captured[n] = '\0';
+            CYP_LOGW(kTag, "composeGraphs said: %s", captured);
+        }
+    }
+    if (rc_compose != 0 || num_graphs == 0) {
         state().reason = "composeGraphs failed";
+        CYP_LOGW(kTag, "composeGraphs rc=%d graphs=%u model=%s", rc_compose, num_graphs, state().cfg.model_name.c_str());
         return false;
     }
     auto* info = reinterpret_cast<GraphInfo**>(q.graphs)[0];
