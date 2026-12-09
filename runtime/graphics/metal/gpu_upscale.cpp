@@ -99,6 +99,10 @@ struct State {
     bool ok = false;
 };
 
+// Set by the MetalFX scaler when this implementation is chosen; the present thread reads it to set the path up before
+// any encoding happens.
+std::atomic<bool> g_impl_wanted{false};
+
 State& state() {
     static State s;
     return s;
@@ -366,6 +370,10 @@ bool ensure_buffers(State& s, uint32_t width, uint32_t height) {
 
 }  // namespace
 
+void set_wanted(bool wanted) {
+    g_impl_wanted.store(wanted, std::memory_order_relaxed);
+}
+
 void configure(const Config& cfg) {
     State& s = state();
     std::lock_guard<std::mutex> guard(s.lock);
@@ -406,6 +414,10 @@ bool configured() {
     return s.cfg.enabled && !s.layers.empty();
 }
 
+bool impl_wanted() {
+    return g_impl_wanted.load(std::memory_order_relaxed);
+}
+
 bool available() {
     State& s = state();
     std::lock_guard<std::mutex> guard(s.lock);
@@ -433,6 +445,15 @@ bool ensure(VkDevice device, VkPhysicalDevice physical) {
     s.device = device;
     s.physical = physical;
 
+    const auto pfn_create_sampler =
+        reinterpret_cast<PFN_vkCreateSampler>(vkGetDeviceProcAddr(s.device, "vkCreateSampler"));
+    CYP_LOGI(kTag, "vkCreateSampler: global %p, device proc %p", reinterpret_cast<void*>(vkCreateSampler),
+             reinterpret_cast<void*>(pfn_create_sampler));
+    if (pfn_create_sampler == nullptr) {
+        s.reason = "vkCreateSampler is not provided by the device";
+        destroy();
+        return false;
+    }
     VkSamplerCreateInfo sampler_info = {VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
     sampler_info.magFilter = VK_FILTER_LINEAR;
     sampler_info.minFilter = VK_FILTER_LINEAR;
@@ -441,7 +462,7 @@ bool ensure(VkDevice device, VkPhysicalDevice physical) {
     sampler_info.addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
     sampler_info.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
     sampler_info.maxLod = 1.0f;
-    if (vkCreateSampler(s.device, &sampler_info, nullptr, &s.linear) != VK_SUCCESS) {
+    if (pfn_create_sampler(s.device, &sampler_info, nullptr, &s.linear) != VK_SUCCESS) {
         s.reason = "sampler creation failed";
         destroy();
         return false;

@@ -1133,7 +1133,7 @@ void encode(CypMTLFXScaler* s, CypMTLCommandBuffer* cb) {
             // The Adreno path: the same network as the NPU one, but the residual is produced in this very command buffer.
             // No handoff, no fence, no one-frame lag; the composite pass then folds it in exactly as it does for the
             // Hexagon's residual.
-            if (direct_out && gpu_upscale::configured() &&
+            if (direct_out && gpu_upscale::configured() && gpu_upscale::available() &&
                 gpu_upscale::ensure(g_vk->device(), g_vk->physical_device()) &&
                 ensure_gpu_residual(g_vk->physical_device(), g_vk->device(),
                                     static_cast<uint32_t>(s->color->width) * 2,
@@ -1386,6 +1386,7 @@ void set_mtlfx_upscaler(uint32_t impl) {
         }
         impl = mtlfx::kImplOurs;
     }
+    gpu_upscale::set_wanted(impl == mtlfx::kImplGpu);
     const uint32_t prev = mtlfx::g_impl.exchange(impl, std::memory_order_relaxed);
     if (prev != impl) {
         CYP_LOGI(kTag, "MetalFX temporal upscaler: %s -> %s (from the next encode)", mtlfx::kImplNames[prev],

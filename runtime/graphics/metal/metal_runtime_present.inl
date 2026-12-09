@@ -623,6 +623,12 @@ void plan(CypMTLCommandBuffer* cb, Frame& out) {
         ::cyport::gfx::metal::thermal_gov::report_frame_time_ms(dt_ms);
         ::cyport::gfx::metal::thermal_gov::poll_apply(++s_presented);
     }
+    // GPU upscaler: the one-time Vulkan setup (samplers, pipelines, buffers) runs here, on the presenting thread, before
+    // any recording. Creating those objects from inside the guest-driven encode path crashed on this device.
+    if (gpu_upscale::configured() && gpu_upscale::impl_wanted()) {
+        gpu_upscale::ensure(g_vk->device(), g_vk->physical_device());
+    }
+
     CypCAMetalDrawable* d = cb->pending_present;
     if (!d || !d->composite || !framegen::armed()) return;
     // Back from the background: the engine's last frame is from before it (apply_surface_changes).

@@ -1,6 +1,6 @@
 #pragma once
 
-#include <vulkan/vulkan.h>
+#include "../vulkan/vk_context.hpp"  // VK_NO_PROTOTYPES: calls go through the port's dispatch pointers
 
 #include <cstdint>
 #include <string>
@@ -35,6 +35,10 @@ void configure(const Config& cfg);
 // The runner's variant: finds this library's directory the same way the NPU module does and looks for weights.bin there.
 void configure_from_environment(bool enable);
 bool configured();       // the feature flag and the weights are in place
+// True when the renderer's current implementation choice is this path (the present thread uses it to set up early).
+bool impl_wanted();
+// The renderer reports its choice here when it switches implementations.
+void set_wanted(bool wanted);
 bool available();        // ensure() has created the pipelines
 std::string status_text();
 
