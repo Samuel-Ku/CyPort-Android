@@ -1,0 +1,59 @@
+# NPU trial: the evening procedure (one pass, ~10 minutes)
+
+Everything is built and committed; this is the order to run it when the phone is back on the network.
+
+## 0. Phone back
+
+```bash
+adb connect 192.168.2.233:5555      # if the IP changed, use the new one
+adb devices                         # must show "device", not "offline"
+```
+
+## 1. The DSP process-domain trial (the open question)
+
+```bash
+tools/npu_trial.sh 192.168.2.233:5555
+```
+
+Installs build 0.1.334 and runs the three variants in a row (unsigned app-dir skel, signed process domain,
+driver's own system skel), dumping `/tmp/npu_trial_<variant>.log` for each with the NPU lines and the SELinux
+denials. It finds the START button from the UI dump, so the launcher layout does not matter.
+
+**Decision tree from the logs:**
+
+| what the log says | what it means | next |
+|---|---|---|
+| `ring: 2 slots` / `graph retrieved` / `MTLFX NPU composite ran` | the DSP accepted the app: the path is alive | step 2, then the weights |
+| `graphCreate`/`contextCreateFromBinary` rc=0x3f1 | skel still not loadable from the app | try the other two variants; if all fail, the firmware blocks it (then NNAPI or a vendor-signed skel) |
+| `deviceCreate rc=0x36b1` | device config refused before the DSP | check the avc denials in the same log |
+| `NPU upscaler: unavailable (...)` with a dlopen reason | packaging problem | the reason names the file |
+
+## 2. Make the residual visible (sharpen preset)
+
+The shipped `anime.bin` still carries the **zero-residual** weights (generated before the sharpen model), so a
+working NPU would look identical to the base frame. To see it work:
+
+```bash
+tools/npu_weights.py --preset sharpen -o probes/npu_probe/model/npu_model_gen.cpp
+tools/npu_build_context.sh 192.168.2.233:5555          # compiles on the device, pulls anime.bin back
+CYPORT_DEPS_DIR=/home/stealth/src/CyPort-Android/.deps \
+  python3 tools/build_apk.py --ludashi --ludashi-package com.cyport.android.test --npu-sdk work/qairt
+adb -s 192.168.2.233:5555 install -r work/CyPort-Android-ludashi.apk
+```
+
+Then run the game with `cyport_upscaler` = `npu unsigned` and compare with the same scene without the NPU: the
+sharpen preset adds a Laplacian delta on top of the bilinear base frame, so the difference is visible to the eye.
+
+## 3. Trained weights (after step 2 shows the residual)
+
+`tools/npu_weights.py` takes the trained arrays (int8 weights, biases, zero_point 128 on the output) and writes the
+same generated source; `tools/npu_build_context.sh` regenerates the AOT binary; the APK ships it. No host-side QNN
+converter is involved at any point.
+
+## What is already proven (do not re-test)
+
+- Vulkan <-> AHardwareBuffer <-> QNN bridge: `BRIDGE_OK` (probe, shell domain).
+- Two-sided MEMHANDLE: 0.96 ms vs 1.27 ms per execute.
+- Upscaler latency: 0.95 ms at 540p, 1.58 ms at 720p (int8, burst).
+- Thermal governor: both transitions on the device, calibrated 0.85/0.75.
+- Everything in the app up to `graphCreate`: the marker, the libraries, the model, the stub preload.
