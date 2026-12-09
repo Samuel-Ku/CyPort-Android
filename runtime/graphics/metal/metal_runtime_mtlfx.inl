@@ -123,7 +123,9 @@ void destroy_gpu_residual(VkDevice device) {
 }
 
 bool ensure_gpu_residual(VkPhysicalDevice physical, VkDevice device, uint32_t width, uint32_t height) {
-    if (g_gpu_residual.image != VK_NULL_HANDLE && g_gpu_residual.width == width && g_gpu_residual.height == height) {
+    // The dynamic-resolution scaler changes the size every few frames; keep the largest image and let the composite
+    // sample the written fraction of it, instead of recreating the image (and stalling) on every change.
+    if (g_gpu_residual.image != VK_NULL_HANDLE && g_gpu_residual.width >= width && g_gpu_residual.height >= height) {
         return true;
     }
     destroy_gpu_residual(device);
@@ -1165,6 +1167,10 @@ void encode(CypMTLFXScaler* s, CypMTLCommandBuffer* cb) {
                     comp.color_h = gf.color_h;
                     comp.residual_view = g_gpu_residual.view;
                     comp.residual_image = g_gpu_residual.image;
+                    comp.residual_written_w = gf.color_w * 2;
+                    comp.residual_written_h = gf.color_h * 2;
+                    comp.residual_alloc_w = g_gpu_residual.width;
+                    comp.residual_alloc_h = g_gpu_residual.height;
                     comp.output_view = s->output->storage_view;
                     comp.output_image = s->output->vk_img.image;
                     comp.output_w = static_cast<uint32_t>(s->output->width);

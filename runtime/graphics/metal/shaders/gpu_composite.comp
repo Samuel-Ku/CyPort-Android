@@ -25,6 +25,10 @@ layout(push_constant) uniform Push {
     int out_h;
     float residual_scale;
     int has_residual;
+    // The residual image may be larger than the region written this frame (the dynamic-resolution scaler moves between
+    // sizes and the image is not recreated), so the sampling uv is scaled by written/allocated.
+    vec2 residual_uv_scale;
+    vec2 pad;
 } pc;
 
 void main() {
@@ -34,7 +38,7 @@ void main() {
     const vec2 uv = (vec2(px) + vec2(0.5)) / vec2(pc.out_w, pc.out_h);
     vec3 result = texture(u_color, uv).rgb;
     if (pc.has_residual != 0) {
-        const vec3 residual = texture(u_residual, uv).rgb - vec3(128.0 / 255.0);
+        const vec3 residual = texture(u_residual, uv * pc.residual_uv_scale).rgb - vec3(128.0 / 255.0);
         result += residual * pc.residual_scale;
     }
     imageStore(u_output, px, vec4(clamp(result, 0.0, 1.0), 1.0));

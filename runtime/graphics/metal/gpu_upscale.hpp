@@ -75,6 +75,10 @@ struct Composite {
     uint32_t color_h = 0;
     VkImageView residual_view = VK_NULL_HANDLE;
     VkImage residual_image = VK_NULL_HANDLE;
+    uint32_t residual_written_w = 0;  // 2 * colour width: the region written this frame
+    uint32_t residual_written_h = 0;
+    uint32_t residual_alloc_w = 0;    // the image's own size (it is kept across resolution changes)
+    uint32_t residual_alloc_h = 0;
     VkImageView output_view = VK_NULL_HANDLE;  // a storage view of the renderer's output image
     VkImage output_image = VK_NULL_HANDLE;
     uint32_t output_w = 0;

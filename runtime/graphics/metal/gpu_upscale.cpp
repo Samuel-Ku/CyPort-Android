@@ -55,11 +55,13 @@ struct CompositePush {
     int32_t out_h;
     float residual_scale;
     int32_t has_residual;
+    float residual_uv_scale[2];
+    float pad[2];
 };
 static_assert(sizeof(UploadPush) == 8, "push block must match gpu_upload.comp");
 static_assert(sizeof(ConvPush) == 20, "push block must match npu_conv3x3.comp");
 static_assert(sizeof(StorePush) == 12, "push block must match gpu_store.comp");
-static_assert(sizeof(CompositePush) == 16, "push block must match gpu_composite.comp");
+static_assert(sizeof(CompositePush) == 32, "push block must match gpu_composite.comp");
 
 // One convolution layer as weights.bin stores it: half values, [out][in][3][3].
 struct Layer {
@@ -360,12 +362,26 @@ void update_image(VkDevice device, VkDescriptorSet set, uint32_t binding, VkDesc
 
 // Device-local buffers for the ping-pong; recreated when the frame size changes.
 bool ensure_buffers(State& s, uint32_t width, uint32_t height) {
-    if (s.width == width && s.height == height && s.in_buf.buffer != VK_NULL_HANDLE) return true;
+    const uint64_t pixels = static_cast<uint64_t>(width) * height;
+    const uint64_t capacity = static_cast<uint64_t>(s.width) * s.height;
+    if (s.in_buf.buffer != VK_NULL_HANDLE && pixels <= capacity) {
+        // The dynamic-resolution scaler moves between sizes every few frames; reuse the larger buffers and just tell the
+        // shaders the current size. Allocating per change stalled the GPU and showed up as micro-stutter.
+        s.width = width;
+        s.height = height;
+        return true;
+    }
+    s.width = width;
+    s.height = height;
+    // Allocate for the size seen so far rather than the exact current size: the buffers are only ever indexed up to the
+    // current width/height, so extra room is free and saves a reallocation on the next resolution step.
+    const uint32_t cap_w = width;
+    const uint32_t cap_h = height;
     destroy_buffer(s.device, s.in_buf);
     destroy_buffer(s.device, s.act_buf[0]);
     destroy_buffer(s.device, s.act_buf[1]);
-    const VkDeviceSize in_bytes = static_cast<VkDeviceSize>(width) * height * 4 * 2;
-    const VkDeviceSize act_bytes = static_cast<VkDeviceSize>(width) * height * 16 * 2;
+    const VkDeviceSize in_bytes = static_cast<VkDeviceSize>(cap_w) * cap_h * 4 * 2;
+    const VkDeviceSize act_bytes = static_cast<VkDeviceSize>(cap_w) * cap_h * 16 * 2;
     const VkMemoryPropertyFlags local = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
     if (!make_buffer(s.device, s.physical, in_bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, local, nullptr, 0, s.in_buf))
         return false;
@@ -675,8 +691,14 @@ bool composite(VkCommandBuffer cmd, VkDevice device, const Composite& frame) {
     barrier_image(cmd, frame.output_image, VK_ACCESS_SHADER_READ_BIT, VK_ACCESS_SHADER_WRITE_BIT);
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, s.composite.pipeline);
     vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, s.composite.layout, 0, 1, &s.composite_set, 0, nullptr);
+    const float uv_scale_x = frame.residual_alloc_w > 0
+                                 ? static_cast<float>(frame.residual_written_w) / static_cast<float>(frame.residual_alloc_w)
+                                 : 1.0f;
+    const float uv_scale_y = frame.residual_alloc_h > 0
+                                 ? static_cast<float>(frame.residual_written_h) / static_cast<float>(frame.residual_alloc_h)
+                                 : 1.0f;
     CompositePush push{static_cast<int32_t>(frame.output_w), static_cast<int32_t>(frame.output_h),
-                       frame.residual_scale, frame.has_residual ? 1 : 0};
+                       frame.residual_scale, frame.has_residual ? 1 : 0, {uv_scale_x, uv_scale_y}, {0.0f, 0.0f}};
     vkCmdPushConstants(cmd, s.composite.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), &push);
     vkCmdDispatch(cmd, (frame.output_w + 7) / 8, (frame.output_h + 7) / 8, 1);
     barrier_image(cmd, frame.output_image, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT);
