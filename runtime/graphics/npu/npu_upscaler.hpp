@@ -20,10 +20,20 @@
 // the slot state is the handshake.
 namespace cyport::gfx::npu {
 
+// Which process domain the DSP should run in. The QAIRT SDK ships only an unsigned skel, so "signed" can only work
+// against a signed skel (from the vendor's SDK); "system" leaves ADSP_LIBRARY_PATH alone and lets the driver find the
+// device's own skel. The trial script runs all three in one go and the log says which one worked.
+enum class PdMode : int {
+    Unsigned = 0,  // app directory skel, unsigned process domain (the SDK default)
+    Signed = 1,    // signed process domain
+    System = 2,    // no ADSP_LIBRARY_PATH of our own: the driver's default paths
+};
+
 struct Config {
     std::string lib_dir;     // the app's native library directory: libQnnHtp.so, the HTP skel/stub, libqnn_anime.so
     std::string model_name;  // model library file name inside lib_dir; empty = the upscaler is unavailable this run
     bool enabled = false;    // the feature flag; off means the present path never calls in
+    PdMode pd = PdMode::Unsigned;
 };
 
 // Before the first frame (the runner). Opens the libraries and builds the context; failure is logged, not fatal.
@@ -31,6 +41,8 @@ void configure(const Config& cfg);
 // The runner's variant: reads CYPORT_NPU_UPSCALE (0/1) and derives the library directory from this module's location.
 // `enable` forces it on for a run where the launcher has no switch yet (the cyport_upscaler marker).
 void configure_from_environment(bool enable = false);
+// The runner's variant with an explicit process domain (the NPU trial runs the three of them through the marker).
+void configure_with_pd(bool enable, int pd_mode);
 void shutdown();
 
 bool armed();

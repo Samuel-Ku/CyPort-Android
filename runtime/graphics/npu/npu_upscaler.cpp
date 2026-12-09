@@ -188,9 +188,11 @@ bool open_libraries(const Config& cfg) {
     // The cDSP's FastRPC driver loads the skel from ADSP_LIBRARY_PATH in the app's own context, so it must hold the app's
     // native library directory and nothing else: adding the vendor RFSA paths fails on HyperOS with an SELinux denial
     // (untrusted_app may not search /vendor/dsp), which the DSP reports as a device config error.
-    if (!cfg.lib_dir.empty()) {
+    if (!cfg.lib_dir.empty() && cfg.pd != PdMode::System) {
         ::setenv("ADSP_LIBRARY_PATH", cfg.lib_dir.c_str(), 1);
         CYP_LOGI(kTag, "ADSP_LIBRARY_PATH=%s", ::getenv("ADSP_LIBRARY_PATH"));
+    } else {
+        CYP_LOGI(kTag, "ADSP_LIBRARY_PATH left to the driver (system skel)");
     }
     const std::string dir = cfg.lib_dir.empty() ? std::string() : cfg.lib_dir + "/";
     // Preload the DSP stub into the global namespace: libQnnHtp.so opens it by bare name, and inside the app's linker
@@ -231,12 +233,20 @@ bool build_graph() {
         CYP_LOGW(kTag, "backendCreate rc=0x%llx", static_cast<unsigned long long>(rc_backend));
         return false;
     }
-    // Signed process domain: on this firmware the cDSP refuses the unsigned PD to an untrusted app (its skel load fails
-    // with QNN_COMMON_ERROR_LOADING_BINARIES), and SELinux blocks the /vendor/dsp paths the unsigned path probes.
+    // The process domain is chosen by the trial: the SDK ships only an unsigned skel, so Signed can only work against a
+    // vendor-signed skel, while System lets the driver look for the device's own.
     QnnHtpDevice_CustomConfig_t htp_cfg = {};
-    htp_cfg.option = QNN_HTP_DEVICE_CONFIG_OPTION_SIGNEDPD;
-    htp_cfg.useSignedProcessDomain.deviceId = 0;
-    htp_cfg.useSignedProcessDomain.useSignedProcessDomain = true;
+    if (state().cfg.pd == PdMode::Signed) {
+        htp_cfg.option = QNN_HTP_DEVICE_CONFIG_OPTION_SIGNEDPD;
+        htp_cfg.useSignedProcessDomain.deviceId = 0;
+        htp_cfg.useSignedProcessDomain.useSignedProcessDomain = true;
+        CYP_LOGI(kTag, "DSP process domain: signed");
+    } else {
+        htp_cfg.option = QNN_HTP_DEVICE_CONFIG_OPTION_ARCH;
+        htp_cfg.arch.deviceId = 0;
+        htp_cfg.arch.arch = QNN_HTP_DEVICE_ARCH_V81;
+        CYP_LOGI(kTag, "DSP process domain: %s", state().cfg.pd == PdMode::System ? "system skel" : "unsigned");
+    }
     QnnDevice_Config_t dev_cfg = QNN_DEVICE_CONFIG_INIT;
     dev_cfg.option = QNN_DEVICE_CONFIG_OPTION_CUSTOM;
     dev_cfg.customConfig = &htp_cfg;
@@ -439,6 +449,23 @@ void configure(const Config& cfg) {
     s.reason = "built without QAIRT headers";
     CYP_LOGI(kTag, "NPU upscaler: %s; unavailable in this run", s.reason.c_str());
 #endif
+}
+
+void configure_with_pd(bool enable, int pd_mode) {
+    Config cfg;
+    cfg.enabled = enable || [] {
+        const char* flag = ::getenv("CYPORT_NPU_UPSCALE");
+        return flag && flag[0] && flag[0] != '0';
+    }();
+    cfg.model_name = "libqnn_anime.so";
+    cfg.pd = pd_mode == 1 ? PdMode::Signed : (pd_mode == 2 ? PdMode::System : PdMode::Unsigned);
+    Dl_info info = {};
+    if (::dladdr(reinterpret_cast<void*>(&configure_with_pd), &info) && info.dli_fname) {
+        const std::string path(info.dli_fname);
+        const size_t slash = path.rfind('/');
+        if (slash != std::string::npos) cfg.lib_dir = path.substr(0, slash);
+    }
+    configure(cfg);
 }
 
 void configure_from_environment(bool enable) {

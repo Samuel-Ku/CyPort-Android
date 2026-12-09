@@ -90,6 +90,8 @@ MarkerSettings read_marker_settings(const std::string& game_root, const std::str
     if (const std::string p = marker("cyport_upscaler"); file_exists(p)) {
         const auto words = read_words(p, 8);
         m.upscaler_npu = words.find("npu") != std::string::npos || words == "1";
+        if (words.find("signed") != std::string::npos) m.npu_pd = 1;
+        else if (words.find("system") != std::string::npos) m.npu_pd = 2;
         CYP_LOGW(kTag, "%s: MetalFX upscaler %s for this run", p.c_str(),
                  m.upscaler_npu ? "NPU (Hexagon)" : "unchanged");
     }

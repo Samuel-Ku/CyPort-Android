@@ -34,6 +34,8 @@ struct MarkerSettings {
     bool thermal_gov_test = false;
     // cyport_upscaler: "npu" selects the Hexagon upscaler for this run (the launcher entry is not built yet).
     bool upscaler_npu = false;
+    // The DSP process-domain variant for the NPU trial: 0 unsigned (app skel), 1 signed, 2 system skel.
+    int npu_pd = 0;
     bool gbuffer_null_fs = false;  // cyport_gbuffer_null_fs: G-buffer fragment shaders replaced (measurement)
     bool gbuffer_null_vs = false;  // cyport_gbuffer_null_vs: G-buffer vertex shaders replaced too (measurement)
     bool heap_placement = false;   // cyport_heap_placement: MTLHeap resources placed in the heap's blocks

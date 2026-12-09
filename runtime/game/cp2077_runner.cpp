@@ -2359,7 +2359,7 @@ int run_cp2077(const RunnerConfig& cfg) {
     configure_frame_generation(cfg);
     // NPU upscaler: feature-flagged (CYPORT_NPU_UPSCALE=1, CYPORT_NPU_FRAME=WxH) and entirely optional - it logs one
     // line and reports unavailable when the libraries or the model are missing, exactly like frame generation.
-    gfx::npu::configure_from_environment(markers.upscaler_npu);
+    gfx::npu::configure_with_pd(markers.upscaler_npu, markers.npu_pd);
     if (markers.upscaler_npu) {
         // The launcher has no entry for the third implementation yet: a marker selects it for this run.
         gfx::metal::set_mtlfx_upscaler(2);
