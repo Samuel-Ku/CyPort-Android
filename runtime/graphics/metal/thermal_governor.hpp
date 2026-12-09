@@ -35,6 +35,13 @@ constexpr int kCooldownSec = 20;          // minimum spacing between two switche
 struct Config {
     bool enabled = false;  // opt-in: CYPORT_THERMAL_GOV=1
 
+    // Frame-time floor: the second signal, and the one the player actually feels. A frame longer than slow_above_ms means
+    // the game is below ~30 fps, and the governor answers by trading upscaler quality (ours is the cheapest, SGSR 2 the
+    // more expensive one). Restoring needs both a cool device and a comfortable frame time, so the trade cannot
+    // oscillate around the floor.
+    float slow_above_ms = 34.0f;   // ~29 fps: below this the floor is broken
+    float fast_below_ms = 27.0f;   // ~37 fps: enough margin to give quality back
+
     // The thresholds above are the calibrated defaults; a test run (the marker file containing "test") lowers them so
     // the state machine itself can be exercised on a device that is too cold to reach 0.85.
     float downgrade_above = kDowngradeAbove;
@@ -51,6 +58,13 @@ void shutdown();
 // Once per presented frame, on the render thread, before the command buffer is encoded: applies a pending switch.
 // `frame` is only used for the log line.
 void poll_apply(uint64_t frame);
+
+// Once per presented frame, on the render thread: how long the last frame took. The governor averages these over its
+// one-second window; without this input it only reacts to thermal headroom, which is how it ran before.
+void report_frame_time_ms(float ms);
+
+// The averaged frame time of the last window, or NaN when no frames were reported.
+float last_frame_ms();
 
 // One line for the panel/log: current mode, last headroom, streak.
 std::string status_text();

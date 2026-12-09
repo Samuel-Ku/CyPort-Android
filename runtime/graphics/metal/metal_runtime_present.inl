@@ -614,6 +614,13 @@ void plan(CypMTLCommandBuffer* cb, Frame& out) {
     // before anything is encoded, so the upscaler's state is never touched from the sampling thread.
     {
         static uint64_t s_presented = 0;
+        // The presented-frame interval is the frame time the player feels: it includes waiting for the GPU, so the
+        // governor's floor reacts to real drops and not to a CPU-side timer that GPU work does not delay.
+        static auto s_last = std::chrono::steady_clock::now();
+        const auto now_tp = std::chrono::steady_clock::now();
+        const float dt_ms = std::chrono::duration<float, std::milli>(now_tp - s_last).count();
+        s_last = now_tp;
+        ::cyport::gfx::metal::thermal_gov::report_frame_time_ms(dt_ms);
         ::cyport::gfx::metal::thermal_gov::poll_apply(++s_presented);
     }
     CypCAMetalDrawable* d = cb->pending_present;

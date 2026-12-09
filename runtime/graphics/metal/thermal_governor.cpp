@@ -26,6 +26,9 @@ struct State {
     std::atomic<uint32_t> desired{kModeQuality};
     std::atomic<uint64_t> applied{kModeQuality};
     std::atomic<float> last_headroom{NAN};
+    std::atomic<float> last_frame_ms{NAN};
+    std::atomic<uint64_t> frame_us_total{0};
+    std::atomic<uint32_t> frame_us_count{0};
     std::atomic<int> hot_streak{0};
     std::atomic<int> cool_streak{0};
     std::atomic<bool> manual_override{false};
@@ -62,32 +65,45 @@ const char* mode_name(uint32_t mode) {
 void sample_once(int64_t now) {
     State& s = state();
     const float headroom = vk::perf_hint::thermal_headroom();
-    if (std::isnan(headroom)) return;
-    s.last_headroom.store(headroom, std::memory_order_relaxed);
+    // The frame-time window is drained on every sample, even when the thermal API is unsupported, because that is the
+    // signal with the tighter latency: three seconds of a broken floor is already visible to the player.
+    const uint32_t frames = s.frame_us_count.exchange(0, std::memory_order_relaxed);
+    const uint64_t total_us = s.frame_us_total.exchange(0, std::memory_order_relaxed);
+    const float frame_ms = frames > 0 ? static_cast<float>(total_us) / frames / 1000.0f : NAN;
+    if (!std::isnan(frame_ms)) s.last_frame_ms.store(frame_ms, std::memory_order_relaxed);
+    if (!std::isnan(headroom)) s.last_headroom.store(headroom, std::memory_order_relaxed);
+    if (std::isnan(headroom) && std::isnan(frame_ms)) return;
     if (s.manual_override.load(std::memory_order_relaxed)) return;
 
-    // The header defines 1.0 as the severe threshold, so "hot" is a large value and "cool" a small one.
     const Config& cfg = state().cfg;
-    if (headroom > cfg.downgrade_above) {
+    // Both inputs share the sample counts and the cooldown; only the thresholds differ. "Worse" wins, so a cool device
+    // that still cannot hold the floor is downgraded anyway.
+    const bool hot = !std::isnan(headroom) && headroom > cfg.downgrade_above;
+    const bool slow = !std::isnan(frame_ms) && frame_ms > cfg.slow_above_ms;
+    if (hot || slow) {
         const int streak = s.hot_streak.fetch_add(1, std::memory_order_relaxed) + 1;
         s.cool_streak.store(0, std::memory_order_relaxed);
         if (streak >= cfg.downgrade_samples && s.desired.load(std::memory_order_relaxed) != kModeLight) {
             const int64_t since = now - s.last_switch_ns.load(std::memory_order_relaxed);
             if (since >= int64_t(cfg.cooldown_sec) * 1'000'000'000) {
                 s.desired.store(kModeLight, std::memory_order_relaxed);
-                CYP_LOGI(kTag, "decision: hot (headroom %.2f > %.2f for %d samples) -> light mode pending", headroom,
-                         cfg.downgrade_above, streak);
+                CYP_LOGI(kTag,
+                         "decision: %s (headroom %.2f, frame %.1f ms, %d samples) -> light mode pending",
+                         slow ? (hot ? "hot and slow" : "slow") : "hot", headroom, frame_ms, streak);
             }
         }
-    } else if (headroom < cfg.upgrade_below) {
+    } else if ((std::isnan(headroom) || headroom < cfg.upgrade_below) &&
+               (std::isnan(frame_ms) || frame_ms < cfg.fast_below_ms)) {
         const int streak = s.cool_streak.fetch_add(1, std::memory_order_relaxed) + 1;
         s.hot_streak.store(0, std::memory_order_relaxed);
         if (streak >= cfg.upgrade_samples && s.desired.load(std::memory_order_relaxed) != kModeQuality) {
             const int64_t since = now - s.last_switch_ns.load(std::memory_order_relaxed);
             if (since >= int64_t(cfg.cooldown_sec) * 1'000'000'000) {
                 s.desired.store(kModeQuality, std::memory_order_relaxed);
-                CYP_LOGI(kTag, "decision: cool (headroom %.2f < %.2f for %d samples) -> quality mode pending", headroom,
-                         cfg.upgrade_below, streak);
+                CYP_LOGI(kTag,
+                         "decision: cool and fast (headroom %.2f < %.2f, frame %.1f ms < %.1f, %d samples) -> quality "
+                         "mode pending",
+                         headroom, cfg.upgrade_below, frame_ms, cfg.fast_below_ms, streak);
             }
         }
     } else {
@@ -106,6 +122,17 @@ void run() {
 }
 
 }  // namespace
+
+void report_frame_time_ms(float ms) {
+    State& s = state();
+    if (!s.enabled.load(std::memory_order_relaxed) || !(ms > 0.0f) || ms > 1000.0f) return;
+    s.frame_us_total.fetch_add(static_cast<uint64_t>(ms * 1000.0f), std::memory_order_relaxed);
+    s.frame_us_count.fetch_add(1, std::memory_order_relaxed);
+}
+
+float last_frame_ms() {
+    return state().last_frame_ms.load(std::memory_order_relaxed);
+}
 
 void configure(const Config& cfg) {
     std::lock_guard<std::mutex> guard(sampler_mtx());
@@ -174,14 +201,19 @@ void poll_apply(uint64_t frame) {
 }
 
 std::string status_text() {
-    const State& s = state();
-    if (!s.enabled.load()) return "off";
-    const float headroom = s.last_headroom.load();
-    char buf[160];
-    std::snprintf(buf, sizeof(buf), "%s (headroom %.2f, %u switch%s)%s", mode_name(static_cast<uint32_t>(s.applied.load())),
-                  std::isnan(headroom) ? -1.0f : headroom, s.switches.load(), s.switches.load() == 1 ? "" : "es",
-                  s.manual_override.load() ? ", manual" : "");
-    return buf;
+    State& s = state();
+    if (!s.cfg.enabled) return "disabled by config";
+    char buffer[224];
+    const float headroom = s.last_headroom.load(std::memory_order_relaxed);
+    const float frame_ms = s.last_frame_ms.load(std::memory_order_relaxed);
+    std::snprintf(buffer, sizeof(buffer),
+                  "%s, headroom %.2f, frame %.1f ms, hot %d/%d cool %d/%d, switches %u%s",
+                  mode_name(s.applied.load(std::memory_order_relaxed)), headroom, frame_ms,
+                  s.hot_streak.load(std::memory_order_relaxed), s.cfg.downgrade_samples,
+                  s.cool_streak.load(std::memory_order_relaxed), s.cfg.upgrade_samples,
+                  s.switches.load(std::memory_order_relaxed),
+                  s.manual_override.load(std::memory_order_relaxed) ? ", manual override" : "");
+    return buffer;
 }
 
 }  // namespace cyport::gfx::metal::thermal_gov
