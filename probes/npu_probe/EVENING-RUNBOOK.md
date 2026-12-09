@@ -51,6 +51,20 @@ adb -s 192.168.2.233:5555 install -r work/CyPort-Android-ludashi.apk
 Then run the game with `cyport_upscaler` = `npu unsigned` and compare with the same scene without the NPU: the
 sharpen preset adds a Laplacian delta on top of the bilinear base frame, so the difference is visible to the eye.
 
+## 2b. Check any weights offline before flashing them
+
+`tools/npu_ref.py` runs the same model in numpy with the graph's quantisation, so a wrong weight layout, a forgotten
+ReLU or a bad zero point shows up on the desk instead of on the phone:
+
+```bash
+uv run --with numpy python tools/npu_ref.py --weights /tmp/weights.bin --size 64 --step --out /tmp/ref
+```
+
+A correct Laplacian sharpen on a step edge prints a signed residual with a mean near zero and only a few percent of
+non-zero pixels (measured: min -0.47, max +0.19, mean -0.009, 6.9% non-zero). A positive DC or a saturated maximum
+means the weights are wrong - the reference caught three such bugs (a clipping kernel, a transposed weight layout and
+an unsigned encoding applied to the signed output).
+
 ## 3. Trained weights (after step 2 shows the residual)
 
 `tools/npu_weights.py` takes the trained arrays (int8 weights, biases, zero_point 128 on the output) and writes the

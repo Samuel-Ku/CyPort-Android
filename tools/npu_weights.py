@@ -225,15 +225,27 @@ def preset_zero(layers, channels):
 
 
 def preset_sharpen(layers, channels):
-    """Laplacian sharpen: for every output channel, its own input channel with centre -4 and neighbours +1, so the
-    residual is a real image-space delta replicated across the 16 sub-pixel channels."""
+    """Laplacian sharpen in the final convolution, reading the input directly.
+
+    A signed filter cannot survive a ReLU between layers (the negative half folds into a positive DC, which the
+    reference run showed as a saturated residual), so this preset is single-layer by design: layers is forced to 0 and
+    the last convolution applies the kernel to the RGB channels."""
     scale = 2.0 / 255.0
     offset = 128
 
     def kernel() -> list:
-        # 3x3 in [kh][kw] order, one input channel; scaled so the delta lands in the uint8 residual range.
-        k = [[1, 1, 1], [1, -4, 1], [1, 1, 1]]
-        return [quantize(v * 0.5, scale, offset) for row in k for v in row]
+        # A Laplacian must sum to zero, or flat areas get a DC gain and saturate (the reference run showed exactly that
+        # with +0.25 neighbours: sum +1.0). Centre -1 with eight +0.125 neighbours sums to zero and fits the encoding
+        # ([-1, +0.99]); an unscaled -4 centre would clip and turn the sharpen into a blur.
+        k = [[0.125, 0.125, 0.125], [0.125, -1.0, 0.125], [0.125, 0.125, 0.125]]
+        out = []
+        for row in k:
+            for v in row:
+                q = quantize(v, scale, offset)
+                if q < 0 or q > 255:
+                    print(f"WARNING: weight {v:+.3f} clips to {q} in the uint8 encoding")
+                out.append(q)
+        return out
 
     def build(in_ch, out_ch):
         # weights are [kh][kw][in][out] in this graph's layout (proven by the earlier models)
@@ -249,10 +261,31 @@ def preset_sharpen(layers, channels):
                             out.append(offset)  # zero weight
         return out
 
+    if layers == 0:
+        # Final convolution reads the RGBA input: output channel oc takes the Laplacian of input channel oc % 4, and the
+        # alpha channel (3) gets no weight, so the residual depends only on colour.
+        wlast = [offset] * (3 * 3 * 4 * 16)
+        k = kernel()
+        for oc in range(16):
+            ic = oc % 4
+            if ic >= 3:
+                continue
+            for tap in range(9):
+                wlast[(tap * 4 + ic) * 16 + oc] = k[tap]
+        return [0], [0], wlast, [0], [0], [0] * 16
+
     w1 = build(4, channels)
     wc = build(channels, channels)
     wlast = build(channels, 16)
     return w1, wc, wlast, [0] * channels, [0] * channels, [0] * 16
+
+
+def check_encoding(values, scale, offset, what: str) -> None:
+    """Reports weights the uint8 encoding cannot represent (the residual then differs from the intended filter)."""
+    clipped = [v for v in values if v / scale + offset < 0 or v / scale + offset > 255]
+    if clipped:
+        print(f"WARNING: {what}: {len(clipped)} weight(s) outside the encodable range "
+              f"[{-offset * scale:+.3f}, {(255 - offset) * scale:+.3f}]")
 
 
 def main() -> int:
@@ -265,20 +298,29 @@ def main() -> int:
     parser.add_argument("--width", type=int, default=1280)
     parser.add_argument("--height", type=int, default=720)
     parser.add_argument("-o", "--out", default="probes/npu_probe/model/npu_model_gen.cpp")
+    parser.add_argument("--export-fp16", metavar="FILE",
+                        help="also write the weights for the GPU fallback (half precision, [out][in][3][3] per layer) and "
+                             "a .json sidecar with the shapes; consumed by the Vulkan conv shader and by the reference")
     args = parser.parse_args()
 
+    if args.preset == "sharpen" and args.layers != 0:
+        print(f"note: the sharpen preset is single-layer (a signed filter cannot survive a ReLU); --layers {args.layers} "
+              f"is forced to 0")
+        args.layers = 0
     if args.preset == "zero":
         w1, wc, wlast, b1, bc, blast = preset_zero(args.layers, args.channels)
     else:
         w1, wc, wlast, b1, bc, blast = preset_sharpen(args.layers, args.channels)
 
     arrays = "\n".join([
-        emit_array("weights_w1", w1),
-        emit_array("weights_wc", wc),
+        "const uint8_t weights_w1[1] = {0};" if not w1 else emit_array("weights_w1", w1),
+        "const uint8_t weights_wc[1] = {0};" if not wc else emit_array("weights_wc", wc),
         emit_array("weights_last", wlast),
         emit_array("bias_w1", b1, "int32_t"),
         emit_array("bias_wc", bc, "int32_t"),
         emit_array("bias_last", blast, "int32_t"),
+        "const uint8_t weights_w1[1] = {0};  // no intermediate layers in this preset" if not w1 else emit_array("weights_w1", w1),
+        "const uint8_t weights_wc[1] = {0};" if not wc else emit_array("weights_wc", wc),
         f"const uint8_t* weights[] = {{weights_w1, weights_wc}};",
         f"const int32_t* biases[] = {{bias_w1, bias_wc}};",
         f"const uint32_t weight_bytes[] = {{sizeof(weights_w1), sizeof(weights_wc)}};",
@@ -289,6 +331,65 @@ def main() -> int:
         "uint32_t dims_b[1] = {kCh};",
         "uint32_t dims_blast[1] = {kOutCh};",
     ])
+
+    if args.export_fp16:
+        import json
+        import struct as _struct
+
+        def half(v: float) -> bytes:
+            # IEEE-754 binary16 without numpy: enough for the weights the shader uploads.
+            import math
+            f = float(v)
+            sign = 0x8000 if math.copysign(1.0, f) < 0 else 0
+            f = abs(f)
+            if f == 0.0:
+                return _struct.pack('<H', sign)
+            exp = int(math.floor(math.log2(f)))
+            mant = f / (2.0 ** exp) - 1.0
+            e = exp + 15
+            if e <= 0:
+                return _struct.pack('<H', sign)
+            if e >= 31:
+                return _struct.pack('<H', sign | 0x7C00)
+            return _struct.pack('<H', sign | (e << 10) | int(round(mant * 1024)))
+
+        layers = []
+        for name, values in (("conv0", w1), ("conv1", wc), ("conv_last", wlast)):
+            pass
+        blobs = []
+        meta = {"layers": [], "act_scale": 1.0 / 255.0, "weight_scale": 2.0 / 255.0, "weight_offset": 128,
+                "out_offset": 128, "width": args.width, "height": args.height}
+        # The generated source stores quantised uint8; the shader wants the real values in half.
+        def to_real(q):
+            return (q - 128) * (2.0 / 255.0)
+
+        def transpose_to_ocic(values, in_ch, out_ch):
+            """[kh][kw][in][out] (the C++ layout) -> [out][in][kh][kw] (the shader/reference layout)."""
+            out = []
+            for oc in range(out_ch):
+                for ic in range(in_ch):
+                    for kh in range(3):
+                        for kw in range(3):
+                            out.append(values[((kh * 3 + kw) * in_ch + ic) * out_ch + oc])
+            return out
+
+        # The final convolution reads the input directly in the single-layer preset, so its input width is 4 there.
+        last_in = 4 if args.layers == 0 else args.channels
+        for name, values, out_ch, in_ch in (("conv0", w1, args.channels, 4),
+                                            ("conv1", wc, args.channels, args.channels),
+                                            ("conv_last", wlast, 16, last_in)):
+            if len(values) != out_ch * in_ch * 9:
+                continue  # a layer this preset does not use (single-layer sharpen)
+            blob = b"".join(half(to_real(v)) for v in transpose_to_ocic(values, in_ch, out_ch))
+            blobs.append(blob)
+            meta["layers"].append({"name": name, "out_channels": out_ch, "in_channels": in_ch, "kh": 3, "kw": 3,
+                                   "bytes": len(blob)})
+        with open(args.export_fp16, "wb") as f:
+            for blob in blobs:
+                f.write(blob)
+        with open(args.export_fp16 + ".json", "w", encoding="utf-8") as f:
+            json.dump(meta, f, indent=2)
+        print(f"wrote {args.export_fp16} (half weights, {sum(len(b) for b in blobs)} bytes) and its .json")
 
     text = HEADER.format(preset=args.preset, layers=args.layers, channels=args.channels, width=args.width,
                          height=args.height, arrays=arrays)
