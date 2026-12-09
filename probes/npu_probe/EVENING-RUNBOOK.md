@@ -121,6 +121,19 @@ The first command says whether `VK_QCOM_image_processing`, `VK_QCOM_tile_memory_
 implementing. The second answers whether Qualcomm's official neural SR/FG is usable despite the README's
 "Snapdragon 8 Elite Gen 6 and higher".
 
+## 4. The console preset (the 30 fps floor)
+
+`cyport_console` = `1` (or `30`) turns on the governor's frame-time floor: the cheapest upscaler starts, the governor
+downgrades when a window is slow *or* stutters (more than 5% of frames over 50 ms), and gives quality back only after
+12 s of a cool device with a comfortable frame time. `60` tightens the thresholds to 18/14 ms.
+
+```bash
+adb shell "printf '30' > /storage/emulated/0/Download/games/cyport_console"
+```
+
+The state machine is verified without the phone: `probes/gov_test/run.sh` runs eight scenarios against the real
+governor source on the host (one second, no device, no Vulkan).
+
 ## What is already proven (do not re-test)
 
 - Vulkan <-> AHardwareBuffer <-> QNN bridge: `BRIDGE_OK` (probe, shell domain).
