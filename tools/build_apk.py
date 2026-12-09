@@ -434,6 +434,10 @@ def main() -> int:
     parser.add_argument("--ludashi-package", default="com.ludashi.benchmark",
                         help="Package name of the second variant (default: com.ludashi.benchmark)")
     parser.add_argument("--clean", action="store_true", help="Drop the object cache: recompile every source")
+    parser.add_argument("--syntax-only", nargs="*", metavar="SRC", default=None,
+                        help="Compile the runtime sources with -fsyntax-only (all, or just the given files) and exit: the "
+                             "same flags as the real build, no link, no APK. Seconds instead of minutes, which is what a "
+                             "typo fix needs")
     parser.add_argument("--npu-sdk", type=Path, metavar="DIR", default=None,
                         help="QAIRT SDK directory (include/, lib/, model/): compiles the NPU upscaler with the SDK "
                              "headers, ships libQnnHtp*/libQnnSystem and builds the model library (libqnn_anime.so). "
@@ -491,6 +495,33 @@ def main() -> int:
         f"-I{ROOT / 'runtime'}",
         *([f"-I{NPU_SDK / 'include'}"] if NPU_SDK is not None else []),
     ]
+    if args.syntax_only is not None:
+        # Fast check: exactly the flags of the real build, no objects, no link, no APK. This is what a one-line fix
+        # should cost - the retro measured 61 full builds, 22 of them failing on compile errors found only after
+        # minutes.
+        selected = [Path(p).resolve() for p in args.syntax_only] if args.syntax_only else cmake_sources("cyport")
+        missing = [p for p in selected if not p.is_file()]
+        if missing:
+            for p in missing:
+                print(f"not a file: {p}")
+            return 2
+        failures = 0
+        t0 = time.monotonic()
+
+        def check(src: Path) -> tuple:
+            cmd = [str(CLANGXX), TARGET, *common_flags, "-fsyntax-only", str(src)]
+            res = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
+            return src, res
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, (os.cpu_count() or 4) - 1)) as pool:
+            for src, res in pool.map(check, selected):
+                if res.returncode != 0:
+                    failures += 1
+                    print(f"\n== {src.relative_to(ROOT)} ==")
+                    print((res.stdout + res.stderr).strip())
+        print(f">> syntax check: {len(selected) - failures} of {len(selected)} clean in {time.monotonic() - t0:.1f} s")
+        return 0 if failures == 0 else 1
+
     so_out = WORK / "lib" / "arm64-v8a" / "libcyport.so"
     objs = compile_units(
         cmake_sources("cyport"),
