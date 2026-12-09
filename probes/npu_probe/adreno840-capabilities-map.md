@@ -85,3 +85,25 @@ performance path on this device.
 The next lever for the console experience is ANF frame generation: the driver accepts the FG technique on this phone
 (CreateTechnique and DispatchTechnique both succeed), and frame generation does not compete with whichever upscaler
 runs.
+
+## 2026-12-09 (device): Adreno Neural Fusion is closed - the blocker is the driver, not the integration
+
+What was built and measured:
+
+- libanf.so is packaged next to the runtime's libraries (build flag --anf-sdk, binary not committed) and the public
+  BSD headers are vendored; `anf_fg.*` loads the library from its own directory and creates the ANF instance;
+- on the phone the library loads and prints `Adreno Neural Fusion 0.43.0`, but `CreateInstance` returns ERROR;
+- the reason is in the port's own log: `driver=turnip` - the game runs on Mesa's Turnip Vulkan driver, and ANF is part
+  of Qualcomm's Adreno driver. The standalone probe worked because it ran outside the game, on the system driver.
+
+The only way to make ANF run is the launcher's DRIVER setting switched to the stock Adreno driver. That driver is very
+raw on this phone (visible artefacts in the game), so the trade - better frames from ANF against a broken picture - is
+not worth it. ANF stays behind the cyport_anf marker as a record, off by default and not shipped unless asked.
+
+## The frame-generation lever that does work on Turnip
+
+The port already implements the game's own MetalFX frame generation: enable it in the game
+(Graphics -> Frame Generation -> MetalFX) and pick the engine in the launcher (GRAPHICS -> Game frame generation:
+METALFX uses the game's motion vectors and depth when the MetalFX upscaler is on, CAMERA uses camera motion only,
+LSFG needs a Lossless.dll). That is the same 30 -> 60 result ANF would have given, on the driver the game actually
+runs well on, and it is the recommended next measurement.
