@@ -109,6 +109,18 @@ tools/npu_ab.py --serial 192.168.2.233:5555 --arms taau,npu --seconds 30 --round
 It rewrites the marker, waits out the settle time (the upscaler history restarts), then parses the runtime's own
 10-second frame-pacing windows from logcat and prints fps average/min/max and GPU busy per arm.
 
+## 3c. The 2026 stack: what this phone actually exposes (two probes, ~2 minutes)
+
+```bash
+adb logcat -d | grep "Device extensions"        # the driver's whole extension list, logged by the port
+tools/anf_probe.sh 192.168.2.233:5555           # Adreno Neural Fusion: neural SR + frame generation, verdict per technique
+```
+
+The first command says whether `VK_QCOM_image_processing`, `VK_QCOM_tile_memory_heap`, `VK_ARM_data_graph` and
+`VK_QCOM_data_graph_model` exist on this HyperOS build - that decides which of the surveyed technologies is worth
+implementing. The second answers whether Qualcomm's official neural SR/FG is usable despite the README's
+"Snapdragon 8 Elite Gen 6 and higher".
+
 ## What is already proven (do not re-test)
 
 - Vulkan <-> AHardwareBuffer <-> QNN bridge: `BRIDGE_OK` (probe, shell domain).
