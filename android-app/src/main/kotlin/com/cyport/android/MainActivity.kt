@@ -8,6 +8,7 @@ import android.content.Intent
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.util.Log
 import android.os.Environment
 import android.provider.DocumentsContract
 import android.provider.OpenableColumns
@@ -143,7 +144,58 @@ class MainActivity : Activity() {
 
     private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
     private fun prefs() = getSharedPreferences(LogStorage.PREFS_NAME, MODE_PRIVATE)
-    private fun dataDir(): File = File(filesDir, "cp2077_data")
+    /**
+     * The game's data folder: saves, settings and caches all live under it (the game's macOS "home" is mapped into
+     * <data>/home). By default that is the app's private storage, which means a different package - the test build
+     * com.cyport.android.test against the main com.cyport.android - starts with no saves.
+     *
+     * With the marker file "cyport_shared_data" in the folder that holds the game folder, the data lives on shared
+     * storage instead (<games>/cyport_data), and the private folder is copied there once. Both packages then read the
+     * same saves, and an uninstall no longer takes them with it.
+     */
+    private fun dataDir(): File {
+        val privateDir = File(filesDir, "cp2077_data")
+        val gamesDir = File(LogStorage.gameRoot(this)).parentFile
+        val marker = gamesDir?.let { File(it, "cyport_shared_data") }
+        if (marker?.isFile != true || gamesDir == null || !Environment.isExternalStorageManager()) {
+            return privateDir
+        }
+        val shared = File(gamesDir, "cyport_data")
+        val migrated = File(shared, ".migrated")
+        if (!migrated.isFile) {
+            // One-time migration: saves and settings first (the home folder), then the config the patch step serves.
+            // Shader caches are left behind on purpose - they are large and rebuilt on demand.
+            val copied = copyTree(File(privateDir, "home"), File(shared, "home")) &&
+                copyTree(File(privateDir, "config_overrides"), File(shared, "config_overrides"))
+            if (copied) {
+                migrated.parentFile?.mkdirs()
+                migrated.writeText("from " + privateDir.absolutePath + "\n")
+                Log.i("CyPort", "data folder: migrated to " + shared.absolutePath)
+            } else {
+                Log.w("CyPort", "data folder: shared folder unavailable, staying on the private one")
+                return privateDir
+            }
+        }
+        return shared
+    }
+
+    /** Recursive copy; a missing source counts as success (nothing to copy). */
+    private fun copyTree(src: File, dst: File): Boolean {
+        if (!src.exists()) return true
+        if (src.isDirectory) {
+            if (!dst.exists() && !dst.mkdirs()) return false
+            src.listFiles()?.forEach { child -> if (!copyTree(child, File(dst, child.name))) return false }
+            return true
+        }
+        return try {
+            dst.parentFile?.mkdirs()
+            src.copyTo(dst, overwrite = true)
+            true
+        } catch (e: java.io.IOException) {
+            Log.w("CyPort", "data folder: copy failed " + src + " -> " + dst, e)
+            false
+        }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
