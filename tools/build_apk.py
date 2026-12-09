@@ -397,6 +397,16 @@ def package_npu_sdk(version_name: str) -> None:
     ])
     print(f">> built {out.name} (stub weights, zero residual)")
 
+    # AOT graph: a pre-compiled context binary needs only the execution process domain on the device, which is the path
+    # an untrusted app can take. Built once with qnn-context-binary-generator; shipped next to the libraries and read
+    # by the module as <nativeLibraryDir>/anime.bin.
+    context_bin = model_src / "anime.bin"
+    if context_bin.exists():
+        shutil.copy2(context_bin, lib_dir / "anime.bin")
+        print(f">> shipped anime.bin ({context_bin.stat().st_size} bytes)")
+    else:
+        print(">> no model/anime.bin: the module will compose the graph on the device instead")
+
 
 def main() -> int:
     sys.stdout.reconfigure(line_buffering=True)  # keep our lines in order with the tools' own output

@@ -61,6 +61,7 @@ struct State {
     std::atomic<bool> armed{false};
     std::atomic<uint32_t> frames{0};
     std::atomic<uint32_t> failures{0};
+    bool from_binary = false;  // the graph came from an AOT context binary: tensor shapes are filled at create_ring
     std::string reason;  // why the upscaler is not armed, or the last failure
 };
 
@@ -230,12 +231,12 @@ bool build_graph() {
         CYP_LOGW(kTag, "backendCreate rc=0x%llx", static_cast<unsigned long long>(rc_backend));
         return false;
     }
-    // The architecture config is what the probes validated against (SOC-by-number made graph validation fail with
-    // rc=4 inside the app while the same model compiled fine through the generator).
+    // Signed process domain: on this firmware the cDSP refuses the unsigned PD to an untrusted app (its skel load fails
+    // with QNN_COMMON_ERROR_LOADING_BINARIES), and SELinux blocks the /vendor/dsp paths the unsigned path probes.
     QnnHtpDevice_CustomConfig_t htp_cfg = {};
-    htp_cfg.option = QNN_HTP_DEVICE_CONFIG_OPTION_ARCH;
-    htp_cfg.arch.deviceId = 0;
-    htp_cfg.arch.arch = QNN_HTP_DEVICE_ARCH_V81;
+    htp_cfg.option = QNN_HTP_DEVICE_CONFIG_OPTION_SIGNEDPD;
+    htp_cfg.useSignedProcessDomain.deviceId = 0;
+    htp_cfg.useSignedProcessDomain.useSignedProcessDomain = true;
     QnnDevice_Config_t dev_cfg = QNN_DEVICE_CONFIG_INIT;
     dev_cfg.option = QNN_DEVICE_CONFIG_OPTION_CUSTOM;
     dev_cfg.customConfig = &htp_cfg;
@@ -259,6 +260,65 @@ bool build_graph() {
         CYP_LOGW(kTag, "graphCreate probe rc=0x%llx (context=%p)", static_cast<unsigned long long>(rc_gc),
                  static_cast<void*>(q.context));
         // The graph is left alone: freeing it would need the interface's graphFree, which this version does not expose.
+    }
+
+    // AOT: if a context binary ships next to the libraries, load it instead of composing a graph on the device. The
+    // pre-compiled graph needs only the execution process domain, which is the path a normal app can take.
+    std::vector<uint8_t> binary;
+    {
+        const std::string& lib_dir = state().cfg.lib_dir;
+        const std::string path = (lib_dir.empty() ? std::string() : lib_dir + "/") + "anime.bin";
+        FILE* f = std::fopen(path.c_str(), "rb");
+        if (f) {
+            std::fseek(f, 0, SEEK_END);
+            const long size = std::ftell(f);
+            std::fseek(f, 0, SEEK_SET);
+            binary.resize(static_cast<size_t>(size > 0 ? size : 0));
+            if (!binary.empty() && std::fread(binary.data(), 1, binary.size(), f) == binary.size()) {
+                CYP_LOGI(kTag, "context binary: %zu bytes", binary.size());
+            } else {
+                binary.clear();
+            }
+            std::fclose(f);
+        }
+    }
+    if (!binary.empty()) {
+        const uint64_t rc_bin = q.api.contextCreateFromBinary(q.backend, q.device, nullptr, binary.data(), binary.size(),
+                                                              &q.context, nullptr);
+        CYP_LOGW(kTag, "contextCreateFromBinary rc=0x%llx", static_cast<unsigned long long>(rc_bin));
+        if (rc_bin == 0 && q.context) {
+            const uint64_t rc_retrieve = q.api.graphRetrieve(q.context, "anime", &q.graph);
+            CYP_LOGW(kTag, "graphRetrieve rc=0x%llx", static_cast<unsigned long long>(rc_retrieve));
+            if (rc_retrieve == 0 && q.graph) {
+                // The tensors are the model's: the input is RGBA uint8, the output the 16-channel residual.
+                Qnn_Tensor_t in{};
+                in.version = QNN_TENSOR_VERSION_1;
+                in.v1.id = 0;
+                in.v1.name = "input_0";
+                in.v1.type = QNN_TENSOR_TYPE_APP_WRITE;
+                in.v1.dataFormat = QNN_TENSOR_DATA_FORMAT_FLAT_BUFFER;
+                in.v1.dataType = QNN_DATATYPE_UFIXED_POINT_8;
+                in.v1.quantizeParams.encodingDefinition = QNN_DEFINITION_UNDEFINED;
+                for (int i = 0; i < kSlots; ++i) {
+                    state().slots[i].in_tensor = in;
+                    Qnn_Tensor_t out{};
+                    out.version = QNN_TENSOR_VERSION_1;
+                    out.v1.name = "output_0";
+                    out.v1.type = QNN_TENSOR_TYPE_APP_READ;
+                    out.v1.dataFormat = QNN_TENSOR_DATA_FORMAT_FLAT_BUFFER;
+                    out.v1.dataType = QNN_DATATYPE_UFIXED_POINT_8;
+                    out.v1.quantizeParams.encodingDefinition = QNN_DEFINITION_UNDEFINED;
+                    state().slots[i].out_tensor = out;
+                }
+                CYP_LOGI(kTag, "graph retrieved from the AOT context binary");
+                state().from_binary = true;
+                return true;
+            }
+            state().reason = "graphRetrieve failed";
+        } else {
+            state().reason = "contextCreateFromBinary failed";
+        }
+        // No AOT graph: fall through to composing from the model library.
     }
 
     auto compose = reinterpret_cast<ComposeFn>(::dlsym(q.model, "QnnModel_composeGraphs"));
@@ -461,6 +521,25 @@ bool create_ring(const RingConfig& cfg) {
             CYP_LOGW(kTag, "NPU upscaler: registration failed for slot %d", i);
             destroy_ring();
             return false;
+        }
+        if (state().from_binary) {
+            // Shapes and quantisation of the compiled graph: RGBA uint8 in, 16-channel uint8 residual out, both at
+            // scale 1/255 offset 0 (the stub model's encoding).
+            static uint32_t in_dims[4], out_dims[4];
+            in_dims[0] = 1; in_dims[1] = cfg.height; in_dims[2] = cfg.width; in_dims[3] = 4;
+            out_dims[0] = 1; out_dims[1] = cfg.height; out_dims[2] = cfg.width; out_dims[3] = 16;
+            slot.in_tensor.v1.rank = 4;
+            slot.in_tensor.v1.dimensions = in_dims;
+            slot.in_tensor.v1.quantizeParams.encodingDefinition = QNN_DEFINITION_DEFINED;
+            slot.in_tensor.v1.quantizeParams.quantizationEncoding = QNN_QUANTIZATION_ENCODING_SCALE_OFFSET;
+            slot.in_tensor.v1.quantizeParams.scaleOffsetEncoding.scale = 1.0f / 255.0f;
+            slot.in_tensor.v1.quantizeParams.scaleOffsetEncoding.offset = 0;
+            slot.out_tensor.v1.rank = 4;
+            slot.out_tensor.v1.dimensions = out_dims;
+            slot.out_tensor.v1.quantizeParams.encodingDefinition = QNN_DEFINITION_DEFINED;
+            slot.out_tensor.v1.quantizeParams.quantizationEncoding = QNN_QUANTIZATION_ENCODING_SCALE_OFFSET;
+            slot.out_tensor.v1.quantizeParams.scaleOffsetEncoding.scale = 1.0f / 255.0f;
+            slot.out_tensor.v1.quantizeParams.scaleOffsetEncoding.offset = 0;
         }
         slot.in_tensor.v1.memType = QNN_TENSORMEMTYPE_MEMHANDLE;
         slot.in_tensor.v1.memHandle = slot.in_mem;
