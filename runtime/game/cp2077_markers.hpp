@@ -37,6 +37,10 @@ struct MarkerSettings {
     // so the frame rate is held first and quality is given back only when there is room. The value picks the floor:
     // "1"/"30" -> 30 fps, "60" -> 60 fps.
     bool console_mode = false;
+
+    // cyport_anf: Adreno Neural Fusion frame generation (libanf.so). Opt-in: it is new, and the game must be unaffected
+    // when the library is absent.
+    bool anf_fg = false;
     int console_fps = 30;
     // cyport_upscaler: "npu" selects the Hexagon upscaler for this run (the launcher entry is not built yet).
     bool upscaler_npu = false;

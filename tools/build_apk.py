@@ -360,6 +360,15 @@ def install_variants(variants: list[tuple[str, str, str | None, Path]], base_pac
         run([ADB, "-s", serial, "shell", "am", "start", "-n", f"{tags[target]}/{base_package}.MainActivity"])
 
 
+def package_anf_sdk(sdk: Path, lib_dir: Path) -> None:
+    """Copies libanf.so next to the runtime's own libraries: ANF loads it from there by name."""
+    anf_lib = sdk / "lib" / "arm64-v8a" / "libanf.so"
+    if not anf_lib.is_file():
+        raise SystemExit(f"--anf-sdk: {anf_lib} not found")
+    shutil.copy2(anf_lib, lib_dir / "libanf.so")
+    print(f">> shipped libanf.so ({anf_lib.stat().st_size >> 20} MiB, neural frame generation)")
+
+
 def package_npu_sdk(version_name: str) -> None:
     """Copies the QAIRT HTP runtime into the APK and builds libqnn_anime.so from the model sources.
 
@@ -478,6 +487,8 @@ def main() -> int:
                         help="QAIRT SDK directory (include/, lib/, model/): compiles the NPU upscaler with the SDK "
                              "headers, ships libQnnHtp*/libQnnSystem and builds the model library (libqnn_anime.so). "
                              "Without it the NPU module is a stub and the APK is exactly as before")
+    parser.add_argument("--anf-sdk", metavar="DIR", type=Path, default=None,
+                        help="Adreno Neural Fusion SDK checkout: ships libanf.so (neural frame generation)")
     parser.add_argument("--validation-layer", type=Path, metavar="SO",
                         help="DEBUG builds only: put this arm64 libVkLayer_khronos_validation.so (Khronos "
                              "Vulkan-ValidationLayers Android release, Apache-2.0) into the APK; the marker file "
@@ -560,6 +571,9 @@ def main() -> int:
                     print((res.stdout + res.stderr).strip())
         print(f">> syntax check: {len(selected) - failures} of {len(selected)} clean in {time.monotonic() - t0:.1f} s")
         return 0 if failures == 0 else 1
+
+    if args.anf_sdk is not None:
+        package_anf_sdk(args.anf_sdk, WORK / "lib" / "arm64-v8a")
 
     so_out = WORK / "lib" / "arm64-v8a" / "libcyport.so"
     objs = compile_units(

@@ -97,6 +97,10 @@ MarkerSettings read_marker_settings(const std::string& game_root, const std::str
                  m.upscaler_npu ? "NPU (Hexagon)" : "unchanged");
     }
     // The thermal governor without the launcher, for an A/B run from adb: the file holds 1 (on) or 0 (off).
+    if (const std::string p = marker("cyport_anf"); file_exists(p)) {
+        m.anf_fg = true;
+        CYP_LOGW(kTag, "%s: Adreno Neural Fusion frame generation requested", p.c_str());
+    }
     if (const std::string p = marker("cyport_console"); file_exists(p)) {
         const auto words = read_words(p, 16);
         m.console_mode = true;

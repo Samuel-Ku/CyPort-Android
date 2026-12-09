@@ -49,6 +49,7 @@
 #include "../frameworks/frameworks_ext.hpp"
 #include "../graphics/metal/metal_api.hpp"
 #include "../graphics/metal/metal_rt_guard.hpp"
+#include "../graphics/metal/anf_fg.hpp"
 #include "../graphics/metal/gpu_upscale.hpp"
 #include "../graphics/metal/metal_shaders.hpp"
 #include "../graphics/framegen/lsfg_host.hpp"
@@ -2394,6 +2395,8 @@ int run_cp2077(const RunnerConfig& cfg) {
     gfx::npu::configure_with_pd(markers.upscaler_npu, markers.npu_pd);
     // The Adreno fallback for the same network: enabled by the same marker word, "gpu" instead of "npu".
     gfx::metal::gpu_upscale::configure_from_environment(markers.upscaler_gpu);
+    // Adreno Neural Fusion frame generation: opt-in, optional, one line in the log either way.
+    gfx::metal::anf_fg::configure(markers.anf_fg);
     if (markers.upscaler_npu) {
         // The launcher has no entry for the third implementation yet: a marker selects it for this run.
         gfx::metal::set_mtlfx_upscaler(2);
