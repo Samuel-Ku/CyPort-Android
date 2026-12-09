@@ -161,22 +161,32 @@ class MainActivity : Activity() {
             return privateDir
         }
         val shared = File(gamesDir, "cyport_data")
-        val migrated = File(shared, ".migrated")
-        if (!migrated.isFile) {
-            // One-time migration: saves and settings first (the home folder), then the config the patch step serves.
-            // Shader caches are left behind on purpose - they are large and rebuilt on demand.
-            val copied = copyTree(File(privateDir, "home"), File(shared, "home")) &&
-                copyTree(File(privateDir, "config_overrides"), File(shared, "config_overrides"))
-            if (copied) {
-                migrated.parentFile?.mkdirs()
-                migrated.writeText("from " + privateDir.absolutePath + "\n")
-                Log.i("CyPort", "data folder: migrated to " + shared.absolutePath)
-            } else {
-                Log.w("CyPort", "data folder: shared folder unavailable, staying on the private one")
-                return privateDir
-            }
-        }
+        // Merge this package's own data into the shared folder on every start, adding only what the shared folder does
+        // not have yet: the two packages may each hold saves, and neither may overwrite the other's. Files already in
+        // the shared folder win (they are the newer, played data), so a package that sat unused cannot roll them back.
+        copyMissing(File(privateDir, "home"), File(shared, "home"))
+        copyMissing(File(privateDir, "config_overrides"), File(shared, "config_overrides"))
         return shared
+    }
+
+    /**
+     * Copies files that the destination does not have yet; a destination file is never replaced. Shader caches are not
+     * merged on purpose - they are large and rebuilt on demand.
+     */
+    private fun copyMissing(src: File, dst: File) {
+        if (!src.exists()) return
+        if (src.isDirectory) {
+            if (!dst.exists() && !dst.mkdirs()) return
+            src.listFiles()?.forEach { child -> copyMissing(child, File(dst, child.name)) }
+            return
+        }
+        if (dst.exists()) return
+        try {
+            dst.parentFile?.mkdirs()
+            src.copyTo(dst, overwrite = false)
+        } catch (e: java.io.IOException) {
+            Log.w("CyPort", "data folder: copy failed " + src + " -> " + dst, e)
+        }
     }
 
     /** Recursive copy; a missing source counts as success (nothing to copy). */
