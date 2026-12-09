@@ -148,9 +148,36 @@ bool make_buffer(VkDevice device, VkPhysicalDevice physical, VkDeviceSize size, 
     return true;
 }
 
-// weights.bin plus its .json sidecar (tools/npu_weights.py --export-fp16). Only the per-layer shapes are needed, so the
-// JSON is scanned for the "out_channels"/"in_channels" pairs in file order instead of pulling in a JSON dependency.
+// Weights for the GPU path: embedded by the build (tools/npu_weights.py --emit-inc) because the Android installer
+// extracts only .so files from lib/<abi>/ - a weights.bin placed there never reaches the device. The file path is kept as
+// a developer convenience for probe runs.
+#if __has_include("gpu_weights.inc")
+#include "gpu_weights.inc"
+#define CYPORT_GPU_WEIGHTS_EMBEDDED 1
+#else
+#define CYPORT_GPU_WEIGHTS_EMBEDDED 0
+#endif
+
 bool load_weights(State& s) {
+#if CYPORT_GPU_WEIGHTS_EMBEDDED
+    s.weights.assign(kGpuWeightsBytes, kGpuWeightsBytes + kGpuWeightsBytesCount);
+    s.layers.clear();
+    for (unsigned i = 0; i < kGpuLayerCount; ++i) {
+        Layer layer;
+        layer.out_channels = kGpuLayerDescs[i].out_channels;
+        layer.in_channels = kGpuLayerDescs[i].in_channels;
+        layer.bytes = kGpuLayerDescs[i].bytes;
+        layer.relu = i + 1 != kGpuLayerCount;
+        s.layers.push_back(layer);
+    }
+    size_t offset = 0;
+    for (auto& layer : s.layers) {
+        layer.offset_bytes = offset;
+        offset += layer.bytes;
+    }
+    CYP_LOGI(kTag, "weights: %zu bytes embedded, %zu layer(s)", s.weights.size(), s.layers.size());
+    return true;
+#else
     const std::string dir = s.cfg.lib_dir.empty() ? std::string() : s.cfg.lib_dir + "/";
     std::ifstream bin(dir + "weights.bin", std::ios::binary);
     if (!bin) {
@@ -206,6 +233,7 @@ bool load_weights(State& s) {
     }
     CYP_LOGI(kTag, "weights: %zu bytes, %zu layer(s)", s.weights.size(), s.layers.size());
     return true;
+#endif
 }
 
 bool create_pipeline(State& s, const uint32_t* spv, size_t spv_bytes, uint32_t push_size, int buffers, int sampled,

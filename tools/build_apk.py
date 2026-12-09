@@ -304,6 +304,12 @@ def package_apk(tag: str, package: str, label: str | None, out_apk: Path, base_p
             zf.write(dex_file, dex_file.name)
         for lib in native_libs:
             zf.write(lib, f"lib/arm64-v8a/{lib.name}")
+        # Data files the runtime reads from its native library directory (weights.bin, anime.bin): same path, so the
+        # installer puts them next to the .so files.
+        if native_libs:
+            for data in sorted(native_libs[0].parent.iterdir()):
+                if data.is_file() and data.suffix != ".so":
+                    zf.write(data, f"lib/arm64-v8a/{data.name}")
     run([ZIPALIGN, "-f", "4", str(unaligned_apk), str(aligned_apk)])
     run([
         APKSIGNER,
@@ -523,6 +529,9 @@ def main() -> int:
         # headers that use one (checked 2026-11-28, docs/optimization-audit-7.md, 4.2).
         "-DNDEBUG",
         f"-I{ROOT / 'runtime'}",
+        # The GPU upscaler embeds its weights from a generated include (the APK cannot carry data files next to the
+        # native libraries: the installer extracts only .so).
+        f"-I{ROOT / 'probes' / 'npu_probe' / 'model'}",
         *([f"-I{NPU_SDK / 'include'}"] if NPU_SDK is not None else []),
     ]
     if args.syntax_only is not None:
