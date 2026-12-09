@@ -374,6 +374,17 @@ def package_npu_sdk(version_name: str) -> None:
     # The generated model (tools/npu_weights.py) carries its weights as arrays; the older one is built with zero weights
     # for the first-frame check. Prefer the generated one when it exists.
     generated = ROOT / "probes" / "npu_probe" / "model" / "npu_model_gen.cpp"
+    if generated.exists():
+        # The file is generated, so a change to the generator can leave it stale - and a stale file fails in confusing
+        # ways (the retro hit a redefinition error from an old generation). Regenerate it here, the same way the GPU
+        # path's weights.bin is generated below, so the model library and the weights cannot disagree.
+        r = subprocess.run([sys.executable, str(ROOT / "tools" / "npu_weights.py"), "--preset", "sharpen", "-o",
+                            str(generated)], capture_output=True, text=True)
+        if r.returncode != 0:
+            print(">> regenerating npu_model_gen.cpp failed:")
+            print(r.stdout + r.stderr)
+            raise SystemExit(1)
+        print(f">> regenerated {generated.name} from tools/npu_weights.py")
     zero_residual = not generated.exists()
     sources = [generated if generated.exists() else ROOT / "probes" / "npu_probe" / "model" / "npu_model_anime.cpp"]
     for name in ("QnnModel.cpp", "QnnWrapperUtils.cpp", "linux/QnnModelPal.cpp"):
@@ -449,6 +460,10 @@ def main() -> int:
     parser.add_argument("--ludashi-package", default="com.ludashi.benchmark",
                         help="Package name of the second variant (default: com.ludashi.benchmark)")
     parser.add_argument("--clean", action="store_true", help="Drop the object cache: recompile every source")
+    parser.add_argument("--link-only", action="store_true",
+                        help="Compile what changed and link libcyport.so, then stop before the APK packaging (gradle, "
+                             "dex, aapt2). Catches undefined symbols and cross-unit problems in seconds - the class of "
+                             "failure --syntax-only cannot see")
     parser.add_argument("--syntax-only", nargs="*", metavar="SRC", default=None,
                         help="Compile the runtime sources with -fsyntax-only (all, or just the given files) and exit: the "
                              "same flags as the real build, no link, no APK. Seconds instead of minutes, which is what a "
@@ -565,6 +580,10 @@ def main() -> int:
         version_name,
         so_out,
     )
+
+    if args.link_only:
+        print(f">> link-only: libcyport.so linked at {so_out} ({so_out.stat().st_size} bytes); stopping before packaging")
+        return 0
 
     # 1b. libcyp_vkhook.so: custom Vulkan driver hook (vk_driver_hook.cpp). Linked -z global so that
     # the private libvulkan copy binds android_load_sphal_library / android_dlopen_ext to it; no libc++.
