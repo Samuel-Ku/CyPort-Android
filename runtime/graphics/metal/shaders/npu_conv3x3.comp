@@ -1,0 +1,58 @@
+// FP16 3x3 convolution for the GPU upscaler fallback (Adreno 840, Vulkan compute).
+//
+// The building block of the "no NPU" path: the same compact CNN the HTP graph runs (conv 3x3 + ReLU, 16 channels),
+// executed as a chain of compute dispatches on the Adreno in half precision. No DMA-BUF handoff, no SYNC_FD fence and
+// no one-frame lag - it runs in the same command buffer as the frame that feeds it.
+//
+// Data layout, chosen so one dispatch is one layer and nothing round-trips to LPDDR5X unnecessarily:
+//   input    storage buffer, half, [y][x][in_channels]
+//   weights  storage buffer, half, [out][in][3][3]
+//   output   storage buffer, half, [y][x][out_channels]
+// The caller ping-pongs two buffers between layers; at 16 channels and 720p a layer is 14 MB, so the driver's cache
+// still holds a good part of it, and the final layer writes the 16-channel residual the composite pass reads.
+//
+// Push constants: in/out channels, width/height, and whether this layer applies ReLU (the last one does not: its output
+// is the residual, which is signed around the zero point).
+
+#version 450
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer InputBuf { float16_t in_data[]; };
+layout(std430, binding = 1) readonly buffer WeightBuf { float16_t weights[]; };
+layout(std430, binding = 2) writeonly buffer OutputBuf { float16_t out_data[]; };
+
+layout(push_constant) uniform Push {
+    int in_channels;
+    int out_channels;
+    int width;
+    int height;
+    int has_relu;
+} pc;
+
+float16_t load_in(int x, int y, int c) {
+    if (x < 0 || y < 0 || x >= pc.width || y >= pc.height) return float16_t(0.0);
+    return in_data[(y * pc.width + x) * pc.in_channels + c];
+}
+
+void main() {
+    const ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+    if (px.x >= pc.width || px.y >= pc.height) return;
+
+    // One invocation computes every output channel of one pixel: for 16 channels the weights (16*16*9 halves = 4.6 KB)
+    // stay in the L1/constant path instead of being reloaded per channel group.
+    for (int oc = 0; oc < pc.out_channels; ++oc) {
+        float16_t acc = float16_t(0.0);
+        for (int ic = 0; ic < pc.in_channels; ++ic) {
+            for (int ky = 0; ky < 3; ++ky) {
+                for (int kx = 0; kx < 3; ++kx) {
+                    const int w_index = ((oc * pc.in_channels + ic) * 3 + ky) * 3 + kx;
+                    acc += load_in(px.x + kx - 1, px.y + ky - 1, ic) * weights[w_index];
+                }
+            }
+        }
+        if (pc.has_relu != 0) acc = max(acc, float16_t(0.0));
+        out_data[(px.y * pc.width + px.x) * pc.out_channels + oc] = acc;
+    }
+}
