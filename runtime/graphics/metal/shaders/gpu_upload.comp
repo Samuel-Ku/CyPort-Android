@@ -1,0 +1,29 @@
+// Frame image -> half-precision storage buffer, the first step of the GPU upscaler path.
+//
+// The convolution reads activations from storage buffers (one dispatch per layer, no channel packing games), while the
+// renderer produces an RGBA image. This pass bridges the two: it copies the frame into [y][x][4] half values, with the
+// alpha channel forced to 1 because the model treats the fourth input channel as "no data".
+
+#version 450
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(binding = 0) uniform sampler2D u_color;
+layout(std430, binding = 1) writeonly buffer OutBuf { float16_t out_data[]; };
+
+layout(push_constant) uniform Push {
+    int width;
+    int height;
+} pc;
+
+void main() {
+    const ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+    if (px.x >= pc.width || px.y >= pc.height) return;
+    const vec4 c = texelFetch(u_color, px, 0);
+    const int base = (px.y * pc.width + px.x) * 4;
+    out_data[base + 0] = float16_t(c.r);
+    out_data[base + 1] = float16_t(c.g);
+    out_data[base + 2] = float16_t(c.b);
+    out_data[base + 3] = float16_t(1.0);
+}

@@ -1,0 +1,40 @@
+// The GPU upscaler's last step: 16 half channels per pixel -> the residual image the composite pass reads.
+//
+// The layout must match npu_composite.comp exactly (it was written for the Hexagon path): the residual image is
+// (2*width) x (2*height) RGBA, each 2x2 block holding the four sub-pixels of one source pixel, with the zero residual at
+// 128/255. Channels 0..3 are sub-pixel 0, 4..7 sub-pixel 1, 8..11 sub-pixel 2, 12..15 sub-pixel 3.
+
+#version 450
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer InBuf { float16_t in_data[]; };
+layout(binding = 1, rgba16f) uniform writeonly image2D u_residual;
+
+layout(push_constant) uniform Push {
+    int width;   // source width
+    int height;  // source height
+    float scale; // residual amplitude (1.0 = the model's own output)
+} pc;
+
+void main() {
+    const ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+    if (px.x >= pc.width || px.y >= pc.height) return;
+
+    const int base = (px.y * pc.width + px.x) * 16;
+    float16_t channels[16];
+    for (int i = 0; i < 16; ++i) channels[i] = in_data[base + i];
+
+    // One invocation writes the 2x2 block: four texels, three colour channels each. The destination is the linear
+    // index the composite pass computes ((in_px.y * w + in_px.x) * 4 + sub), not the block position, so this must stay
+    // in sync with npu_composite.comp.
+    const int out_w = pc.width * 2;
+    const vec4 zero = vec4(128.0 / 255.0, 128.0 / 255.0, 128.0 / 255.0, 1.0);
+    for (int sub = 0; sub < 4; ++sub) {
+        const int linear = (px.y * pc.width + px.x) * 4 + sub;
+        const ivec2 dst = ivec2(linear % out_w, linear / out_w);
+        vec4 rgb = vec4(float(channels[sub * 4 + 0]), float(channels[sub * 4 + 1]), float(channels[sub * 4 + 2]), 0.0);
+        imageStore(u_residual, dst, rgb * pc.scale + zero);
+    }
+}

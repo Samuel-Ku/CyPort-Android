@@ -34,6 +34,7 @@ struct MarkerSettings {
     bool thermal_gov_test = false;
     // cyport_upscaler: "npu" selects the Hexagon upscaler for this run (the launcher entry is not built yet).
     bool upscaler_npu = false;
+    bool upscaler_gpu = false;  // the Adreno fp16 implementation (gpu_upscale.*): the no-NPU fallback
     // The DSP process-domain variant for the NPU trial: 0 unsigned (app skel), 1 signed, 2 system skel.
     int npu_pd = 0;
     bool gbuffer_null_fs = false;  // cyport_gbuffer_null_fs: G-buffer fragment shaders replaced (measurement)

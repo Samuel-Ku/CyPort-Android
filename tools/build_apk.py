@@ -14,6 +14,7 @@ import hashlib
 import os
 import re
 import shutil
+import sys
 import subprocess
 import sys
 import time
@@ -404,6 +405,20 @@ def package_npu_sdk(version_name: str) -> None:
     # AOT graph: a pre-compiled context binary needs only the execution process domain on the device, which is the path
     # an untrusted app can take. Built once with qnn-context-binary-generator; shipped next to the libraries and read
     # by the module as <nativeLibraryDir>/anime.bin.
+    # The GPU fallback reads the same weights from <nativeLibraryDir>/weights.bin (tools/npu_weights.py --export-fp16).
+    # Regenerated here so the APK never carries weights that disagree with the model source.
+    weights_bin = model_src / "weights.bin"
+    if sources[0].exists():
+        r = subprocess.run([sys.executable, str(ROOT / "tools" / "npu_weights.py"), "--preset", "sharpen",
+                            "--export-fp16", str(weights_bin), "-o", "/tmp/npu_model_weights_check.cpp"],
+                           capture_output=True, text=True)
+        if r.returncode == 0 and weights_bin.exists():
+            shutil.copy2(weights_bin, lib_dir / "weights.bin")
+            shutil.copy2(model_src / "weights.bin.json", lib_dir / "weights.bin.json")
+            print(f">> shipped weights.bin for the GPU path ({weights_bin.stat().st_size} bytes)")
+        else:
+            print(">> weights.bin not generated: the GPU path will report 'no weights.bin next to the libraries'")
+
     context_bin = model_src / "anime.bin"
     if context_bin.exists():
         shutil.copy2(context_bin, lib_dir / "anime.bin")

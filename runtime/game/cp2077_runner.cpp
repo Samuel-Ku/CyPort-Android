@@ -49,6 +49,7 @@
 #include "../frameworks/frameworks_ext.hpp"
 #include "../graphics/metal/metal_api.hpp"
 #include "../graphics/metal/metal_rt_guard.hpp"
+#include "../graphics/metal/gpu_upscale.hpp"
 #include "../graphics/metal/metal_shaders.hpp"
 #include "../graphics/framegen/lsfg_host.hpp"
 #include "../graphics/npu/npu_upscaler.hpp"
@@ -1829,10 +1830,11 @@ void start_upscaler_watcher(const std::string& path, int initial) {
             if (n == 0) continue;
             int v = last;
             if (std::strstr(b, "npu")) v = 2;
+            else if (std::strstr(b, "gpu")) v = 3;
             else if (std::strstr(b, "sgsr")) v = 1;
             else if (std::strstr(b, "taau")) v = 0;
             else v = std::atoi(b);
-            if (v < 0 || v > 2 || v == last) continue;
+            if (v < 0 || v > 3 || v == last) continue;
             last = v;
             CYP_LOGW(kTag, "%s changed to %d while the game runs: upscaler switched", path.c_str(), v);
             gfx::metal::set_mtlfx_upscaler(static_cast<uint32_t>(v));
@@ -2390,6 +2392,8 @@ int run_cp2077(const RunnerConfig& cfg) {
     // NPU upscaler: feature-flagged (CYPORT_NPU_UPSCALE=1, CYPORT_NPU_FRAME=WxH) and entirely optional - it logs one
     // line and reports unavailable when the libraries or the model are missing, exactly like frame generation.
     gfx::npu::configure_with_pd(markers.upscaler_npu, markers.npu_pd);
+    // The Adreno fallback for the same network: enabled by the same marker word, "gpu" instead of "npu".
+    gfx::metal::gpu_upscale::configure_from_environment(markers.upscaler_gpu);
     if (markers.upscaler_npu) {
         // The launcher has no entry for the third implementation yet: a marker selects it for this run.
         gfx::metal::set_mtlfx_upscaler(2);

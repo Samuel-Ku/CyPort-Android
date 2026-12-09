@@ -87,12 +87,6 @@ const int32_t bias_wc[] = {
 const int32_t bias_last[] = {
     0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
 };
-const uint8_t weights_w1[] = {
-    0,
-};
-const uint8_t weights_wc[] = {
-    0,
-};
 const uint8_t* weights[] = {weights_w1, weights_wc};
 const int32_t* biases[] = {bias_w1, bias_wc};
 const uint32_t weight_bytes[] = {sizeof(weights_w1), sizeof(weights_wc)};

@@ -319,8 +319,6 @@ def main() -> int:
         emit_array("bias_w1", b1, "int32_t"),
         emit_array("bias_wc", bc, "int32_t"),
         emit_array("bias_last", blast, "int32_t"),
-        "const uint8_t weights_w1[1] = {0};  // no intermediate layers in this preset" if not w1 else emit_array("weights_w1", w1),
-        "const uint8_t weights_wc[1] = {0};" if not wc else emit_array("weights_wc", wc),
         f"const uint8_t* weights[] = {{weights_w1, weights_wc}};",
         f"const int32_t* biases[] = {{bias_w1, bias_wc}};",
         f"const uint32_t weight_bytes[] = {{sizeof(weights_w1), sizeof(weights_wc)}};",

@@ -96,8 +96,88 @@ constexpr uint32_t kImplSgsr2 = 1;
 // (shaders/npu_composite.comp). It is selectable but falls back to ours whenever the NPU ring is not ready, so choosing
 // it on a device without the model can never produce a black frame.
 constexpr uint32_t kImplNpu = 2;
-constexpr const char* kImplNames[3] = {"ours (TAAU + RCAS)", "SGSR 2", "NPU (Hexagon)"};
+// The fourth implementation is the GPU upscaler (gpu_upscale.*): the same network as the NPU path, run on the Adreno in
+// half precision inside this command buffer, writing the same residual image the composite pass already reads.
+constexpr uint32_t kImplGpu = 3;
+constexpr const char* kImplNames[4] = {"ours (TAAU + RCAS)", "SGSR 2", "NPU (Hexagon)", "GPU (Adreno fp16)"};
 std::atomic<uint32_t> g_impl{kImplOurs};
+
+// The GPU path's residual image: 2W x 2H RGBA half, storage + sampled, in GENERAL (the layout the composite pass takes
+// from either producer). Recreated when the render resolution changes.
+struct GpuResidualImage {
+    VkImage image = VK_NULL_HANDLE;
+    VkDeviceMemory memory = VK_NULL_HANDLE;
+    VkImageView view = VK_NULL_HANDLE;
+    uint32_t width = 0;
+    uint32_t height = 0;
+    bool initialized = false;
+};
+GpuResidualImage g_gpu_residual;
+
+void destroy_gpu_residual(VkDevice device) {
+    if (device == VK_NULL_HANDLE) return;
+    if (g_gpu_residual.view != VK_NULL_HANDLE) vkDestroyImageView(device, g_gpu_residual.view, nullptr);
+    if (g_gpu_residual.image != VK_NULL_HANDLE) vkDestroyImage(device, g_gpu_residual.image, nullptr);
+    if (g_gpu_residual.memory != VK_NULL_HANDLE) vkFreeMemory(device, g_gpu_residual.memory, nullptr);
+    g_gpu_residual = GpuResidualImage{};
+}
+
+bool ensure_gpu_residual(VkPhysicalDevice physical, VkDevice device, uint32_t width, uint32_t height) {
+    if (g_gpu_residual.image != VK_NULL_HANDLE && g_gpu_residual.width == width && g_gpu_residual.height == height) {
+        return true;
+    }
+    destroy_gpu_residual(device);
+    VkImageCreateInfo ci = {VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+    ci.imageType = VK_IMAGE_TYPE_2D;
+    ci.format = VK_FORMAT_R16G16B16A16_SFLOAT;
+    ci.extent = {width, height, 1};
+    ci.mipLevels = 1;
+    ci.arrayLayers = 1;
+    ci.samples = VK_SAMPLE_COUNT_1_BIT;
+    ci.tiling = VK_IMAGE_TILING_OPTIMAL;
+    ci.usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+    ci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    ci.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    if (vkCreateImage(device, &ci, nullptr, &g_gpu_residual.image) != VK_SUCCESS) return false;
+    VkMemoryRequirements req{};
+    vkGetImageMemoryRequirements(device, g_gpu_residual.image, &req);
+    VkPhysicalDeviceMemoryProperties props{};
+    vkGetPhysicalDeviceMemoryProperties(physical, &props);
+    uint32_t type = UINT32_MAX;
+    for (uint32_t i = 0; i < props.memoryTypeCount; ++i) {
+        if ((req.memoryTypeBits & (1u << i)) &&
+            (props.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)) {
+            type = i;
+            break;
+        }
+    }
+    if (type == UINT32_MAX) {
+        destroy_gpu_residual(device);
+        return false;
+    }
+    VkMemoryAllocateInfo ai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+    ai.allocationSize = req.size;
+    ai.memoryTypeIndex = type;
+    if (vkAllocateMemory(device, &ai, nullptr, &g_gpu_residual.memory) != VK_SUCCESS ||
+        vkBindImageMemory(device, g_gpu_residual.image, g_gpu_residual.memory, 0) != VK_SUCCESS) {
+        destroy_gpu_residual(device);
+        return false;
+    }
+    VkImageViewCreateInfo vi = {VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+    vi.image = g_gpu_residual.image;
+    vi.viewType = VK_IMAGE_VIEW_TYPE_2D;
+    vi.format = ci.format;
+    vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    if (vkCreateImageView(device, &vi, nullptr, &g_gpu_residual.view) != VK_SUCCESS) {
+        destroy_gpu_residual(device);
+        return false;
+    }
+    g_gpu_residual.width = width;
+    g_gpu_residual.height = height;
+    g_gpu_residual.initialized = false;  // the first frame records the UNDEFINED -> GENERAL transition
+    CYP_LOGI(kTag, "GPU upscaler residual image: %ux%u RGBA16F", width, height);
+    return true;
+}
 // What the last temporal encode did, for the in-game panel (get_mtlfx_upscale_state).
 std::atomic<int64_t> g_last_temporal_ns{0};
 std::atomic<uint32_t> g_last_impl{kImplOurs};
@@ -1049,6 +1129,67 @@ void encode(CypMTLFXScaler* s, CypMTLCommandBuffer* cb) {
                          static_cast<unsigned long long>(s->encodes));
             }
         }
+        if (impl == kImplGpu) {
+            // The Adreno path: the same network as the NPU one, but the residual is produced in this very command buffer.
+            // No handoff, no fence, no one-frame lag; the composite pass then folds it in exactly as it does for the
+            // Hexagon's residual.
+            if (direct_out && gpu_upscale::configured() &&
+                gpu_upscale::ensure(g_vk->device(), g_vk->physical_device()) &&
+                ensure_gpu_residual(g_vk->physical_device(), g_vk->device(),
+                                    static_cast<uint32_t>(s->color->width) * 2,
+                                    static_cast<uint32_t>(s->color->height) * 2) &&
+                npu_pass::ensure(g_vk->device(), s->color->vk_img.format, s->output->vk_img.format) &&
+                npu_pass::ready()) {
+                if (!g_gpu_residual.initialized) {
+                    cmd_transition_image(cb->cmd, g_gpu_residual.image, VK_IMAGE_ASPECT_COLOR_BIT, 1, 1,
+                                         VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
+                    g_gpu_residual.initialized = true;
+                }
+                // The upload pass samples the frame; the composite pass samples it too, so SHADER_READ_ONLY is the
+                // layout both want and it stays until the next encode.
+                cmd_transition_image(cb->cmd, s->color->vk_img.image, VK_IMAGE_ASPECT_COLOR_BIT, 1, 1,
+                                     VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+                gpu_upscale::Frame gf;
+                gf.color_view = s->color->array_view;
+                gf.color_image = s->color->vk_img.image;
+                gf.color_w = static_cast<uint32_t>(s->color->width);
+                gf.color_h = static_cast<uint32_t>(s->color->height);
+                gf.residual_image = g_gpu_residual.image;
+                gf.residual_view = g_gpu_residual.view;
+                gf.residual_w = g_gpu_residual.width;
+                gf.residual_h = g_gpu_residual.height;
+                gf.residual_scale = 1.0f;
+                if (gpu_upscale::record(cb->cmd, gf)) {
+                    npu_pass::Frame f;
+                    f.color_view = s->color->array_view;
+                    f.color_image = s->color->vk_img.image;
+                    f.color_w = gf.color_w;
+                    f.color_h = gf.color_h;
+                    f.output_image = s->output->vk_img.image;
+                    f.output_view = s->output->storage_view;
+                    f.output_w = out_w;
+                    f.output_h = out_h;
+                    f.residual_view = g_gpu_residual.view;
+                    f.residual_image = g_gpu_residual.image;
+                    f.residual_scale = 1.0f;
+                    if (npu_pass::record(cb->cmd, f)) {
+                        note_temporal(kImplGpu, gf.color_w, gf.color_h, out_w, out_h);
+                        static std::atomic<uint32_t> s_gpu_first{0};
+                        if (s_gpu_first.fetch_add(1, std::memory_order_relaxed) == 0) {
+                            CYP_LOGI(kTag, "MTLFX GPU composite ran (encode %llu)",
+                                     static_cast<unsigned long long>(s->encodes));
+                        }
+                        s->reset = false;
+                        return;
+                    }
+                }
+            }
+            static std::atomic<uint32_t> s_gpu_fallback{0};
+            if (s_gpu_fallback.fetch_add(1, std::memory_order_relaxed) < 8) {
+                CYP_LOGW(kTag, "MTLFX GPU chosen but the path is not ready (%s): ours runs (encode %llu)",
+                         gpu_upscale::status_text().c_str(), static_cast<unsigned long long>(s->encodes));
+            }
+        }
         if (impl == kImplSgsr2) {
             const auto frame_dim = [](float content, uint64_t tex) {
                 return static_cast<uint32_t>(std::clamp<uint64_t>(static_cast<uint64_t>(content), 1, std::max<uint64_t>(tex, 1)));
@@ -1225,7 +1366,16 @@ void encode(CypMTLFXScaler* s, CypMTLCommandBuffer* cb) {
 }  // namespace mtlfx
 
 void set_mtlfx_upscaler(uint32_t impl) {
-    if (impl > mtlfx::kImplNpu) impl = mtlfx::kImplOurs;
+    if (impl > mtlfx::kImplGpu) impl = mtlfx::kImplOurs;
+    if (impl == mtlfx::kImplGpu && !gpu_upscale::configured()) {
+        static bool s_noted = false;
+        if (!s_noted) {
+            s_noted = true;
+            CYP_LOGI(kTag, "MetalFX temporal upscaler: GPU chosen but %s; ours runs",
+                     gpu_upscale::status_text().c_str());
+        }
+        impl = mtlfx::kImplOurs;
+    }
     if (impl == mtlfx::kImplNpu && !::cyport::gfx::npu::wanted()) {
         // Transparent fallback: the NPU is asked for but the ring (model, libraries, buffers) is not ready this run.
         static bool s_noted = false;
