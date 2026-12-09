@@ -66,4 +66,22 @@ void destroy();
 // falls back to its own upscaler; it never leaves the frame in a broken state.
 bool record(VkCommandBuffer cmd, const Frame& frame);
 
+// Folds the residual into the frame at the drawable-sized output extent (shaders/gpu_composite.comp). Separate from
+// record() because the output target is not part of the upscale request: MetalFX asks for a logical out size while the
+// renderer's output image is the drawable.
+struct Composite {
+    VkImageView color_view = VK_NULL_HANDLE;
+    uint32_t color_w = 0;
+    uint32_t color_h = 0;
+    VkImageView residual_view = VK_NULL_HANDLE;
+    VkImage residual_image = VK_NULL_HANDLE;
+    VkImageView output_view = VK_NULL_HANDLE;  // a storage view of the renderer's output image
+    VkImage output_image = VK_NULL_HANDLE;
+    uint32_t output_w = 0;
+    uint32_t output_h = 0;
+    float residual_scale = 1.0f;
+    bool has_residual = true;
+};
+bool composite(VkCommandBuffer cmd, VkDevice device, const Composite& frame);
+
 }  // namespace cyport::gfx::metal::gpu_upscale

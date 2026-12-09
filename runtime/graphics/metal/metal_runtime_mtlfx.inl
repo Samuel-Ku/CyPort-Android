@@ -1134,12 +1134,9 @@ void encode(CypMTLFXScaler* s, CypMTLCommandBuffer* cb) {
             // No handoff, no fence, no one-frame lag; the composite pass then folds it in exactly as it does for the
             // Hexagon's residual.
             if (direct_out && gpu_upscale::configured() && gpu_upscale::available() &&
-                gpu_upscale::ensure(g_vk->device(), g_vk->physical_device()) &&
                 ensure_gpu_residual(g_vk->physical_device(), g_vk->device(),
                                     static_cast<uint32_t>(s->color->width) * 2,
-                                    static_cast<uint32_t>(s->color->height) * 2) &&
-                npu_pass::ensure(g_vk->device(), s->color->vk_img.format, s->output->vk_img.format) &&
-                npu_pass::ready()) {
+                                    static_cast<uint32_t>(s->color->height) * 2)) {
                 if (!g_gpu_residual.initialized) {
                     cmd_transition_image(cb->cmd, g_gpu_residual.image, VK_IMAGE_ASPECT_COLOR_BIT, 1, 1,
                                          VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
@@ -1160,19 +1157,20 @@ void encode(CypMTLFXScaler* s, CypMTLCommandBuffer* cb) {
                 gf.residual_h = g_gpu_residual.height;
                 gf.residual_scale = 1.0f;
                 if (gpu_upscale::record(cb->cmd, gf)) {
-                    npu_pass::Frame f;
-                    f.color_view = s->color->array_view;
-                    f.color_image = s->color->vk_img.image;
-                    f.color_w = gf.color_w;
-                    f.color_h = gf.color_h;
-                    f.output_image = s->output->vk_img.image;
-                    f.output_view = s->output->storage_view;
-                    f.output_w = out_w;
-                    f.output_h = out_h;
-                    f.residual_view = g_gpu_residual.view;
-                    f.residual_image = g_gpu_residual.image;
-                    f.residual_scale = 1.0f;
-                    if (npu_pass::record(cb->cmd, f)) {
+                    // The composite runs at the drawable's own extent, not at the MetalFX request: the renderer's output
+                    // image is the drawable, and writing only the logical upscale size left the rest of the screen black.
+                    gpu_upscale::Composite comp;
+                    comp.color_view = s->color->array_view;
+                    comp.color_w = gf.color_w;
+                    comp.color_h = gf.color_h;
+                    comp.residual_view = g_gpu_residual.view;
+                    comp.residual_image = g_gpu_residual.image;
+                    comp.output_view = s->output->storage_view;
+                    comp.output_image = s->output->vk_img.image;
+                    comp.output_w = static_cast<uint32_t>(s->output->width);
+                    comp.output_h = static_cast<uint32_t>(s->output->height);
+                    comp.residual_scale = 1.0f;
+                    if (gpu_upscale::composite(cb->cmd, g_vk->device(), comp)) {
                         note_temporal(kImplGpu, gf.color_w, gf.color_h, out_w, out_h);
                         static std::atomic<uint32_t> s_gpu_first{0};
                         if (s_gpu_first.fetch_add(1, std::memory_order_relaxed) == 0) {

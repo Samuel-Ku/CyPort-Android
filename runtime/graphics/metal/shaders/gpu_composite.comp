@@ -1,0 +1,41 @@
+// GPU upscaler composite: colour + residual -> the drawable-sized output frame.
+//
+// The NPU composite (npu_composite.comp) assumes the upscale target is exactly 2x the colour size, because that is what
+// the Hexagon path produced. The GPU path gets a real MetalFX request instead (for example 832x468 -> 1280x720 on a
+// 2608x1200 panel), so the output extent is whatever the renderer asks for and the mapping has to scale, not shift.
+//
+//   output pixel p  -> uv = (p + 0.5) / out_size
+//   base             = texture(colour, uv)                 bilinear
+//   residual         = texture(residual, uv) - 128/255     the signed map, zero at 128
+//   result           = base + residual * scale
+//
+// The residual image is (2*colour_w) x (2*colour_h) RGBA with 16 channels packed as four texels per source pixel, which
+// is exactly the layout gpu_store.comp writes, so sampling it by the same uv is correct.
+
+#version 450
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(binding = 0) uniform sampler2D u_color;
+layout(binding = 1) uniform sampler2D u_residual;
+layout(binding = 2, rgba8) uniform writeonly image2D u_output;
+
+layout(push_constant) uniform Push {
+    int out_w;
+    int out_h;
+    float residual_scale;
+    int has_residual;
+} pc;
+
+void main() {
+    const ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+    if (px.x >= pc.out_w || px.y >= pc.out_h) return;
+
+    const vec2 uv = (vec2(px) + vec2(0.5)) / vec2(pc.out_w, pc.out_h);
+    vec3 result = texture(u_color, uv).rgb;
+    if (pc.has_residual != 0) {
+        const vec3 residual = texture(u_residual, uv).rgb - vec3(128.0 / 255.0);
+        result += residual * pc.residual_scale;
+    }
+    imageStore(u_output, px, vec4(clamp(result, 0.0, 1.0), 1.0));
+}

@@ -30,6 +30,9 @@ const uint32_t kConvSpv[] = {
 const uint32_t kStoreSpv[] = {
 #include "shaders/gpu_store.spv.inc"
 };
+const uint32_t kCompositeSpv[] = {
+#include "shaders/gpu_composite.spv.inc"
+};
 
 struct UploadPush {
     int32_t width;
@@ -47,9 +50,16 @@ struct StorePush {
     int32_t height;
     float scale;
 };
+struct CompositePush {
+    int32_t out_w;
+    int32_t out_h;
+    float residual_scale;
+    int32_t has_residual;
+};
 static_assert(sizeof(UploadPush) == 8, "push block must match gpu_upload.comp");
 static_assert(sizeof(ConvPush) == 20, "push block must match npu_conv3x3.comp");
 static_assert(sizeof(StorePush) == 12, "push block must match gpu_store.comp");
+static_assert(sizeof(CompositePush) == 16, "push block must match gpu_composite.comp");
 
 // One convolution layer as weights.bin stores it: half values, [out][in][3][3].
 struct Layer {
@@ -86,6 +96,8 @@ struct State {
     Pipeline upload;
     Pipeline conv;
     Pipeline store;
+    Pipeline composite;
+    VkDescriptorSet composite_set = VK_NULL_HANDLE;
     VkDescriptorPool pool = VK_NULL_HANDLE;
     VkDescriptorSet upload_set = VK_NULL_HANDLE;
     VkDescriptorSet conv_set[kMaxConvSets] = {};
@@ -471,7 +483,8 @@ bool ensure(VkDevice device, VkPhysicalDevice physical) {
     const bool pipelines =
         create_pipeline(s, kUploadSpv, sizeof(kUploadSpv), sizeof(UploadPush), 1, 1, 0, s.upload) &&
         create_pipeline(s, kConvSpv, sizeof(kConvSpv), sizeof(ConvPush), 2, 0, 0, s.conv) &&
-        create_pipeline(s, kStoreSpv, sizeof(kStoreSpv), sizeof(StorePush), 1, 0, 1, s.store);
+        create_pipeline(s, kStoreSpv, sizeof(kStoreSpv), sizeof(StorePush), 1, 0, 1, s.store) &&
+        create_pipeline(s, kCompositeSpv, sizeof(kCompositeSpv), sizeof(CompositePush), 0, 2, 1, s.composite);
     if (!pipelines) {
         s.reason = "pipeline creation failed";
         destroy();
@@ -479,12 +492,12 @@ bool ensure(VkDevice device, VkPhysicalDevice physical) {
     }
 
     const VkDescriptorPoolSize sizes[] = {
-        {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1},
+        {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 3},
         {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, static_cast<uint32_t>(2 + 3 * s.layers.size())},
-        {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1},
+        {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 2},
     };
     VkDescriptorPoolCreateInfo dp = {VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
-    dp.maxSets = static_cast<uint32_t>(2 + s.layers.size());
+    dp.maxSets = static_cast<uint32_t>(3 + s.layers.size());
     dp.poolSizeCount = 3;
     dp.pPoolSizes = sizes;
     if (vkCreateDescriptorPool(s.device, &dp, nullptr, &s.pool) != VK_SUCCESS) {
@@ -499,7 +512,8 @@ bool ensure(VkDevice device, VkPhysicalDevice physical) {
         ai.pSetLayouts = &p.set_layout;
         return vkAllocateDescriptorSets(s.device, &ai, &set) == VK_SUCCESS;
     };
-    if (!allocate(s.upload, s.upload_set) || !allocate(s.store, s.store_set)) {
+    if (!allocate(s.upload, s.upload_set) || !allocate(s.store, s.store_set) ||
+        !allocate(s.composite, s.composite_set)) {
         s.reason = "descriptor set allocation failed";
         destroy();
         return false;
@@ -533,6 +547,7 @@ void destroy() {
     destroy_pipeline(s, s.upload);
     destroy_pipeline(s, s.conv);
     destroy_pipeline(s, s.store);
+    destroy_pipeline(s, s.composite);
     if (s.pool != VK_NULL_HANDLE) vkDestroyDescriptorPool(s.device, s.pool, nullptr);
     if (s.linear != VK_NULL_HANDLE) vkDestroySampler(s.device, s.linear, nullptr);
     destroy_buffer(s.device, s.in_buf);
@@ -542,6 +557,7 @@ void destroy() {
     s.pool = VK_NULL_HANDLE;
     s.upload_set = VK_NULL_HANDLE;
     s.store_set = VK_NULL_HANDLE;
+    s.composite_set = VK_NULL_HANDLE;
     for (auto& set : s.conv_set) set = VK_NULL_HANDLE;
     s.linear = VK_NULL_HANDLE;
     s.width = s.height = 0;
@@ -620,6 +636,50 @@ bool record(VkCommandBuffer cmd, const Frame& frame) {
     vkCmdPushConstants(cmd, s.store.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(sp), &sp);
     vkCmdDispatch(cmd, (frame.color_w + 7) / 8, (frame.color_h + 7) / 8, 1);
     barrier_image(cmd, frame.residual_image, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT);
+    return true;
+}
+
+bool composite(VkCommandBuffer cmd, VkDevice device, const Composite& frame) {
+    State& s = state();
+    if (!s.ok || cmd == VK_NULL_HANDLE || device != s.device || frame.color_view == VK_NULL_HANDLE ||
+        frame.residual_view == VK_NULL_HANDLE || frame.output_view == VK_NULL_HANDLE) {
+        return false;
+    }
+
+    VkDescriptorImageInfo color{};
+    color.sampler = s.linear;
+    color.imageView = frame.color_view;
+    color.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    VkDescriptorImageInfo residual{};
+    residual.sampler = s.linear;
+    residual.imageView = frame.residual_view;
+    residual.imageLayout = VK_IMAGE_LAYOUT_GENERAL;  // the store pass leaves it there
+    VkDescriptorImageInfo output{};
+    output.imageView = frame.output_view;
+    output.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
+    VkWriteDescriptorSet writes[3] = {};
+    for (int i = 0; i < 3; ++i) {
+        writes[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        writes[i].dstSet = s.composite_set;
+        writes[i].dstBinding = static_cast<uint32_t>(i);
+        writes[i].descriptorCount = 1;
+    }
+    writes[0].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    writes[0].pImageInfo = &color;
+    writes[1].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    writes[1].pImageInfo = &residual;
+    writes[2].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+    writes[2].pImageInfo = &output;
+    vkUpdateDescriptorSets(s.device, 3, writes, 0, nullptr);
+
+    barrier_image(cmd, frame.output_image, VK_ACCESS_SHADER_READ_BIT, VK_ACCESS_SHADER_WRITE_BIT);
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, s.composite.pipeline);
+    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, s.composite.layout, 0, 1, &s.composite_set, 0, nullptr);
+    CompositePush push{static_cast<int32_t>(frame.output_w), static_cast<int32_t>(frame.output_h),
+                       frame.residual_scale, frame.has_residual ? 1 : 0};
+    vkCmdPushConstants(cmd, s.composite.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), &push);
+    vkCmdDispatch(cmd, (frame.output_w + 7) / 8, (frame.output_h + 7) / 8, 1);
+    barrier_image(cmd, frame.output_image, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT);
     return true;
 }
 
