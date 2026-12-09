@@ -28,6 +28,13 @@ denials. It finds the START button from the UI dump, so the launcher layout does
 | `deviceCreate rc=0x36b1` | device config refused before the DSP | check the avc denials in the same log |
 | `NPU upscaler: unavailable (...)` with a dlopen reason | packaging problem | the reason names the file |
 
+## 1b. Resolution: the graph is compiled for ONE frame size
+
+The launcher renders at 720p by default (`RENDER: 720p - 1280x720`), so the model and its AOT binary must be built for
+**1280x720**, otherwise the graph rejects the tensors. `tools/npu_weights.py` defaults to 1280x720 for this reason; pass
+`--width/--height` if the game is set to another resolution. The runtime looks for `anime_<W>x<H>.bin` first and only
+then falls back to `anime.bin` (with a warning), so a mismatched binary cannot be used silently.
+
 ## 2. Make the residual visible (sharpen preset)
 
 The shipped `anime.bin` still carries the **zero-residual** weights (generated before the sharpen model), so a
@@ -49,6 +56,18 @@ sharpen preset adds a Laplacian delta on top of the bilinear base frame, so the 
 `tools/npu_weights.py` takes the trained arrays (int8 weights, biases, zero_point 128 on the output) and writes the
 same generated source; `tools/npu_build_context.sh` regenerates the AOT binary; the APK ships it. No host-side QNN
 converter is involved at any point.
+
+## 3b. A/B while the game runs
+
+The runtime now re-reads `cyport_upscaler` every second and switches the upscaler live (no restart), so fps can be
+compared arm by arm on the same scene:
+
+```bash
+tools/npu_ab.py --serial 192.168.2.233:5555 --arms taau,npu --seconds 30 --rounds 3
+```
+
+It rewrites the marker, waits out the settle time (the upscaler history restarts), then parses the runtime's own
+10-second frame-pacing windows from logcat and prints fps average/min/max and GPU busy per arm.
 
 ## What is already proven (do not re-test)
 

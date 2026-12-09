@@ -260,8 +260,10 @@ def main() -> int:
     parser.add_argument("--preset", choices=["zero", "sharpen"], default="sharpen")
     parser.add_argument("--layers", type=int, default=2)
     parser.add_argument("--channels", type=int, default=8)
-    parser.add_argument("--width", type=int, default=960)
-    parser.add_argument("--height", type=int, default=540)
+    # Default to the launcher's RENDER setting (720p): the graph is compiled for one resolution and must match the frame
+    # the runtime feeds it.
+    parser.add_argument("--width", type=int, default=1280)
+    parser.add_argument("--height", type=int, default=720)
     parser.add_argument("-o", "--out", default="probes/npu_probe/model/npu_model_gen.cpp")
     args = parser.parse_args()
 

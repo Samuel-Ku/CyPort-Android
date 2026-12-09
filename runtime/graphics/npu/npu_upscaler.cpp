@@ -257,6 +257,13 @@ bool build_graph() {
         CYP_LOGW(kTag, "deviceCreate rc=0x%llx", static_cast<unsigned long long>(rc_device));
         return false;
     }
+    return true;
+}
+
+// Creates the context and the graph for one frame size. The AOT context binary is compiled for exactly one
+// resolution, so it is picked by size; without one the graph is composed from the model library instead.
+bool open_graph(uint32_t width, uint32_t height) {
+    auto& q = qnn();
     const uint64_t rc_context = q.api.contextCreate(q.backend, q.device, nullptr, &q.context);
     if (rc_context != 0 || !q.context) {
         state().reason = "QnnContext_create failed";
@@ -277,7 +284,19 @@ bool build_graph() {
     std::vector<uint8_t> binary;
     {
         const std::string& lib_dir = state().cfg.lib_dir;
-        const std::string path = (lib_dir.empty() ? std::string() : lib_dir + "/") + "anime.bin";
+        const std::string prefix = lib_dir.empty() ? std::string() : lib_dir + "/";
+        // The AOT graph is compiled for one resolution: prefer the binary built for this frame size, and only then the
+        // generic one (which then has to match, or the graph rejects the tensors).
+        std::string path = prefix + "anime_" + std::to_string(width) + "x" + std::to_string(height) + ".bin";
+        if (FILE* probe = std::fopen(path.c_str(), "rb")) {
+            std::fclose(probe);
+        } else {
+            path = prefix + "anime.bin";
+            if (FILE* generic = std::fopen(path.c_str(), "rb")) {
+                std::fclose(generic);
+                CYP_LOGW(kTag, "no anime_%ux%u.bin: using anime.bin, whose graph must match this size", width, height);
+            }
+        }
         FILE* f = std::fopen(path.c_str(), "rb");
         if (f) {
             std::fseek(f, 0, SEEK_END);
@@ -518,6 +537,10 @@ bool create_ring(const RingConfig& cfg) {
     if (!s.armed.load() || cfg.width == 0 || cfg.height == 0) return false;
     destroy_ring();  // no-op on the first call; the resolution-change path goes through the same ordering
 #if CYP_HAVE_QNN
+    if (!open_graph(cfg.width, cfg.height)) {
+        CYP_LOGW(kTag, "NPU upscaler: no graph for %ux%u (%s)", cfg.width, cfg.height, s.reason.c_str());
+        return false;
+    }
     // Input: the rendered frame, RGBA at render resolution. Residual: the graph's 16-channel map at the same
     // resolution, which is exactly W*2 x H*2 RGBA bytes, so the composite pass can fetch it as a normal texture.
     const uint64_t usage = cfg.usage;

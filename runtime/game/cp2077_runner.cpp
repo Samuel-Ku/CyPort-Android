@@ -1814,6 +1814,32 @@ void apply_marker_switches(const MarkerSettings& m) {
 // D10: the cyport_cpu_split marker can be rewritten while the game runs (tools/cpu_split_ab.py does it between arms),
 // so both arms of the split can be measured in one session on the same scene. One thread reads the file once a second;
 // a change re-applies the mode to the threads that already exist. Nothing else in the runtime reads that file.
+// Live upscaler switch for A/B runs: "npu" (or 2) selects the NPU implementation, "sgsr2"/"1" the Qualcomm one, "taau"
+// (or 0) ours. Rewritten by tools/npu_ab.py between arms; the switch itself happens on the render thread.
+void start_upscaler_watcher(const std::string& path, int initial) {
+    if (path.empty()) return;
+    std::thread([path, last = initial]() mutable {
+        for (;;) {
+            std::this_thread::sleep_for(std::chrono::seconds(1));
+            FILE* f = std::fopen(path.c_str(), "re");
+            if (!f) continue;
+            char b[32] = {};
+            const size_t n = std::fread(b, 1, sizeof(b) - 1, f);
+            std::fclose(f);
+            if (n == 0) continue;
+            int v = last;
+            if (std::strstr(b, "npu")) v = 2;
+            else if (std::strstr(b, "sgsr")) v = 1;
+            else if (std::strstr(b, "taau")) v = 0;
+            else v = std::atoi(b);
+            if (v < 0 || v > 2 || v == last) continue;
+            last = v;
+            CYP_LOGW(kTag, "%s changed to %d while the game runs: upscaler switched", path.c_str(), v);
+            gfx::metal::set_mtlfx_upscaler(static_cast<uint32_t>(v));
+        }
+    }).detach();
+}
+
 void start_cpu_split_watcher(const std::string& path, int initial) {
     if (path.empty()) return;
     std::thread([path, last = initial]() mutable {
@@ -1903,6 +1929,10 @@ void configure_metal(const RunnerConfig& cfg, const MarkerSettings& m) {
     if (m.cpu_split >= 0) darwin::set_cpu_split(m.cpu_split);
     start_cpu_split_watcher(m.marker_dir.empty() ? std::string() : m.marker_dir + "/cyport_cpu_split",
                             m.cpu_split >= 0 ? m.cpu_split : RunnerConfig::exp_cpu_split(cfg.ab_flags));
+    // The upscaler implementation can be switched while the game runs: the A/B run rewrites this marker and the fps
+    // windows of the log then belong to one arm each, without restarting the game (same idea as cyport_cpu_split).
+    start_upscaler_watcher(m.marker_dir.empty() ? std::string() : m.marker_dir + "/cyport_upscaler",
+                           m.upscaler_npu ? 2 : 0);
 
     mdo.gpu_breadcrumbs = cfg.gpu_breadcrumbs || m.breadcrumbs_next_run;
     CYP_LOGI(kTag, "GPU breadcrumbs: %s", cfg.gpu_breadcrumbs ? "forensic, every run (launcher Debug switch; slower)"
