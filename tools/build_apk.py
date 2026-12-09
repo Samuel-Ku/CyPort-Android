@@ -370,7 +370,11 @@ def package_npu_sdk(version_name: str) -> None:
         print(f">> shipped {name}")
 
     model_src = NPU_SDK / "model"
-    sources = [ROOT / "probes" / "npu_probe" / "model" / "npu_model_anime.cpp"]
+    # The generated model (tools/npu_weights.py) carries its weights as arrays; the older one is built with zero weights
+    # for the first-frame check. Prefer the generated one when it exists.
+    generated = ROOT / "probes" / "npu_probe" / "model" / "npu_model_gen.cpp"
+    zero_residual = not generated.exists()
+    sources = [generated if generated.exists() else ROOT / "probes" / "npu_probe" / "model" / "npu_model_anime.cpp"]
     for name in ("QnnModel.cpp", "QnnWrapperUtils.cpp", "linux/QnnModelPal.cpp"):
         p = model_src / name
         if not p.exists():
@@ -385,7 +389,7 @@ def package_npu_sdk(version_name: str) -> None:
         "-shared",
         "-fPIC",
         "-DNDEBUG",
-        "-DZERO_RESIDUAL",  # stub weights: the NPU writes the zero-residual value (128), so the picture is the base frame
+        *(["-DZERO_RESIDUAL"] if zero_residual else []),
         f"-I{model_src}",
         f"-I{NPU_SDK / 'include'}",
         *[str(p) for p in sources],
@@ -395,7 +399,7 @@ def package_npu_sdk(version_name: str) -> None:
         "-llog",
         "-static-libstdc++",
     ])
-    print(f">> built {out.name} (stub weights, zero residual)")
+    print(f">> built {out.name} ({'zero residual stub' if zero_residual else 'generated weights'})")
 
     # AOT graph: a pre-compiled context binary needs only the execution process domain on the device, which is the path
     # an untrusted app can take. Built once with qnn-context-binary-generator; shipped next to the libraries and read
@@ -404,6 +408,9 @@ def package_npu_sdk(version_name: str) -> None:
     if context_bin.exists():
         shutil.copy2(context_bin, lib_dir / "anime.bin")
         print(f">> shipped anime.bin ({context_bin.stat().st_size} bytes)")
+        if context_bin.stat().st_mtime < sources[0].stat().st_mtime:
+            print(">> WARNING: anime.bin is older than the model source - the AOT graph still has the previous weights.")
+            print(">>          Regenerate it on the device: tools/npu_build_context.sh")
     else:
         print(">> no model/anime.bin: the module will compose the graph on the device instead")
 
