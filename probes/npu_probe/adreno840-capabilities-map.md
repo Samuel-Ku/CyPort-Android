@@ -33,3 +33,28 @@ That is the smallest change with a measurable effect, and it is exactly what the
   intercept.
 - **render pass transform / fragment density map**: worth *checking in the driver extension log* before writing code,
   and only meaningful if the port's own passes (not the game's) dominate. The extension list is already logged.
+
+## 2026-12-09: technologies found after a survey (what is worth trying next)
+
+| technology | what it gives | availability on this phone | state in the port |
+|---|---|---|---|
+| **`VK_QCOM_image_processing`** (weighted sampling up to 64x64, box filter, block matching) | convolution/upscale filters in the texture unit: Qualcomm's own deck reports 0.25x the time and 0.1x the energy of the manual implementation | Adreno 8-series; **must be confirmed from the logged device extension list** | not used |
+| **`VK_QCOM_tile_memory_heap`** (8/14 MB tile heap exposed as a memory heap) | intermediate buffers stay in tile memory instead of LPDDR: less bandwidth, less power, more sustained fps | **explicitly listed for Snapdragon 8 Elite Gen 5** (Vulkanised 2026 deck), and the port already queries the extension | queried, not used |
+| **`VK_QCOM_data_graph_model`** (built on `VK_ARM_data_graph`) | run QNN models through Vulkan data-graph pipelines on the **Hexagon NPU** or the GPU - the sanctioned app-level path, which may bypass the SELinux/process-domain wall that blocks direct QNN | needs a driver that exposes the data-graph queue family; **our QAIRT 2.53 has no tool to build the Vulkan pipeline-cache blob**, so a newer SDK is required | not used; this is the most promising NPU route |
+| **Adreno Neural Fusion (ANF)** - neural SR + frame generation, `libanf.so` + BSD-3 headers | exactly our goal (SR + FG) with an official Vulkan contract | README says **Snapdragon 8 Elite Gen 6 and higher**; Gen 5 support has to be tested with `IsTechniqueSupported` | not used |
+| **AFME 3.0** (Adreno Frame Motion Engine) | driver-side frame interpolation | listed in the Gen 5 product brief, but **no public application API was found** - OEM/Game Turbo internal | not available to a sideloaded app |
+| **`VK_QCOM_render_pass_shader_resolve` / `VK_EXT_custom_resolve`** | MSAA custom resolve inside tile memory, no store/load round trip | QCOM extension, QCOM 8-series | not used |
+
+Verification is one log read: the port logs the driver's whole extension list (`Device extensions (N) [i]: ...`), so
+`adb logcat | grep "Device extensions"` answers which of these exist on this HyperOS build.
+
+### What this means for the 30 fps floor
+
+1. The floor itself comes from **rendering at 30 and generating to 60** - the port already has two frame-generation
+   paths (LSFG from the player's Lossless.dll and the FSR 3 path), plus ADPF and the thermal governor for the
+   frequency side. The new SDKs do not change that; they make it cheaper.
+2. **`image_processing`** is the cheapest quality win: a weighted sampler can do the spatial upscale/sharpening part
+   that currently costs a compute pass.
+3. **`tile_memory_heap`** is the cheapest power win, and power is what a sustained 30 fps is really limited by on a
+   phone.
+4. **`data_graph_model`** is the only remaining path to the NPU from an app that does not fight the firmware.
