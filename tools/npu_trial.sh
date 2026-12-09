@@ -37,9 +37,20 @@ for variant in "${VARIANTS[@]}"; do
   $ADB logcat -c
   $ADB shell monkey -p "$PKG" -c android.intent.category.LAUNCHER 1 >/dev/null 2>&1
   sleep 8
-  # START sits at the same place on every launcher build; the tap is what the adb path can do (the title screen needs a
-  # human, but the NPU initialises before it).
-  $ADB shell input tap 600 1325 >/dev/null 2>&1
+  # Find START from the UI dump rather than assuming its position (the launcher layout moves between builds).
+  $ADB shell uiautomator dump /sdcard/npu_ui.xml >/dev/null 2>&1
+  BOUNDS=$($ADB shell "grep -oE 'text=\"START\"[^>]*bounds=\"[^\"]+\"' /sdcard/npu_ui.xml" 2>/dev/null |
+           grep -oE '\[[0-9]+,[0-9]+\]\[[0-9]+,[0-9]+\]' | head -1)
+  if [ -n "${BOUNDS}" ]; then
+    X1=$(echo "$BOUNDS" | sed -E 's/\[([0-9]+),.*/\1/')
+    Y1=$(echo "$BOUNDS" | sed -E 's/\[[0-9]+,([0-9]+)\].*/\1/')
+    X2=$(echo "$BOUNDS" | sed -E 's/.*,([0-9]+)\]/\1/')
+    Y2=$(echo "$BOUNDS" | sed -E 's/.*\[([0-9]+)\]$/\1/')
+    $ADB shell input tap $(( (X1 + X2) / 2 )) $(( (Y1 + Y2) / 2 )) >/dev/null 2>&1
+    echo ">> tapped START at $(( (X1 + X2) / 2 )),$(( (Y1 + Y2) / 2 ))"
+  else
+    echo ">> START not found in the UI dump: start the game by hand"
+  fi
   sleep 40
   $ADB logcat -d > "/tmp/npu_trial_${variant}.log" 2>/dev/null
   echo "-- NPU lines --"
