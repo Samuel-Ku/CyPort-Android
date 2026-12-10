@@ -117,7 +117,10 @@ struct GpuAllocator::Pool {
     uint64_t w_reserve_blocks CYP_GUARDED_BY(mtx) = 0, w_game_blocks CYP_GUARDED_BY(mtx) = 0;
     uint64_t w_game_block_ns CYP_GUARDED_BY(mtx) = 0, w_freed_blocks CYP_GUARDED_BY(mtx) = 0;
     uint64_t w_no_fit CYP_GUARDED_BY(mtx) = 0;
-    uint64_t w_waited_grow CYP_GUARDED_BY(mtx) = 0;  // found it dry, then took from a block another thread made
+    uint64_t w_waited_grow CYP_GUARDED_BY(mtx) = 0;  // retry found a fit after taking grow_mtx
+    uint64_t w_growth_waits CYP_GUARDED_BY(mtx) = 0;
+    uint64_t w_growth_wait_ns CYP_GUARDED_BY(mtx) = 0;
+    uint64_t w_growth_wait_max_ns CYP_GUARDED_BY(mtx) = 0;
 
     Node* new_node() CYP_REQUIRES(mtx) {
         if (spare_nodes.empty()) return new Node{};
@@ -483,17 +486,26 @@ bool GpuAllocator::allocate(Kind kind, uint32_t mem_type, bool mapped, const VkM
     if (!out.handle) {
         // The pool ran dry before the reserve thread could refill it. One thread at a time makes a block; the others
         // wait here and first try the block the previous one made.
+        const int64_t lock_start = now_ns();
         std::lock_guard grow(p.grow_mtx);
+        const int64_t lock_ns = now_ns() - lock_start;
         {
             std::lock_guard lk(p.mtx);
+            if (lock_ns >= 20'000) {
+                const auto ns = static_cast<uint64_t>(lock_ns);
+                ++p.w_growth_waits;
+                p.w_growth_wait_ns += ns;
+                p.w_growth_wait_max_ns = std::max(p.w_growth_wait_max_ns, ns);
+            }
             if (Node* n = p.take(size, align)) {
                 ++p.w_waited_grow;
                 commit(n);
             }
         }
         if (!out.handle) {
+            const int64_t make_start = now_ns();
             std::unique_ptr<Block> b = make_block(p);
-            const int64_t t1 = now_ns();
+            const int64_t make_ns = now_ns() - make_start;
             std::lock_guard lk(p.mtx);
             if (!b) {
                 if (p.disabled) w_unpooled_.fetch_add(1, std::memory_order_relaxed);
@@ -501,7 +513,7 @@ bool GpuAllocator::allocate(Kind kind, uint32_t mem_type, bool mapped, const VkM
                 return false;
             }
             ++p.w_game_blocks;
-            p.w_game_block_ns += static_cast<uint64_t>(t1 - t0);
+            p.w_game_block_ns += static_cast<uint64_t>(make_ns);
             add_block_locked(p, std::move(b));
             Node* n = p.take(size, align);
             if (!n) {
@@ -724,6 +736,9 @@ GpuAllocator::Stats GpuAllocator::take_window() {
                 s.freed_blocks += p->w_freed_blocks;
                 s.no_fit += p->w_no_fit;
                 s.waited_grow += p->w_waited_grow;
+                s.growth_waits += p->w_growth_waits;
+                s.growth_wait_ns += p->w_growth_wait_ns;
+                s.growth_wait_max_ns = std::max(s.growth_wait_max_ns, p->w_growth_wait_max_ns);
                 {
                     // Sparse: blocks holding live ranges but less than a quarter used (what fullest-first placement
                     // is meant to drain); empty: blocks with nothing live (freed after kIdleBlockNs).
@@ -749,6 +764,7 @@ GpuAllocator::Stats GpuAllocator::take_window() {
                 }
                 p->w_allocs = p->w_frees = p->w_reserve_blocks = p->w_game_blocks = p->w_game_block_ns = 0;
                 p->w_freed_blocks = p->w_no_fit = p->w_waited_grow = 0;
+                p->w_growth_waits = p->w_growth_wait_ns = p->w_growth_wait_max_ns = 0;
             }
         }
     }

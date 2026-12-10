@@ -57,13 +57,14 @@ public:
         uint64_t mapped_block_bytes = 0;  // blocks with a host mapping (mapped pools and blocks mapped on demand)
         uint64_t allocs = 0, frees = 0;
         uint64_t reserve_blocks = 0;                // made ahead by the reserve thread
-        uint64_t game_blocks = 0, game_block_ns = 0;  // made on the asking thread because the pool ran dry
+        uint64_t game_blocks = 0, game_block_ns = 0;  // blocks made and time making them, excluding the growth-lock wait
+        uint64_t growth_waits = 0, growth_wait_ns = 0, growth_wait_max_ns = 0;  // lock acquisitions taking >= 20 us
         uint64_t freed_blocks = 0;
         uint64_t no_fit = 0;     // even a new block could not hold it (fence, alignment): dedicated instead
         uint64_t oversize = 0;   // larger than the kind's limit: dedicated
         uint64_t unpooled = 0;   // a memory type without a whole-block buffer: dedicated
         uint64_t queued_frees = 0, queued_free_bytes = 0, queued_free_ns = 0;  // dedicated memory freed by the thread
-        uint64_t waited_grow = 0;  // found a pool dry, then took from the block another thread was making
+        uint64_t waited_grow = 0;  // initial miss, then a fit on retry under the growth lock
         // Per pool: "buf t1 map: 3 x 16 MiB, used 40.1, free 7.9 (largest 4.0)" joined by "; ".
         std::string per_pool;
     };

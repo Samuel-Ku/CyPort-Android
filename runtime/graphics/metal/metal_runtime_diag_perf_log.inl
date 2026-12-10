@@ -720,7 +720,8 @@ void log_gpu_allocator(double secs) {
     CYP_LOGI(kTag,
              "GPU allocator %.1fs (M1): %u pools, %llu blocks %.0f MiB (%.0f MiB mapped) | used %.1f MiB in %llu ranges, "
              "free %.1f MiB (largest %.1f MiB) | window: %llu allocs, %llu frees, blocks made ahead %llu, on a game "
-             "thread %llu (%.1f ms; %llu waited for another thread's block), freed %llu | dedicated instead: %llu too "
+             "thread %llu (%.1f ms making blocks; %llu fit on retry), freed %llu | growth lock >=20 us: %llu x, "
+             "%.1f ms total, max %.1f ms | dedicated instead: %llu too "
              "large, %llu no fit, %llu unpooled type, "
              "%llu images the driver wants alone | dedicated memory freed on the allocator's thread: %llu (%.1f MiB, "
              "%.1f ms) | textures zeroed at creation %llu (%.1f MiB) | pools: %s",
@@ -729,7 +730,8 @@ void log_gpu_allocator(double secs) {
              static_cast<unsigned long long>(s.allocs), static_cast<unsigned long long>(s.frees),
              static_cast<unsigned long long>(s.reserve_blocks), static_cast<unsigned long long>(s.game_blocks),
              static_cast<double>(s.game_block_ns) * 1e-6, static_cast<unsigned long long>(s.waited_grow),
-             static_cast<unsigned long long>(s.freed_blocks),
+             static_cast<unsigned long long>(s.freed_blocks), static_cast<unsigned long long>(s.growth_waits),
+             static_cast<double>(s.growth_wait_ns) * 1e-6, static_cast<double>(s.growth_wait_max_ns) * 1e-6,
              static_cast<unsigned long long>(s.oversize), static_cast<unsigned long long>(s.no_fit),
              static_cast<unsigned long long>(s.unpooled), static_cast<unsigned long long>(pref),
              static_cast<unsigned long long>(s.queued_frees), mib(s.queued_free_bytes),

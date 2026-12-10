@@ -82,6 +82,7 @@ struct MarkerSettings {
     uint32_t vrs_rate = 0;
     // cyport_dp4a: run the INT8 dot-product check once at start-up (shaders/dp4a_probe.comp).
     bool dp4a_probe = false;
+    bool reserve_burst = false;     // cyport_reserve_burst: optional image-pool refill A/B on Turnip
     uint32_t split_indexed_threshold = 0;
     bool mali_rt = false;           // cyport_mali_rt: ray query on ARM Mali too (off there by default, unverified)
     bool mali_draw_records = true;  // false = cyport_no_mali_draw_records (Mali forensic runs: no CPU draw records)

@@ -81,6 +81,7 @@ struct GapStats {
     std::array<std::pair<int, uint64_t>, 12> by_tid{};  // committing thread -> game's part
     struct Top {
         uint64_t gap = 0, not_created = 0, encoding = 0, pace = 0, ours = 0, encode_span = 0;
+        int64_t queued_ns = 0;  // end of the gap in the submit/completion monotonic clock
         uint32_t index = 0;
         int tid = 0;
         bool between = false;
@@ -173,7 +174,7 @@ void note_cmdbuf_done(const CypMTLCommandBuffer* cb, int64_t done_ns, bool ran_o
                              static_cast<uint64_t>(game - not_created), static_cast<uint64_t>(pace_sum),
                              static_cast<uint64_t>(fg_plan + lock + submit),
                              static_cast<uint64_t>(std::max<int64_t>(0, call - (cb->created_ns ? cb->created_ns : call))),
-                             index, cb->commit_tid, between};
+                             queued, index, cb->commit_tid, between};
     }
 }
 
@@ -189,7 +190,7 @@ void log_gaps(double secs, uint64_t frames) {
     auto ms = [](uint64_t ns) { return static_cast<double>(ns) * 1e-6; };
     std::sort(g.by_tid.begin(), g.by_tid.end(), [](const auto& x, const auto& y) { return x.second > y.second; });
     std::string by;
-    char b[320];
+    char b[448];
     for (size_t i = 0; i < g.by_tid.size() && i < 6 && g.by_tid[i].second; ++i) {
         std::snprintf(b, sizeof(b), " %s %.1f", g.by_tid[i].first > 0 ? thread_name(g.by_tid[i].first).c_str() : "other",
                       pf(g.by_tid[i].second));
@@ -215,9 +216,12 @@ void log_gaps(double secs, uint64_t frames) {
         if (!t.gap) break;
         std::snprintf(b, sizeof(b),
                       " %.1f ms %s (command buffer #%u of its frame): not created %.1f, encoding %.1f (created %.1f ms "
-                      "before its commit), overlapping our pacing %.1f, our commit %.1f, committed by %s;",
+                      "before its commit), overlapping our pacing %.1f, our commit %.1f, committed by %s, "
+                      "mono_ns=[%lld,%lld);",
                       ms(t.gap), t.between ? "between frames" : "inside a frame", t.index, ms(t.not_created),
-                      ms(t.encoding), ms(t.encode_span), ms(t.pace), ms(t.ours), thread_name(t.tid).c_str());
+                      ms(t.encoding), ms(t.encode_span), ms(t.pace), ms(t.ours), thread_name(t.tid).c_str(),
+                      static_cast<long long>(t.queued_ns - static_cast<int64_t>(t.gap)),
+                      static_cast<long long>(t.queued_ns));
         top += b;
     }
     if (!top.empty()) CYP_LOGI(kTag, "GPU gaps %.1fs (M3), longest:%s", secs, top.c_str());
