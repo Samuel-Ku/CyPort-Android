@@ -149,6 +149,10 @@ struct MetalDebugOptions {
     // Packed (width << 8) | height of the fragment size, 0 = off: 1x2 halves the vertical rate, 2x2 quarters the count.
     // The game's edges are reconstructed by the MetalFX temporal upscaler, so the loss is mostly in the periphery.
     uint32_t vrs_rate = 0;
+    // INT8 dot-product check (marker cyport_dp4a): dispatch the DP4A shader once at start-up and compare with the CPU.
+    // The extension list says the driver advertises VK_KHR_shader_integer_dot_product; this proves it executes it,
+    // which is what a quantized neural upscaler or frame interpolator on Adreno needs.
+    bool dp4a_probe = false;
     // ARM Mali only: forensic runs (GPU breadcrumbs) record each draw's buffer arguments on the CPU (Mali has no
     // VK_AMD_buffer_marker), so a DEVICE_LOST fault pointer found in game memory can be traced to the draws that were
     // given it. false = marker file cyport_no_mali_draw_records.

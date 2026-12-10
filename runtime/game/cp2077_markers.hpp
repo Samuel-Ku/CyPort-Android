@@ -80,6 +80,8 @@ struct MarkerSettings {
     // cyport_vrs: fragment shading rate for the game's pipelines. 0 = no file; "1x2", "2x2", "2x4" = that fragment
     // size (packed (width << 8) | height); "off" = explicitly off.
     uint32_t vrs_rate = 0;
+    // cyport_dp4a: run the INT8 dot-product check once at start-up (shaders/dp4a_probe.comp).
+    bool dp4a_probe = false;
     uint32_t split_indexed_threshold = 0;
     bool mali_rt = false;           // cyport_mali_rt: ray query on ARM Mali too (off there by default, unverified)
     bool mali_draw_records = true;  // false = cyport_no_mali_draw_records (Mali forensic runs: no CPU draw records)

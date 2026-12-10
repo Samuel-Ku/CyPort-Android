@@ -305,6 +305,10 @@ MarkerSettings read_marker_settings(const std::string& game_root, const std::str
         CYP_LOGW(kTag, "%s exists: fragment shading rate %s", p.c_str(),
                  off ? "OFF" : (std::to_string(w) + "x" + std::to_string(h)).c_str());
     }
+    if (const std::string p = marker("cyport_dp4a"); file_exists(p)) {
+        m.dp4a_probe = true;
+        CYP_LOGW(kTag, "%s exists: the INT8 dot-product check runs at start-up", p.c_str());
+    }
     // ARM Mali only (the runtime ignores both on other GPUs). Ray tracing is unverified on Mali and off there unless
     // this file exists.
     if (const std::string p = marker("cyport_mali_rt"); file_exists(p)) {

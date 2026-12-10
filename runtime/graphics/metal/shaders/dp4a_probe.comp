@@ -1,0 +1,22 @@
+// INT8 dot-product (DP4A) availability check for the driver the game runs on.
+//
+// VK_KHR_shader_integer_dot_product is what VK_EXT_shader_integer_dot_product's GLSL builtin compiles to: four packed
+// int8 multiply-accumulates in one instruction. The GPU upscaler and any neural frame generation on Adreno would use it
+// to run quantized convolutions at 2-4x the FP16 rate, but only if the driver exposes it AND implements it - the
+// extension list alone does not prove the latter, so this shader is dispatched once and its output compared on the CPU.
+//
+// Every invocation computes dotPacked4x8EXT(a[i], b[i]) for one packed int32 pair.
+
+#version 450
+#extension GL_EXT_integer_dot_product : enable
+
+layout(local_size_x = 64) in;
+
+layout(binding = 0) readonly buffer A { int a[]; };
+layout(binding = 1) readonly buffer B { int b[]; };
+layout(binding = 2) writeonly buffer C { int c[]; };
+
+void main() {
+    const uint i = gl_GlobalInvocationID.x;
+    c[i] = dotPacked4x8EXT(a[i], b[i]);
+}

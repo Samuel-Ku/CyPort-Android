@@ -76,16 +76,21 @@ def samples(game_root: str, log_name: str) -> list[tuple[float, float, int]]:
     return [(float(m.group(2)), float(m.group(3)), int(m.group(4))) for m in PUMPING.finditer(out)]
 
 
-def in_world(rows: list[tuple[float, float, int]], need: int = 2) -> bool:
-    """The open world draws thousands of times per frame; menus and loading screens draw tens."""
-    return len(rows) >= need and all(d >= 300 and g >= 60 for _, d, g in rows[-need:])
+def in_world(rows: list[tuple[float, float, int]], need: int = 2, min_draws: float = 300, min_gpu: int = 60) -> bool:
+    """The open world draws thousands of times per frame; menus and loading screens draw tens.
+
+    The defaults suit a GPU-bound port. In a CPU-bound configuration (the POCO F8 Ultra at 720p with frame
+    generation: ~78 draws/frame, GPU only ~14% busy) pass --min-draws / --min-gpu instead.
+    """
+    return len(rows) >= need and all(d >= min_draws and g >= min_gpu for _, d, g in rows[-need:])
 
 
-def wait_world(game_root: str, log_name: str, timeout: int = 600) -> bool:
+def wait_world(game_root: str, log_name: str, timeout: int = 600, min_draws: float = 300,
+               min_gpu: int = 60) -> bool:
     """Waits until the game is really rendering the world (draws and GPU load), not a menu or a loading screen."""
     end = time.time() + timeout
     while time.time() < end:
-        if in_world(samples(game_root, log_name)):
+        if in_world(samples(game_root, log_name), min_draws=min_draws, min_gpu=min_gpu):
             return True
         time.sleep(5)
     return False
@@ -96,7 +101,8 @@ def write_marker(game_root: str, mode: int) -> None:
     adb("shell", f"echo {mode} > {marker}")
 
 
-def run_arms_live(pkg: str, game_root: str, arms: list[int], seconds: int, settle: int) -> list[dict]:
+def run_arms_live(pkg: str, game_root: str, arms: list[int], seconds: int, settle: int,
+                  min_draws: float = 300, min_gpu: int = 60) -> list[dict]:
     """One game session, arms switched live through the marker (the runtime re-reads it every second)."""
     if not adb("shell", "pidof", f"{pkg}:game"):
         write_marker(game_root, 0)
@@ -105,7 +111,7 @@ def run_arms_live(pkg: str, game_root: str, arms: list[int], seconds: int, settl
         if not wait_running(pkg):
             return [{"error": "game did not start"}]
     log_name = newest_log(game_root)
-    if not wait_world(game_root, log_name):
+    if not wait_world(game_root, log_name, min_draws=min_draws, min_gpu=min_gpu):
         adb("shell", "am", "force-stop", pkg)
         return [{"error": "never reached the open world (draws/frame stayed low)"}]
     print(f"in the world; log {log_name}", flush=True)
@@ -145,6 +151,10 @@ def main() -> int:
     ap.add_argument("--arms", default="0,3,3,0", help="split modes in run order (ABBA by default)")
     ap.add_argument("--seconds", type=int, default=120, help="measurement window per arm")
     ap.add_argument("--settle", type=int, default=25, help="seconds after a mode switch before measuring")
+    ap.add_argument("--min-draws", type=float, default=300,
+                    help="draws per frame that mean 'in the world' (CPU-bound port: ~78, so pass ~40)")
+    ap.add_argument("--min-gpu", type=int, default=60,
+                    help="GPU busy percent that means 'in the world' (CPU-bound port: ~14, so pass ~5)")
     args = ap.parse_args()
     global SERIAL
     SERIAL = args.serial
