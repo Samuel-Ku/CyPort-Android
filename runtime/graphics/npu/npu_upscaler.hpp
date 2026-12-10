@@ -46,6 +46,14 @@ void configure_from_environment(bool enable = false);
 void configure_with_pd(bool enable, int pd_mode);
 void shutdown();
 
+// Independent startup-only sidecar: runs the fixed-size graph without presenting its output.
+inline constexpr uint32_t kShadowWidth = 640, kShadowHeight = 360;
+void configure_shadow(bool enabled, int pd);
+bool shadow_ready();  // graph is usable, not necessarily idle
+// Takes tightly packed B10G11R11 input until release(slot) runs on the worker; false leaves it with the caller.
+// The callback must not throw, and neither it nor the input may depend on a swapchain/device lifetime.
+bool submit_shadow(const void* packed_rgb, void (*release)(int), int slot);
+
 bool armed();
 bool wanted();
 const char* engine_name();

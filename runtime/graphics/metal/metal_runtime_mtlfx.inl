@@ -929,6 +929,7 @@ bool encode(CypMTLFXScaler* s, CypMTLCommandBuffer* cb, CypMTLTexture* motion, C
     upload_run_close_locked(cb);
     VkCommandBuffer cmd = cb->cmd;
     interp_to_home(cmd, s->color);
+    npu_shadow::record(cb, s->color, cw, ch);
     interp_to_home(cmd, motion);
     if (use_depth) interp_to_home(cmd, depth);
     if (direct_out) interp_to_home(cmd, s->output);
@@ -1382,16 +1383,8 @@ void set_mtlfx_upscaler(uint32_t impl) {
         }
         impl = mtlfx::kImplOurs;
     }
-    if (impl == mtlfx::kImplNpu && !::cyport::gfx::npu::wanted()) {
-        // Transparent fallback: the NPU is asked for but the ring (model, libraries, buffers) is not ready this run.
-        static bool s_noted = false;
-        if (!s_noted) {
-            s_noted = true;
-            CYP_LOGI(kTag, "MetalFX temporal upscaler: NPU chosen but %s; ours runs",
-                     ::cyport::gfx::npu::status_text().c_str());
-        }
-        impl = mtlfx::kImplOurs;
-    }
+    // Never select the legacy synthetic residual composite or reset the active scaler's history for it.
+    if (impl == mtlfx::kImplNpu) return;
     gpu_upscale::set_wanted(impl == mtlfx::kImplGpu);
     const uint32_t prev = mtlfx::g_impl.exchange(impl, std::memory_order_relaxed);
     if (prev != impl) {

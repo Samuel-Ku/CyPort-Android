@@ -1,11 +1,16 @@
 #include "npu_upscaler.hpp"
+#include "shadow_input.hpp"
 
 #include <dlfcn.h>
 #include <poll.h>
 #include <unistd.h>
 
 #include <atomic>
+#include <cerrno>
+#include <chrono>
 #include <condition_variable>
+#include <exception>
+#include <memory>
 #include <cstdarg>
 #include <fcntl.h>
 #include <cstdio>
@@ -33,6 +38,22 @@
 #include "QnnTypes.h"
 #else
 #define CYP_HAVE_QNN 0
+#endif
+
+#if CYP_HAVE_QNN && (__has_include("QnnSystemInterface.h") || __has_include("System/QnnSystemInterface.h"))
+#define CYP_HAVE_QNN_SHADOW 1
+#include <android/log.h>
+#include <linux/futex.h>
+#include <sys/syscall.h>
+
+#include "QnnHtpCommon.h"
+#if __has_include("System/QnnSystemInterface.h")
+#include "System/QnnSystemInterface.h"
+#else
+#include "QnnSystemInterface.h"
+#endif
+#else
+#define CYP_HAVE_QNN_SHADOW 0
 #endif
 
 namespace cyport::gfx::npu {
@@ -436,7 +457,340 @@ void deregister_slot(void* user) {
 
 #endif  // CYP_HAVE_QNN
 
+#if CYP_HAVE_QNN_SHADOW
+constexpr const char* kShadowTag = "NPU_SHADOW";
+constexpr uint32_t kShadowInBytes = kShadowWidth * kShadowHeight * 4;
+constexpr uint32_t kShadowOutBytes = kShadowWidth * kShadowHeight * 16;
+
+enum class ShadowPhase : uint32_t { Off, Idle, Claimed, Queued };
+struct ShadowJob {
+    const void* packed_rgb;
+    void (*release)(int);
+    int slot;
+};
+// Single mailbox; Queued holds ownership until the synchronous execute and release callback both return.
+// These globals are trivially destructible: the detached worker never joins the Vulkan/legacy teardown.
+alignas(4) constinit std::atomic<ShadowPhase> g_shadow_phase{ShadowPhase::Off};
+// The Android libc++ lock-free atomic occupies exactly one futex word.
+static_assert(decltype(g_shadow_phase)::is_always_lock_free && sizeof(g_shadow_phase) == 4);
+constinit ShadowJob g_shadow_job{};
+
+struct ShadowLibrary {
+    void* handle;
+    ~ShadowLibrary() { if (handle) ::dlclose(handle); }
+};
+
+struct ShadowModel {
+    std::string graph_name;
+    uint32_t input_id = 0;
+    uint32_t output_id = 0;
+};
+
+template <typename Tensor>
+bool verify_shadow_tensor(const Tensor& t, Qnn_TensorType_t type, uint32_t channels) {
+    const auto& q = t.quantizeParams;
+    const uint32_t* d = t.dimensions;
+    return t.type == type && t.dataFormat == QNN_TENSOR_DATA_FORMAT_FLAT_BUFFER &&
+           t.dataType == QNN_DATATYPE_UFIXED_POINT_8 && t.rank == 4 && d &&
+           d[0] == 1 && d[1] == kShadowHeight && d[2] == kShadowWidth && d[3] == channels &&
+           q.encodingDefinition == QNN_DEFINITION_DEFINED &&
+           q.quantizationEncoding == QNN_QUANTIZATION_ENCODING_SCALE_OFFSET &&
+           q.scaleOffsetEncoding.scale == 1.0f / 255.0f && q.scaleOffsetEncoding.offset == 0;
+}
+
+bool verify_shadow_tensor(const Qnn_Tensor_t& t, Qnn_TensorType_t type, uint32_t channels, uint32_t& id) {
+    switch (t.version) {
+    case QNN_TENSOR_VERSION_1:
+        if (!verify_shadow_tensor(t.v1, type, channels)) return false;
+        id = t.v1.id;
+        return true;
+    case QNN_TENSOR_VERSION_2:
+        if (!verify_shadow_tensor(t.v2, type, channels)) return false;
+        if (const uint8_t* dyn = t.v2.isDynamicDimensions; dyn && (dyn[0] || dyn[1] || dyn[2] || dyn[3]))
+            return false;
+        id = t.v2.id;
+        return true;
+    default:
+        return false;
+    }
+}
+
+template <typename Graph>
+bool verify_shadow_graph(const Graph& graph, ShadowModel& model) {
+    if (!graph.graphName || !*graph.graphName || graph.numGraphInputs != 1 || graph.numGraphOutputs != 1 ||
+        !graph.graphInputs || !graph.graphOutputs ||
+        !verify_shadow_tensor(graph.graphInputs[0], QNN_TENSOR_TYPE_APP_WRITE, 4, model.input_id) ||
+        !verify_shadow_tensor(graph.graphOutputs[0], QNN_TENSOR_TYPE_APP_READ, 16, model.output_id) ||
+        model.input_id == model.output_id)
+        return false;
+    model.graph_name = graph.graphName;
+    return true;
+}
+
+template <typename Binary>
+bool verify_shadow_binary(const Binary& info, ShadowModel& model) {
+    if (info.backendId != QNN_BACKEND_ID_HTP || info.numGraphs != 1 || !info.graphs) return false;
+    const auto& graph = info.graphs[0];
+    switch (graph.version) {
+    case QNN_SYSTEM_CONTEXT_GRAPH_INFO_VERSION_1: return verify_shadow_graph(graph.graphInfoV1, model);
+    case QNN_SYSTEM_CONTEXT_GRAPH_INFO_VERSION_2: return verify_shadow_graph(graph.graphInfoV2, model);
+    case QNN_SYSTEM_CONTEXT_GRAPH_INFO_VERSION_3: return verify_shadow_graph(graph.graphInfoV3, model);
+    default: return false;
+    }
+}
+
+bool read_shadow_metadata(const std::string& dir, const std::vector<uint8_t>& data, ShadowModel& model) {
+    const ShadowLibrary lib{::dlopen((dir + "libQnnSystem.so").c_str(), RTLD_NOW | RTLD_LOCAL)};
+    if (!lib.handle) return false;
+    const auto get_providers = reinterpret_cast<decltype(&QnnSystemInterface_getProviders)>(
+        ::dlsym(lib.handle, "QnnSystemInterface_getProviders"));
+    const QnnSystemInterface_t** providers = nullptr;
+    uint32_t count = 0;
+    if (!get_providers || get_providers(&providers, &count) != QNN_SUCCESS || !providers) return false;
+    for (uint32_t i = 0; i < count; ++i) {
+        const auto* p = providers[i];
+        if (!p || p->systemApiVersion.major != QNN_SYSTEM_API_VERSION_MAJOR ||
+            p->systemApiVersion.minor < QNN_SYSTEM_API_VERSION_MINOR) continue;
+        const auto& api = p->QNN_SYSTEM_INTERFACE_VER_NAME;
+        if (!api.systemContextCreate || !api.systemContextGetMetaData || !api.systemContextFree) continue;
+        QnnSystemContext_Handle_t handle = nullptr;
+        if (api.systemContextCreate(&handle) != QNN_SUCCESS || !handle) return false;
+        const std::unique_ptr<void, decltype(api.systemContextFree)> context(handle, api.systemContextFree);
+        const QnnSystemContext_BinaryInfo_t* info = nullptr;
+        if (api.systemContextGetMetaData(handle, data.data(), data.size(), &info) != QNN_SUCCESS || !info) return false;
+        switch (info->version) {
+        case QNN_SYSTEM_CONTEXT_BINARY_INFO_VERSION_1: return verify_shadow_binary(info->contextBinaryInfoV1, model);
+        case QNN_SYSTEM_CONTEXT_BINARY_INFO_VERSION_2: return verify_shadow_binary(info->contextBinaryInfoV2, model);
+        case QNN_SYSTEM_CONTEXT_BINARY_INFO_VERSION_3: return verify_shadow_binary(info->contextBinaryInfoV3, model);
+        default: return false;
+        }
+    }
+    return false;
+}
+
+bool read_shadow_file(const std::string& dir, const char* name, std::vector<uint8_t>& data) {
+    // Android extracts this under a library name, but it is read as data, never dlopened.
+    FILE* file = std::fopen((dir + name).c_str(), "rb");
+    if (!file) return false;
+    const std::unique_ptr<FILE, decltype(&std::fclose)> close_file(file, &std::fclose);
+    if (std::fseek(file, 0, SEEK_END) != 0) return false;
+    const long bytes = std::ftell(file);
+    if (bytes <= 0 || bytes > 64 * 1024 * 1024 || std::fseek(file, 0, SEEK_SET) != 0) return false;
+    data.resize(static_cast<size_t>(bytes));
+    return std::fread(data.data(), 1, data.size(), file) == data.size();
+}
+
+struct ShadowBackend {
+    // Keep the v81 stub in the lookup namespace while the HTP backend is live, just as on the legacy path.
+    ShadowLibrary stub{nullptr};
+    ShadowLibrary htp{nullptr};
+    QNN_INTERFACE_VER_TYPE api{};
+    Qnn_BackendHandle_t backend = nullptr;
+    Qnn_DeviceHandle_t device = nullptr;
+    Qnn_ContextHandle_t context = nullptr;
+    Qnn_GraphHandle_t graph = nullptr;
+
+    ~ShadowBackend() {
+        if (context) api.contextFree(context, nullptr);
+        if (device) api.deviceFree(device);
+        if (backend) api.backendFree(backend);
+    }
+
+    bool open(const std::string& dir, PdMode pd, const std::vector<uint8_t>& data, const ShadowModel& model) {
+        stub.handle = ::dlopen((dir + "libQnnHtpV81Stub.so").c_str(), RTLD_NOW | RTLD_GLOBAL);
+        htp.handle = ::dlopen((dir + "libQnnHtp.so").c_str(), RTLD_NOW | RTLD_LOCAL);
+        if (!htp.handle) return false;
+        const auto get_providers = reinterpret_cast<decltype(&QnnInterface_getProviders)>(
+            ::dlsym(htp.handle, "QnnInterface_getProviders"));
+        const QnnInterface_t** providers = nullptr;
+        uint32_t count = 0;
+        if (!get_providers || get_providers(&providers, &count) != QNN_SUCCESS || !providers) return false;
+        for (uint32_t i = 0; i < count; ++i) {
+            const auto* p = providers[i];
+            if (!p || p->backendId != QNN_BACKEND_ID_HTP || p->apiVersion.coreApiVersion.major != QNN_API_VERSION_MAJOR ||
+                p->apiVersion.coreApiVersion.minor < QNN_API_VERSION_MINOR) continue;
+            api = p->QNN_INTERFACE_VER_NAME;
+            break;
+        }
+        if (!api.backendCreate || !api.deviceCreate || !api.contextCreateFromBinary || !api.graphRetrieve ||
+            !api.graphExecute || !api.backendFree || !api.deviceFree || !api.contextFree) return false;
+
+        QnnHtpDevice_CustomConfig_t htp_cfg{};
+        if (pd == PdMode::Signed) {
+            htp_cfg.option = QNN_HTP_DEVICE_CONFIG_OPTION_SIGNEDPD;
+            htp_cfg.useSignedProcessDomain.deviceId = 0;
+            htp_cfg.useSignedProcessDomain.useSignedProcessDomain = true;
+        } else {
+            htp_cfg.option = QNN_HTP_DEVICE_CONFIG_OPTION_ARCH;
+            htp_cfg.arch.deviceId = 0;
+            htp_cfg.arch.arch = QNN_HTP_DEVICE_ARCH_V81;
+        }
+        QnnDevice_Config_t cfg = QNN_DEVICE_CONFIG_INIT;
+        cfg.option = QNN_DEVICE_CONFIG_OPTION_CUSTOM;
+        cfg.customConfig = &htp_cfg;
+        const QnnDevice_Config_t* cfgs[] = {&cfg, nullptr};
+        Qnn_ErrorHandle_t rc;
+        const char* stage = "backendCreate";
+        if ((rc = api.backendCreate(nullptr, nullptr, &backend)) == QNN_SUCCESS && backend) {
+            stage = "deviceCreate";
+            if ((rc = api.deviceCreate(nullptr, cfgs, &device)) == QNN_SUCCESS && device) {
+                stage = "contextCreateFromBinary";
+                if ((rc = api.contextCreateFromBinary(backend, device, nullptr, data.data(), data.size(),
+                                                      &context, nullptr)) == QNN_SUCCESS && context) {
+                    stage = "graphRetrieve";
+                    if ((rc = api.graphRetrieve(context, model.graph_name.c_str(), &graph)) == QNN_SUCCESS && graph)
+                        return true;
+                }
+            }
+        }
+        __android_log_print(ANDROID_LOG_WARN, kShadowTag, "%s failed: 0x%llx", stage,
+                            static_cast<unsigned long long>(rc));
+        return false;
+    }
+};
+
+Qnn_Tensor_t shadow_tensor(uint32_t id, Qnn_TensorType_t type, uint32_t* dims, void* data, uint32_t bytes) {
+    // Rebuild client descriptors from the validated contract; System's metadata storage is already gone.
+    Qnn_Tensor_t t = QNN_TENSOR_INIT;
+    t.v1.id = id;
+    t.v1.type = type;
+    t.v1.dataFormat = QNN_TENSOR_DATA_FORMAT_FLAT_BUFFER;
+    t.v1.dataType = QNN_DATATYPE_UFIXED_POINT_8;
+    t.v1.quantizeParams.encodingDefinition = QNN_DEFINITION_DEFINED;
+    t.v1.quantizeParams.quantizationEncoding = QNN_QUANTIZATION_ENCODING_SCALE_OFFSET;
+    t.v1.quantizeParams.scaleOffsetEncoding = {1.0f / 255.0f, 0};
+    t.v1.rank = 4;
+    t.v1.dimensions = dims;
+    t.v1.memType = QNN_TENSORMEMTYPE_RAW;
+    t.v1.clientBuf = {data, bytes};
+    return t;
+}
+
+void shadow_run(const std::string& dir, PdMode pd) {
+    // Use logcat directly: the worker can be alive while the common C++ logger is being torn down at process exit.
+    const char* name = "libcyport_shadow_640x360_context.so";
+    std::vector<uint8_t> binary;
+    ShadowModel model;
+    if (!read_shadow_file(dir, name, binary) || !read_shadow_metadata(dir, binary, model)) {
+        __android_log_print(ANDROID_LOG_WARN, kShadowTag, "%s unavailable or incompatible (QNN System metadata)", name);
+        return;
+    }
+    ShadowBackend q;
+    if (!q.open(dir, pd, binary, model)) {
+        __android_log_print(ANDROID_LOG_WARN, kShadowTag, "HTP failed to load the verified graph from %s (pd=%d)", name,
+                            static_cast<int>(pd));
+        return;
+    }
+    std::vector<uint8_t> rgba(kShadowInBytes);
+    std::vector<uint8_t> residual(kShadowOutBytes);
+    uint32_t in_dims[] = {1, kShadowHeight, kShadowWidth, 4};
+    uint32_t out_dims[] = {1, kShadowHeight, kShadowWidth, 16};
+    __android_log_print(ANDROID_LOG_INFO, kShadowTag, "ready: %s graph=%s pd=%d in_id=%u out_id=%u", name,
+                        model.graph_name.c_str(), static_cast<int>(pd), model.input_id, model.output_id);
+    g_shadow_phase.store(ShadowPhase::Idle, std::memory_order_release);
+    using Clock = std::chrono::steady_clock;
+    uint64_t completed = 0;
+    double total_ms = 0, max_ms = 0, pack_ms = 0;
+    for (;;) {
+        const auto phase = g_shadow_phase.load(std::memory_order_acquire);
+        if (phase != ShadowPhase::Queued) {
+            // Wait only if unchanged: a publish between the load and syscall cannot lose the wake.
+            ::syscall(SYS_futex, &g_shadow_phase, FUTEX_WAIT_PRIVATE, static_cast<uint32_t>(phase), nullptr);
+            continue;
+        }
+        const ShadowJob job = g_shadow_job;
+        const auto pack_start = Clock::now();
+        shadow_input::pack_rgba8(job.packed_rgb, rgba.data(), kShadowWidth * kShadowHeight);
+        pack_ms += std::chrono::duration<double, std::milli>(Clock::now() - pack_start).count();
+        const auto in = shadow_tensor(model.input_id, QNN_TENSOR_TYPE_APP_WRITE, in_dims, rgba.data(), kShadowInBytes);
+        auto out = shadow_tensor(model.output_id, QNN_TENSOR_TYPE_APP_READ, out_dims, residual.data(), kShadowOutBytes);
+        const auto start = Clock::now();
+        const auto rc = q.api.graphExecute(q.graph, &in, 1, &out, 1, nullptr, nullptr);
+        const double ms = std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+        job.release(job.slot);
+        g_shadow_phase.store(rc == QNN_SUCCESS ? ShadowPhase::Idle : ShadowPhase::Off, std::memory_order_release);
+        if (rc != QNN_SUCCESS) {
+            __android_log_print(ANDROID_LOG_WARN, kShadowTag, "graphExecute failed: 0x%llx, disabling (completed=%llu)",
+                                static_cast<unsigned long long>(rc), static_cast<unsigned long long>(completed));
+            return;
+        }
+        ++completed;
+        total_ms += ms;
+        if (ms > max_ms) max_ms = ms;
+        if (completed == 1 || completed % 120 == 0) {
+            __android_log_print(ANDROID_LOG_INFO, kShadowTag,
+                                "graphExecute completed=%llu mean_ms=%.3f max_ms=%.3f pack_mean_ms=%.3f",
+                                static_cast<unsigned long long>(completed), total_ms / completed, max_ms, pack_ms / completed);
+        }
+    }
+}
+#endif  // CYP_HAVE_QNN_SHADOW
+
 }  // namespace
+
+void configure_shadow(bool enabled, int pd) {
+    if (!enabled) return;
+#if CYP_HAVE_QNN_SHADOW
+    static std::atomic_flag started;
+    if (started.test_and_set(std::memory_order_relaxed)) return;
+    try {
+        Dl_info info{};
+        const char* slash = nullptr;
+        if (::dladdr(reinterpret_cast<void*>(&configure_shadow), &info) && info.dli_fname)
+            slash = std::strrchr(info.dli_fname, '/');
+        if (!slash || pd < static_cast<int>(PdMode::Unsigned) || pd > static_cast<int>(PdMode::System)) {
+            __android_log_print(ANDROID_LOG_WARN, kShadowTag, "missing native library path or invalid pd=%d", pd);
+            return;
+        }
+        std::string dir(info.dli_fname, slash + 1);
+        // FastRPC reads the app-wide path; set it on the startup thread before launching graph initialization.
+        if (pd != static_cast<int>(PdMode::System) &&
+            ::setenv("ADSP_LIBRARY_PATH", dir.substr(0, dir.size() - 1).c_str(), 1) != 0) {
+            __android_log_print(ANDROID_LOG_WARN, kShadowTag, "could not set ADSP_LIBRARY_PATH");
+            return;
+        }
+        std::thread([dir = std::move(dir), pd] {
+            try {
+                shadow_run(dir, static_cast<PdMode>(pd));
+            } catch (const std::exception& e) {
+                g_shadow_phase.store(ShadowPhase::Off, std::memory_order_release);
+                __android_log_print(ANDROID_LOG_WARN, kShadowTag, "worker failed: %s", e.what());
+            }
+        }).detach();
+    } catch (const std::exception& e) {
+        __android_log_print(ANDROID_LOG_WARN, kShadowTag, "startup failed: %s", e.what());
+    }
+#else
+    (void)pd;
+    CYP_LOGI(kTag, "NPU shadow unavailable: built without QNN System headers");
+#endif
+}
+
+bool shadow_ready() {
+#if CYP_HAVE_QNN_SHADOW
+    return g_shadow_phase.load(std::memory_order_acquire) != ShadowPhase::Off;
+#else
+    return false;
+#endif
+}
+
+bool submit_shadow(const void* packed_rgb, void (*release)(int), int slot) {
+#if CYP_HAVE_QNN_SHADOW
+    if (!packed_rgb || !release) return false;
+    auto phase = ShadowPhase::Idle;
+    if (!g_shadow_phase.compare_exchange_strong(phase, ShadowPhase::Claimed, std::memory_order_acquire,
+                                            std::memory_order_relaxed)) return false;
+    g_shadow_job = {packed_rgb, release, slot};
+    g_shadow_phase.store(ShadowPhase::Queued, std::memory_order_release);
+    ::syscall(SYS_futex, &g_shadow_phase, FUTEX_WAKE_PRIVATE, 1);
+    return true;
+#else
+    (void)packed_rgb;
+    (void)release;
+    (void)slot;
+    return false;
+#endif
+}
 
 void configure(const Config& cfg) {
     std::lock_guard<std::mutex> guard(lock());

@@ -531,13 +531,13 @@ void init_image_upload_locked(VkImage img, VkImageAspectFlags aspect, uint32_t m
 
 // Caller (a commit) holds g_submit_mtx and g_init_mtx. Submits pending init work ahead of the caller's next
 // vkQueueSubmit: g_submit_mtx keeps any other commit from submitting in between.
-void flush_init_locked(uint64_t seq) CYP_REQUIRES(g_submit_mtx, g_init_mtx) {
-    if (!g_vk || g_vk->device() == VK_NULL_HANDLE) return;
+bool flush_init_locked(uint64_t seq) CYP_REQUIRES(g_submit_mtx, g_init_mtx) {
+    if (!g_vk || g_vk->device() == VK_NULL_HANDLE) return false;
     reap_init_batches_locked(false);
-    if (g_init_cmd == VK_NULL_HANDLE && g_init_images.empty()) return;
+    if (g_init_cmd == VK_NULL_HANDLE && g_init_images.empty()) return true;
     if (!g_init_images.empty()) {
         record_init_images_locked(true);
-        if (g_init_cmd == VK_NULL_HANDLE) return;  // no command buffer (logged): nothing to submit
+        if (g_init_cmd == VK_NULL_HANDLE) return false;  // no command buffer (logged): nothing to submit
     } else {
         VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
         mb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
@@ -546,7 +546,7 @@ void flush_init_locked(uint64_t seq) CYP_REQUIRES(g_submit_mtx, g_init_mtx) {
                              0, nullptr, 0, nullptr);
         count_barrier(kBarInitBatch);
     }
-    vkEndCommandBuffer(g_init_cmd);
+    const bool end_ok = vkEndCommandBuffer(g_init_cmd) == VK_SUCCESS;
     InflightInitBatch b;
     b.cmd = g_init_cmd;
     b.seq = seq;
@@ -572,6 +572,7 @@ void flush_init_locked(uint64_t seq) CYP_REQUIRES(g_submit_mtx, g_init_mtx) {
     }
     g_init_inflight.push_back(std::move(b));
     g_stat_init_batches.fetch_add(1, std::memory_order_relaxed);
+    return end_ok && r == VK_SUCCESS;
 }
 
 // Frees what retired command buffers held once the GPU is done with them. No recording lock since 2026-11-30 (until

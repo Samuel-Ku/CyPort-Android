@@ -1816,11 +1816,10 @@ void apply_marker_switches(const MarkerSettings& m) {
 // D10: the cyport_cpu_split marker can be rewritten while the game runs (tools/cpu_split_ab.py does it between arms),
 // so both arms of the split can be measured in one session on the same scene. One thread reads the file once a second;
 // a change re-applies the mode to the threads that already exist. Nothing else in the runtime reads that file.
-// Live upscaler switch for A/B runs: "npu" (or 2) selects the NPU implementation, "sgsr2"/"1" the Qualcomm one, "taau"
-// (or 0) ours. Rewritten by tools/npu_ab.py between arms; the switch itself happens on the render thread.
-void start_upscaler_watcher(const std::string& path, int initial) {
+// Live visible upscaler switch for A/B runs. Legacy NPU requests must not change the displayed scaler.
+void start_upscaler_watcher(const std::string& path) {
     if (path.empty()) return;
-    std::thread([path, last = initial]() mutable {
+    std::thread([path, last = 0]() mutable {
         for (;;) {
             std::this_thread::sleep_for(std::chrono::seconds(1));
             FILE* f = std::fopen(path.c_str(), "re");
@@ -1830,11 +1829,14 @@ void start_upscaler_watcher(const std::string& path, int initial) {
             std::fclose(f);
             if (n == 0) continue;
             int v = last;
-            if (std::strstr(b, "npu")) v = 2;
-            else if (std::strstr(b, "gpu")) v = 3;
+            if (std::strstr(b, "npu")) continue;
+            if (std::strstr(b, "gpu")) v = 3;
             else if (std::strstr(b, "sgsr")) v = 1;
             else if (std::strstr(b, "taau")) v = 0;
-            else v = std::atoi(b);
+            else {
+                v = std::atoi(b);
+                if (v == 1 || v == 2) continue;  // legacy NPU aliases; use "sgsr" explicitly for SGSR2
+            }
             if (v < 0 || v > 3 || v == last) continue;
             last = v;
             CYP_LOGW(kTag, "%s changed to %d while the game runs: upscaler switched", path.c_str(), v);
@@ -1934,8 +1936,7 @@ void configure_metal(const RunnerConfig& cfg, const MarkerSettings& m) {
                             m.cpu_split >= 0 ? m.cpu_split : RunnerConfig::exp_cpu_split(cfg.ab_flags));
     // The upscaler implementation can be switched while the game runs: the A/B run rewrites this marker and the fps
     // windows of the log then belong to one arm each, without restarting the game (same idea as cyport_cpu_split).
-    start_upscaler_watcher(m.marker_dir.empty() ? std::string() : m.marker_dir + "/cyport_upscaler",
-                           m.upscaler_npu ? 2 : 0);
+    start_upscaler_watcher(m.marker_dir.empty() ? std::string() : m.marker_dir + "/cyport_upscaler");
 
     mdo.gpu_breadcrumbs = cfg.gpu_breadcrumbs || m.breadcrumbs_next_run;
     CYP_LOGI(kTag, "GPU breadcrumbs: %s", cfg.gpu_breadcrumbs ? "forensic, every run (launcher Debug switch; slower)"
@@ -2322,6 +2323,8 @@ bool run_game(loader::LoadedImage* main_img, const std::string& exe_path, const 
     char* envp[] = {nullptr};
     char* apple[] = {exe_copy.data(), nullptr};
 
+    // No early-failure return past here: the runner keeps the Vulkan context alive until process exit.
+    if (m.npu_shadow) gfx::metal::start_mtlfx_npu_shadow(m.npu_shadow_pd);
     GameStart start{&dyld, &trampolines, entry, game_argc, game_argv.data(), envp, apple, -1};
     cyp_call_on_stack(&start, &run_game_on_stack, reinterpret_cast<void*>(stack_top));
     ret = start.ret;
@@ -2390,19 +2393,15 @@ int run_cp2077(const RunnerConfig& cfg) {
     configure_metal(cfg, markers);
     const gfx::vk::VkDriverConfig vk_driver = configure_driver(cfg, markers);
     configure_frame_generation(cfg);
-    // NPU upscaler: feature-flagged (CYPORT_NPU_UPSCALE=1, CYPORT_NPU_FRAME=WxH) and entirely optional - it logs one
-    // line and reports unavailable when the libraries or the model are missing, exactly like frame generation.
-    gfx::npu::configure_with_pd(markers.upscaler_npu, markers.npu_pd);
+    // The legacy AHB composite is not a MetalFX Quality replacement. Leave HTP idle until a shadow-only handoff exists.
+    if (markers.upscaler_npu || ::getenv("CYPORT_NPU_UPSCALE")) {
+        CYP_LOGI(kTag, "Legacy NPU upscaler disabled; visible upscaler unchanged");
+    }
     // The Adreno fallback for the same network: enabled by the same marker word, "gpu" instead of "npu".
     gfx::metal::gpu_upscale::configure_from_environment(markers.upscaler_gpu);
     // Adreno Neural Fusion frame generation: opt-in, optional, one line in the log either way.
     gfx::metal::anf_fg::configure(markers.anf_fg);
-    if (markers.upscaler_npu) {
-        // The launcher has no entry for the third implementation yet: a marker selects it for this run.
-        gfx::metal::set_mtlfx_upscaler(2);
-        CYP_LOGW(kTag, "MetalFX upscaler: NPU (Hexagon) selected by the cyport_upscaler marker");
-    }
-    if (markers.console_mode && !markers.upscaler_npu && !markers.upscaler_gpu) {
+    if (markers.console_mode && !markers.upscaler_gpu) {
         // The console preset starts from the cheapest implementation, so the first frame already favours the floor; the
         // governor gives the more expensive one back once the frame time has headroom.
         gfx::metal::set_mtlfx_upscaler(0);

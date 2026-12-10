@@ -141,6 +141,8 @@ vk::VkContext* g_vk = nullptr;
 // Swapchain textures, frame pacing and -nextDrawable: metal_runtime_present_drawable.inl
 #include "metal_runtime_present_drawable.inl"
 
+#include "metal_runtime_npu_shadow.inl"
+
 // GPU completion tracking: metal_runtime_submit_completion.inl
 #include "metal_runtime_submit_completion.inl"
 
@@ -302,6 +304,20 @@ void on_memory_trim(int level) {
 
 void on_app_background() {
     save_pipeline_cache_now(/*force=*/true, /*wait=*/false);
+}
+
+void start_mtlfx_npu_shadow(int pd) {
+    if (!g_vk || !g_vk->device() || npu_shadow::g_enabled.load(std::memory_order_relaxed)) return;
+    auto& buffer = npu_shadow::g_readback;
+    if (!g_vk->create_buffer(npu_shadow::kBytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                             VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, buffer) ||
+        !buffer.mapped) {
+        if (buffer.buffer) g_vk->destroy_buffer(buffer);
+        CYP_LOGW("NPU_SHADOW", "coherent Vulkan staging buffer unavailable; capture disabled");
+        return;
+    }
+    npu_shadow::g_enabled.store(true, std::memory_order_release);
+    npu::configure_shadow(true, pd);
 }
 
 void shutdown_flush() {

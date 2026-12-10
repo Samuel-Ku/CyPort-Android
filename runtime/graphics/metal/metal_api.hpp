@@ -254,6 +254,9 @@ using MtlfxTemporalHook = void (*)(uint32_t tex_w, uint32_t tex_h, uint32_t cont
                                    uint32_t out_w, uint32_t out_h);
 void set_mtlfx_temporal_hook(MtlfxTemporalHook hook);
 
+// Startup-only experiment. Requires a process-lifetime Vulkan context; never changes rendered output.
+void start_mtlfx_npu_shadow(int pd);
+
 // Frame generation that runs outside this layer and presents two drawables per game frame: the game's own FSR 3 frame
 // generation (the runner reads whether its GPU layer is on). The frame rate limit counts game frames, so while this
 // answers true it allows two drawables per game frame, as it does for the game's MetalFX frame interpolation (0.1.249;

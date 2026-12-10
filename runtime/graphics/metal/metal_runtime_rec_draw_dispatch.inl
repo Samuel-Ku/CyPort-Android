@@ -628,7 +628,7 @@ void split_cmd_buf_after_heavy_compute_locked(CypMTLCommandBuffer* cb) CYP_REQUI
     }
     hot_add(kHotCmdBufAllocs);
     upload_run_close_locked(cb);  // an uploaded image returns to its home layout inside the chunk that moved it
-    vkEndCommandBuffer(cb->cmd);
+    cb->shadow_record_error |= vkEndCommandBuffer(cb->cmd) != VK_SUCCESS;
     {
         std::lock_guard hlock(g_cmd_book_mtx);
         g_cmd_handles[cb].prior_cmds.push_back(cb->cmd);
@@ -645,7 +645,7 @@ void split_cmd_buf_after_heavy_compute_locked(CypMTLCommandBuffer* cb) CYP_REQUI
 
     VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
     bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-    vkBeginCommandBuffer(cb->cmd, &bi);
+    cb->shadow_record_error |= vkBeginCommandBuffer(cb->cmd, &bi) != VK_SUCCESS;
     VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
     mb.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
     mb.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;

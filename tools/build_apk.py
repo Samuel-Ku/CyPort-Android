@@ -428,9 +428,8 @@ def package_npu_sdk(version_name: str) -> None:
     ])
     print(f">> built {out.name} ({'zero residual stub' if zero_residual else 'generated weights'})")
 
-    # AOT graph: a pre-compiled context binary needs only the execution process domain on the device, which is the path
-    # an untrusted app can take. Built once with qnn-context-binary-generator; shipped next to the libraries and read
-    # by the module as <nativeLibraryDir>/anime.bin.
+    # AOT context is data, not a loadable library. Use Android's lib*.so extraction name for non-debuggable APKs;
+    # the shadow worker opens the file as bytes, never with dlopen.
     # The GPU fallback reads the same weights from <nativeLibraryDir>/weights.bin (tools/npu_weights.py --export-fp16).
     # Regenerated here so the APK never carries weights that disagree with the model source.
     weights_bin = model_src / "weights.bin"
@@ -447,13 +446,18 @@ def package_npu_sdk(version_name: str) -> None:
 
     context_bin = model_src / "anime.bin"
     if context_bin.exists():
-        shutil.copy2(context_bin, lib_dir / "anime.bin")
-        print(f">> shipped anime.bin ({context_bin.stat().st_size} bytes)")
+        shutil.copy2(context_bin, lib_dir / "libcyport_anime_context.so")
+        print(f">> shipped libcyport_anime_context.so (AOT data, {context_bin.stat().st_size} bytes)")
         if context_bin.stat().st_mtime < sources[0].stat().st_mtime:
             print(">> WARNING: anime.bin is older than the model source - the AOT graph still has the previous weights.")
             print(">>          Regenerate it on the device: tools/npu_build_context.sh")
     else:
         print(">> no model/anime.bin: the module will compose the graph on the device instead")
+
+    shadow_context = model_src / "anime_640x360.bin"
+    if shadow_context.is_file():
+        shutil.copy2(shadow_context, lib_dir / "libcyport_shadow_640x360_context.so")
+        print(f">> shipped native-size shadow context (AOT data, {shadow_context.stat().st_size} bytes)")
 
 
 def main() -> int:

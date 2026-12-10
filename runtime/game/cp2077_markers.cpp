@@ -86,15 +86,29 @@ MarkerSettings read_marker_settings(const std::string& game_root, const std::str
         m.no_qos = true;
         CYP_LOGW(kTag, "%s exists: QoS classes are not mapped to thread priorities", p.c_str());
     }
-    // The NPU upscaler without the launcher entry: the file holds "npu" (or 1) to select it for this run.
+    // Detect legacy NPU requests separately from the visible upscaler choice.
     if (const std::string p = marker("cyport_upscaler"); file_exists(p)) {
         const auto words = read_words(p, 8);
-        m.upscaler_npu = words.find("npu") != std::string::npos || words == "1";
-        m.upscaler_gpu = words.find("gpu") != std::string::npos;
-        if (words.find("signed") != std::string::npos) m.npu_pd = 1;
-        else if (words.find("system") != std::string::npos) m.npu_pd = 2;
-        CYP_LOGW(kTag, "%s: MetalFX upscaler %s for this run", p.c_str(),
-                 m.upscaler_npu ? "NPU (Hexagon)" : "unchanged");
+        m.upscaler_npu = words.find("npu") != std::string::npos || words == "1" || words == "2";
+        m.upscaler_gpu = !m.upscaler_npu && words.find("gpu") != std::string::npos;
+        CYP_LOGW(kTag, "%s: %s", p.c_str(), m.upscaler_npu ? "legacy NPU requested" : "visible upscaler marker");
+    }
+    if (const std::string p = marker("cyport_npu_shadow"); file_exists(p)) {
+        auto words = read_words(p, 16);
+        constexpr const char* whitespace = " \t\r\n";
+        if (words.size() < 15) {
+            const auto first = words.find_first_not_of(whitespace);
+            if (first != std::string::npos) words = words.substr(first, words.find_last_not_of(whitespace) - first + 1);
+        }
+        if (words == "1" || words == "unsigned" || words == "signed" || words == "system") {
+            m.npu_shadow = true;
+            if (words == "signed") m.npu_shadow_pd = 1;
+            else if (words == "system") m.npu_shadow_pd = 2;
+            CYP_LOGI(kTag, "%s: Hexagon shadow requested (PD %d; no change to visible upscaler)",
+                     p.c_str(), m.npu_shadow_pd);
+        } else if (words != "0" && words != "off") {
+            CYP_LOGW(kTag, "%s: ignoring unrecognized Hexagon shadow option", p.c_str());
+        }
     }
     // The thermal governor without the launcher, for an A/B run from adb: the file holds 1 (on) or 0 (off).
     if (const std::string p = marker("cyport_anf"); file_exists(p)) {

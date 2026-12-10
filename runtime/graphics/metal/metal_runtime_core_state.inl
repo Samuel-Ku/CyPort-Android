@@ -174,7 +174,7 @@ inline void set_layout(vk::VkAllocatedImage& img, VkImageLayout l) {
 // Init batch (defined next to the command-buffer lifecycle code); callers hold g_init_mtx (since 2026-11-30; until then
 // g_vk_cmd_mtx exclusively). flush_init_locked is called by commits inside their submission-order section.
 VkCommandBuffer init_cmd_locked() CYP_REQUIRES(g_init_mtx);
-void flush_init_locked(uint64_t seq) CYP_REQUIRES(g_submit_mtx, g_init_mtx);
+bool flush_init_locked(uint64_t seq) CYP_REQUIRES(g_submit_mtx, g_init_mtx);
 void init_image_create_locked(VkImage img, VkImageAspectFlags aspect, uint32_t mips, uint32_t layers, VkImageLayout home)
     CYP_REQUIRES(g_init_mtx);
 extern std::vector<vk::VkAllocatedBuffer> g_init_staging CYP_GUARDED_BY(g_init_mtx);

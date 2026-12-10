@@ -394,6 +394,8 @@ struct CypMTLCommandBuffer : objc::ObjcObject {
     VkSemaphore render_done_sem = VK_NULL_HANDLE;
     VkFence fence = VK_NULL_HANDLE;
     int npu_input_slot = -1;  // this command buffer recorded the NPU input write
+    bool shadow_capture = false;  // owns the single readback slot until abandoned or handed to completion
+    bool shadow_record_error = false;  // a primary or split chunk failed begin/end
     CypCAMetalDrawable* pending_present = nullptr;
     bool swapchain_transitioned = false;
     bool committed = false;

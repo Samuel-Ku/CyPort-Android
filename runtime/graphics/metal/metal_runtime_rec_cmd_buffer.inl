@@ -7,6 +7,8 @@
 // --- CommandQueue -> CommandBuffer -> RenderCommandEncoder ---
 void* queue_command_buffer(CypMTLCommandQueue*, objc::SEL) {
     auto* cb = static_cast<CypMTLCommandBuffer*>(objc::alloc_object(g_cls_cmd_buf, sizeof(CypMTLCommandBuffer)));
+    // ObjC allocation zeroes storage; it does not run C++ member initializers.
+    cb->npu_input_slot = -1;
     cb->created_ns = mono_now_ns();
     // +0 like -[MTLCommandQueue commandBuffer]: the caller's pool owns the creation reference; from commit to
     // completion the completion queue holds one of its own (enqueue_completion).
@@ -72,7 +74,7 @@ void* queue_command_buffer(CypMTLCommandQueue*, objc::SEL) {
         }
         VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
         bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-        vkBeginCommandBuffer(cb->cmd, &bi);
+        cb->shadow_record_error = vkBeginCommandBuffer(cb->cmd, &bi) != VK_SUCCESS;
         cb->raster_owner = nullptr;
         cb->graphics_desc_bound = false;
         cb->compute_desc_bound = false;

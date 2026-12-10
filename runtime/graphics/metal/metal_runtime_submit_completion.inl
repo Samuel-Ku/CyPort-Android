@@ -104,6 +104,8 @@ void cmd_buffer_dtor(objc::ObjcObject* o) {
     auto* cb = static_cast<CypMTLCommandBuffer*>(o);
     args_release_refs(cb);
     (void)take_cb_trace(cb);
+    // Commit consumes this flag even on an uncertain submit; only abandoned recording can release here.
+    if (cb->shadow_capture && cb->submit_seq == 0) npu_shadow::release(0);
     const uint32_t kept = std::min(cb->keep_n.exchange(0, std::memory_order_acq_rel), CypMTLCommandBuffer::kKeepInline);
     for (uint32_t i = 0; i < kept; ++i) {
         if (objc::ObjcObject* k = cb->keep_inline[i]) {
@@ -141,6 +143,7 @@ struct PendingCompletion {
     uint64_t seq = 0;
     VkFence fence = VK_NULL_HANDLE;
     CypMTLCommandBuffer* cb = nullptr;  // retained until the handlers ran
+    bool shadow_capture = false;
     CbSyncInfo sync;
 };
 std::mutex g_cq_mtx;
@@ -500,7 +503,10 @@ void completion_thread_main() {
             bool warned = false;
             for (;;) {
                 const VkResult r = vkWaitForFences(g_vk->device(), 1, &pc.fence, VK_TRUE, 100000000ULL);
-                if (r == VK_SUCCESS) break;
+                if (r == VK_SUCCESS) {
+                    if (pc.shadow_capture) npu_shadow::complete();
+                    break;
+                }
                 if (r == VK_TIMEOUT) {
                     if (!warned && mono_now_ns() - wait_start > 5000000000LL) {
                         warned = true;
@@ -602,6 +608,13 @@ void enqueue_completion(CypMTLCommandBuffer* cb, VkFence fence) CYP_REQUIRES(g_s
     pc.seq = cb->submit_seq;
     pc.fence = fence;
     pc.cb = cb;
+    if (cb->shadow_capture) {
+        // A fence is supplied only if every submitted chunk was accepted. Without it or with a
+        // recording error the slot is quarantined, not passed on generic Metal completion.
+        pc.shadow_capture = fence != VK_NULL_HANDLE && !cb->shadow_record_error;
+        cb->shadow_capture = false;
+        if (!pc.shadow_capture) CYP_LOGW("NPU_SHADOW", "capture quarantined: incomplete recording/submit proof");
+    }
     objc::retain_object(cb);
     {
         std::lock_guard lock(g_cbsync_mtx);

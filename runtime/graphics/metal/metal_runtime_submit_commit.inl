@@ -269,7 +269,7 @@ void cb_commit_locked(CypMTLCommandBuffer* cb, PendingPresent& pp, fg_present::F
         // Recording mode: only this command buffer (commit_needs_exclusive said it has no swapchain work).
         if (cb->cmd != VK_NULL_HANDLE) {
             flush_compute_writes_locked(cb);  // host reads / later command buffers see the last dispatches
-            vkEndCommandBuffer(cb->cmd);
+            cb->shadow_record_error |= vkEndCommandBuffer(cb->cmd) != VK_SUCCESS;
         }
         SubmitLock order;
         cb_number_locked(cb);
@@ -289,7 +289,7 @@ void cb_commit_locked(CypMTLCommandBuffer* cb, PendingPresent& pp, fg_present::F
     }
     flush_compute_writes_locked(cb);  // host reads / later command buffers see the last dispatches
     cb_record_present_locked(cb, fg_frame);
-    vkEndCommandBuffer(cb->cmd);
+    cb->shadow_record_error |= vkEndCommandBuffer(cb->cmd) != VK_SUCCESS;
     cb_submit_locked(cb, pp, fg_frame);
 }
 
@@ -352,7 +352,9 @@ void cb_submit_locked(CypMTLCommandBuffer* cb, PendingPresent& pp, fg_present::F
     CYP_REQUIRES(g_submit_mtx) {
     {
         std::lock_guard init_lock(g_init_mtx);
-        flush_init_locked(cb->submit_seq);  // texture init/uploads recorded since the last commit go first in queue order
+        // Texture init/uploads go first in queue order. Fail closed for shadow without changing rendering recovery.
+        const bool init_ok = flush_init_locked(cb->submit_seq);
+        cb->shadow_record_error |= !init_ok;
     }
     // The buffer's earlier chunks, pool and parallel sub-encoders (recording of `cb` has ended: nothing adds to them).
     CmdOwnedHandles owned = take_cmd_handles(cb);
