@@ -41,3 +41,18 @@ The port's own diagnostic explains why: at a 30 fps cap the GPU has nothing queu
 the frame limiter's wait), so the fragment work VRS reduces is not the bound. VRS has to be judged at limit 60,
 where the render is GPU-bound (39.89 average measured there without VRS), and against the image quality: 2x2
 shades four pixels per fragment sample, which the MetalFX temporal pass has to reconstruct.
+
+### VRS at limit 60: identical, and the reason is in the gap log
+
+| config | avg | min | max |
+|---|---:|---:|---:|
+| limit 60, no VRS (cool) | 39.89 | 39.32 | 40.53 |
+| limit 60, VRS 2x2 | 39.90 | 39.35 | 40.51 |
+
+The two runs differ by 0.01 fps. The port's gap log then shows why: with the limit at 60 the GPU still has nothing
+queued 88% of the time (16.7 ms per frame), and the longest gap is **between frames** - "not created 22.7 ms" - i.e.
+the next frame is not submitted by the CPU for that long, while command encoding itself takes 0.4 ms. The game is
+CPU-side bound in this configuration, not fragment bound, so a fragment-rate lever cannot show up.
+
+Conclusion: VRS stays in the runtime behind the marker (implemented, verified active, harmless), but it is not a win
+for this game at 720p. The next lever is the CPU side of the translation, not the GPU.
