@@ -586,6 +586,29 @@ class MainActivity : Activity() {
             if (wideSw.isChecked != live.widescreen) wideSw.isChecked = live.widescreen
             resolutionBtn.text = resolutionLabel()
         }
+        if ("SM8850".equals(Build.SOC_MODEL, ignoreCase = true)) {
+            pic.addView(ui.body(
+                tr("GPU-bound profile for Snapdragon 8 Elite Gen 5: uses 720p at the phone's full aspect ratio and turns " +
+                    "Low latency off. Compared with 1080p wide, this draws about 56% fewer output pixels; " +
+                    "image detail is softer, and the FPS gain depends on the scene and temperature. You can change " +
+                    "resolution and latency again at any time.",
+                    "Профіль під обмеження GPU для Snapdragon 8 Elite Gen 5: 720p у пропорціях екрана телефона і " +
+                    "вимкнена низька затримка. Порівняно з 1080p на широкому екрані це приблизно на 56% менше " +
+                    "пікселів; деталізація нижча, а приріст FPS залежить від сцени й температури. Роздільність і " +
+                    "затримку можна змінити будь-коли."),
+                Cyber.DIM, 11f,
+            ))
+            pic.addView(ui.primary(tr("Try SM8850 performance profile · 720p", "Спробувати профіль SM8850 · 720p"), Cyber.YELLOW) {
+                renderHeight = 720
+                live.widescreen = true
+                live.lowLatency = false
+                savePrefs()
+                resolutionBtn.text = resolutionLabel()
+                liveSync.forEach { it() }
+                refreshStatus()
+                Toast.makeText(this, tr("720p performance profile applied", "Профіль 720p застосовано"), Toast.LENGTH_SHORT).show()
+            }, ui.full(View(this), 8))
+        }
         val (fpsBox, fpsBar) = ui.slider(tr("FPS limit", "Ліміт FPS"), LiveSettings.FPS_SLIDER_OFF, LiveSettings.FPS_LIMIT_MAX,
             LiveSettings.fpsToSlider(live.fpsLimit), { LiveSettings.fpsSliderText(it) },
             onChange = { live.fpsLimit = LiveSettings.fpsFromSlider(it) },

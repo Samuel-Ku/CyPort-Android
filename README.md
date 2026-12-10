@@ -152,6 +152,8 @@ check lands.
   for now, see the Adreno 840 section).
 - In-game overlay: HUD (FPS, temperatures, CPU / GPU / RAM load), per-group graphics presets, upscaler, frame
   generation, FPS limit, CPU core selection, GPU Turbo, low latency, Android ADPF hints.
+- On Snapdragon 8 Elite Gen 5 (`SM8850`), the launcher offers a reversible 720p performance profile that preserves
+  the phone's aspect ratio and disables low latency; it reduces output pixels by about 56% from 1080p wide.
 - On-screen gamepad, plus USB / Bluetooth controllers.
 - An offline GOG Galaxy shim, so the game and its DLC start without the GOG client.
 - English interface by default, Ukrainian available (the EN / UA switch at the top of the launcher).
