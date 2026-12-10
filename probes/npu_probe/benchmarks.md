@@ -26,3 +26,18 @@ Thermal context is part of the record - it changed the result by more than the c
 1. Let the phone cool (the launcher benchmark heats the battery past 43 C within one run).
 2. Record `tools/bench_thermal.sh` before and after, and `--watch` during the run.
 3. Compare only runs with the same configuration AND a similar thermal state.
+
+| 7 | 12-10 | VRS 2x2 + Quality + FG, limit 30, 1280x720 | 39.95 | 39.34 | 40.57 | 33.9 C | 0 (ADPF headroom 0.47) | VRS on, no gain at a 30 fps cap |
+| 6 | 12-10 | Quality + FG, limit 30, 1280x720 | 41.19 | 37.32 | 59.72 | 43.8 C | 1 | no VRS, warm |
+
+## VRS (2026-12-10): implemented, active, and not the lever at a 30 fps cap
+
+The port now enables VK_KHR_fragment_shading_rate and chains the shading-rate state into every graphics pipeline
+(marker cyport_vrs, "2x2" tested). Device log confirms extension 1, pipeline state 1, primitive 1, attachment 1 ->
+usable, with zero pipeline-creation failures. The benchmark at limit 30 came out 39.95/39.34/40.57 against
+41.19/37.32/59.72 without it - the spread is tighter, the average is the same within noise.
+
+The port's own diagnostic explains why: at a 30 fps cap the GPU has nothing queued 93% of the time (31 ms per frame,
+the frame limiter's wait), so the fragment work VRS reduces is not the bound. VRS has to be judged at limit 60,
+where the render is GPU-bound (39.89 average measured there without VRS), and against the image quality: 2x2
+shades four pixels per fragment sample, which the MetalFX temporal pass has to reconstruct.
