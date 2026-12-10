@@ -130,3 +130,23 @@ Build and run:
 
 Next: milestone 1 (the port's real frames, correct formats/strides both ways) and milestone 2 (a model worth
 running - the composed test graph is a placeholder; the FSR4 W8A8 context for v81 is the long pole).
+
+## The next technical unknown: a real model in the daemon
+
+The daemon executes the composed test graph. The model worth running is a **cached context binary** (`out/anime720.bin.bin`
+on the phone for the placeholder, a regenerated FSR4 W8A8 context for the real thing), which needs a different load
+path than the compose-from-model-library one:
+
+1. `api.contextCreateFromBinary(backend, device, nullptr, bin.data(), bin.size(), &context, nullptr, nullptr)`
+2. discover the graph names (`QnnContext_getBinaryInfo` in the interface table), `api.graphRetrieve(context, name, &graph)`
+3. create the IO tensors for the graph - this is the part without a documented one-call answer in QAIRT 2.53: the
+   interface has `QnnTensor_createContextTensor` / `createGraphTensor` but no obvious graph-tensor enumeration, so
+   the tensor names/ids have to be read from the DLC or from `qnn-context-binary-generator` output.
+
+`qnn-net-run --retrieve_context out/anime720.bin.bin --backend libQnnHtp.so ...` does exactly this and works on the
+phone, so its argument handling is the reference to copy. Until that path is wired, the daemon's bridge numbers
+(0.53 ms round trip, 200/200) stand on the test graph, and the anime720 inference itself is measured separately at
+~1.4 ms (qnn-throughput-net-run).
+
+Milestone 1 (the port's real frames) does not depend on this: it only needs the daemon to accept two dmabufs of the
+right size, which it already does.
