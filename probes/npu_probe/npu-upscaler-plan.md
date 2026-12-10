@@ -240,3 +240,19 @@ other open piece named earlier.
 Artifacts on this machine, gitignored: `work/fsr4-model/` (scripts + i8_quality sources), `work/artifacts/`
 (`fsr4_quality_weights.npz`, `graph_spec.json`, `fsr4_i8_1080.onnx`), `/tmp/ffx-mirror/` (SDK layout for the
 extractor), `/tmp/qairt-libs/` (the loader shims), `/tmp/qairt-venv/` (Python 3.12 env).
+
+### The remaining blocker, precisely
+
+`qairt-quantizer` is the only missing tool. Our QAIRT 2.53 staging has qairt-converter, qnn-model-lib-generator,
+qnn-context-binary-generator, qnn-net-run - not the quantizer, the DLC info/prepare tools. The public
+`qualcomm/qai-appbuilder` releases carry only a renamed Genie subset (the 2.51.40 asset is 4 MB of Windows arm64
+Genie DLLs), so the full SDK still comes from the Qualcomm Software Center (account required, Community Edition
+free): https://softwarecenter.qualcomm.com/catalog/item/Qualcomm_AI_Runtime_Community
+
+With the full SDK the reference chain applies directly:
+`qairt-converter` (float DLC) -> `qairt-quantizer` (A8/A8 with a calibration list of synthetic 540p frames) ->
+`qnn-context-binary-generator` on the phone (V81, O:3, vtcm 8 MB) -> `qnn-net-run` latency -> daemon -> port passes.
+
+Tried and ruled out tonight: encodings via `--quantization_overrides` (hand-built from the QDQ nodes, keyed by every
+edge spelling - the converter still leaves every op in float); DLC record editing through the pybind container
+(`open_container` exposes only raw records, not tensor encodings); a public QAIRT zip (not the full SDK).
