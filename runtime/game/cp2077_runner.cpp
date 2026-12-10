@@ -998,6 +998,19 @@ void apply_cp2077_patches(loader::LoadedImage* main_img, bool ray_tracing) {
         patches.push_back({"rt_working_set_gate", 0x03a71d20ULL, 0xeb19013fu, 0xf100013fu});
     }
     const auto base = static_cast<uintptr_t>(main_img->base);
+    // The Steam release of 2.5.0 for Mac is the same code linked in another order. The memory-pool sizes sit 0x20
+    // later there (the three words are checked at their new place before anything moves); the other patches below are
+    // still at their GOG addresses, so on Steam they find other code and skip themselves.
+    {
+        const auto word = [&](uint64_t off) { return *reinterpret_cast<const uint32_t*>(base + off); };
+        if (word(0x0000ee28ULL) != 0xd2c00088u && word(0x0000ee48ULL) == 0xd2c00088u && word(0x0000ee88ULL) == 0xd2c00209u &&
+            word(0x0000eeccULL) == 0xd2c00109u) {
+            CYP_LOGI(kTag, "Steam build of the game: memory-pool patches at their Steam addresses (+0x20)");
+            for (auto& p : patches) {
+                if (std::strncmp(p.name, "pool_", 5) == 0) p.vm_off += 0x20;
+            }
+        }
+    }
     std::vector<VerifiedInsnPatch> fsr3_upscaler_group;  // FSR 3 in Resolution Scaling, one group after the single patches
     {
         // The same device capability function stores "MetalFX Frame Interpolation supported" (device data + 0x10,

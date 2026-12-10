@@ -307,7 +307,48 @@ std::string derive_game_root() {
     return ".";
 }
 
+// The Steam release of the same macOS build loads libGameServicesSteam.dylib instead (libsteam_api.dylib behind it, which
+// wants a running Steam client). The same offline entry points serve it; only the platform name and how a DLC is
+// recognised differ. Set when the game opens the Steam services library.
+bool g_steam_services = false;
+
+bool file_present(const std::string& rel) {
+    const std::string mapped = remap_darwin_path((derive_game_root() + "/" + rel).c_str());
+    return ::access(mapped.c_str(), F_OK) == 0;
+}
+
+// Phantom Liberty in the Steam build: the game asks for the application_id that
+// r6/publishing/mac/steam/additional-content/addonDescriptions.xml binds to product EP1; it is installed when its
+// archives are (Steam has no goggame-*.info).
+bool is_steam_dlc_installed(const char* id, std::string* out_matched) {
+    if (!id || id[0] == '\0') return false;
+    const std::string xml_path =
+        remap_darwin_path((derive_game_root() + "/r6/publishing/mac/steam/additional-content/addonDescriptions.xml").c_str());
+    std::string xml;
+    if (FILE* f = std::fopen(xml_path.c_str(), "rb")) {
+        char buf[4096];
+        size_t n;
+        while ((n = std::fread(buf, 1, sizeof(buf), f)) > 0) xml.append(buf, n);
+        std::fclose(f);
+    }
+    const auto product = xml.find("<product id=\"EP1\">");
+    const auto product_end = product == std::string::npos ? std::string::npos : xml.find("</product>", product);
+    const auto binding = product == std::string::npos ? std::string::npos : xml.find("application_id=\"", product);
+    if (binding == std::string::npos || binding > product_end) return false;
+    const auto start = binding + std::strlen("application_id=\"");
+    const std::string ep1_id = xml.substr(start, xml.find('"', start) - start);
+    if (ep1_id != id) return false;
+    for (const char* rel : {"archive/mac/ep1/ep1.addcont_keystone", "archive/mac/ep1/ep1_2_gamedata.archive"}) {
+        if (file_present(rel)) {
+            if (out_matched) *out_matched = rel;
+            return true;
+        }
+    }
+    return false;
+}
+
 bool is_gog_dlc_installed(const char* id, std::string* out_matched) {
+    if (g_steam_services) return is_steam_dlc_installed(id, out_matched);
     if (!id || id[0] == '\0') return false;
     const std::string root = derive_game_root();
     const std::string info_name = std::string("goggame-") + id + ".info";
@@ -343,7 +384,8 @@ bool is_gog_dlc_installed(const char* id, std::string* out_matched) {
 }
 
 int gog_GetLibraryVersion() { return 1; }
-const char* gog_GetPlatformName() { return "GOG"; }
+// The game reads r6/publishing/mac/<platform in lower case>/additional-content/addonDescriptions.xml.
+const char* gog_GetPlatformName() { return g_steam_services ? "Steam" : "GOG"; }
 
 int gog_Initialize(void* /*realloc_fn*/, void* /*free_fn*/) {
     CYP_LOGI(kGogTag, "GameServicesGOG(offline): Initialize() -> ok");
@@ -438,12 +480,21 @@ void gog_SaveDataToCloud(void*, void*, void*, void*, uint32_t, void*, void*) {}
 bool gog_FetchCloudSavedGameData(void*, void*, void*, void*) { return false; }
 bool gog_DeleteCloudSavedGameData(void*, void*, void*, void*) { return false; }
 
+bool ends_with(const std::string& p, const char* suffix) {
+    const size_t slen = std::strlen(suffix);
+    return p.size() >= slen && p.compare(p.size() - slen, slen, suffix) == 0;
+}
+
+// GOG's or Steam's game-services library: both are served offline by the entry points below.
 bool is_gog_services_image(const loader::LoadedImage* img) {
     if (!img) return false;
     const std::string& p = img->parsed.path;
-    const char* suffix = "libGameServicesGOG.dylib";
-    const size_t slen = std::strlen(suffix);
-    return p.size() >= slen && p.compare(p.size() - slen, slen, suffix) == 0;
+    if (ends_with(p, "libGameServicesSteam.dylib")) {
+        if (!g_steam_services) CYP_LOGI(kGogTag, "Steam build: libGameServicesSteam.dylib served by the offline shim (platform Steam)");
+        g_steam_services = true;
+        return true;
+    }
+    return ends_with(p, "libGameServicesGOG.dylib");
 }
 
 void* lookup_offline_gog_symbol(const char* sym) {
