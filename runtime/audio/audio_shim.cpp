@@ -1,4 +1,5 @@
 #include "audio_shim.hpp"
+#include "game/cp2077_build.hpp"
 
 #ifdef __ANDROID__
 #include <aaudio/AAudio.h>
@@ -1478,8 +1479,12 @@ void apply_output_mode(const loader::LoadedImage& main_img) {
     //   mov w9,#0 ; ...         <- spatial = 0: clears flag bits 1|2 at sink+0x93, then the non-spatial setup
     // The b.ne becomes a nop, so the sink always takes the non-spatial path. The words around it, the panning-rule
     // call included, are compared first; another build of the game is left as it is.
-    constexpr uint64_t kWindowVm = 0x100498ff4ULL;
-    constexpr uint64_t kBranchVm = 0x100499010ULL;
+    // GOG addresses; cp2077_build gives the running build's (the words are the same in both builds).
+    constexpr uint64_t kGogWindowVm = 0x100498ff4ULL;
+    constexpr uint64_t kGogBranchVm = 0x100499010ULL;
+    cp2077::build::detect(static_cast<uintptr_t>(main_img.base));
+    const uint64_t kWindowVm = 0x100000000ULL + cp2077::build::at(kGogWindowVm - 0x100000000ULL);
+    const uint64_t kBranchVm = kWindowVm + (kGogBranchVm - kGogWindowVm);
     constexpr uint32_t kNop = 0xd503201fu;
     static constexpr std::array<uint32_t, 20> kExpected = {
         0xb9400689u, 0xf9400a68u, 0x3940210au, 0x7100055fu, 0x7a420ae0u, 0x5288202au, 0x7a4a0124u,
@@ -1487,7 +1492,7 @@ void apply_output_mode(const loader::LoadedImage& main_img) {
         0x52800009u, 0x39424e6au, 0x121d754au, 0x2a09054au, 0x2a09014au, 0x39024e6au, 0x35000209u, 0x1400001cu,
         0xf9400660u, 0xf9400008u, 0xf9404d08u, 0xd63f0100u,
     };
-    constexpr size_t kBranchIdx = (kBranchVm - kWindowVm) / 4;
+    constexpr size_t kBranchIdx = (kGogBranchVm - kGogWindowVm) / 4;
     static_assert(kBranchIdx < kExpected.size());
 
     if (g_legacy_spatial.load(std::memory_order_relaxed)) {

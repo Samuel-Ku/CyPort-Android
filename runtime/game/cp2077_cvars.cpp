@@ -1,4 +1,5 @@
 #include "cp2077_cvars.hpp"
+#include "cp2077_build.hpp"
 
 #include <cerrno>
 #include <cstdio>
@@ -20,8 +21,9 @@ namespace {
 
 constexpr const char* kTag = "CYP_CVAR";
 
-// Offsets from the image base (vmaddr - 0x100000000) in the game build this runtime targets. attach() compares
-// the constructor's instruction words first: another build gets no offsets at all.
+// Offsets from the image base (vmaddr - 0x100000000) in the GOG build; cp2077_build gives the running build's (the
+// Steam release has them elsewhere). attach() compares the constructor's instruction words first: an unknown build
+// gets no offsets at all.
 constexpr uintptr_t kCtorOff = 0x12BE4A4;  // config variable base constructor (stores vtable, name, group, flags)
 constexpr uint32_t kCtorWords[7] = {0xD0032DE8, 0x91066108, 0xA9000808, 0xA901FC1F,
                                     0xF9000801, 0x3900A003, 0xD65F03C0};
@@ -84,7 +86,7 @@ uint32_t fnv1a(uint32_t h, const char* s) {
 // The config system object, or 0 while the game has not created it yet.
 uintptr_t config_system() {
     uintptr_t global = 0, sys = 0;
-    if (!peek(g_base + kSystemSlotOff, &global, sizeof(global)) || !in_image(global, sizeof(uintptr_t))) return 0;
+    if (!peek(g_base + cp2077::build::at(kSystemSlotOff), &global, sizeof(global)) || !in_image(global, sizeof(uintptr_t))) return 0;
     if (!peek(global, &sys, sizeof(sys))) return 0;
     return sys;
 }
@@ -137,14 +139,14 @@ uintptr_t find_var(const char* group, const char* name, const char** why) {
 Type detect_type(uintptr_t var, uintptr_t* vtable_off) {
     const uintptr_t vt = *reinterpret_cast<const uintptr_t*>(var);
     *vtable_off = vt - g_base;
-    if (vt == g_base + kVtBool) return Type::Bool;
-    if (vt == g_base + kVtFloat) return Type::Float;
-    if (vt == g_base + kVtInt) return Type::Int;
+    if (vt == g_base + cp2077::build::at(kVtBool)) return Type::Bool;
+    if (vt == g_base + cp2077::build::at(kVtFloat)) return Type::Float;
+    if (vt == g_base + cp2077::build::at(kVtInt)) return Type::Int;
     if (!in_image(vt, 0x30)) return Type::Unknown;
     const uintptr_t setter = *reinterpret_cast<const uintptr_t*>(vt + 0x20);
-    if (setter == g_base + kSetBool) return Type::Bool;
-    if (setter == g_base + kSetFloat) return Type::Float;
-    if (setter == g_base + kSetInt) return Type::Int;
+    if (setter == g_base + cp2077::build::at(kSetBool)) return Type::Bool;
+    if (setter == g_base + cp2077::build::at(kSetFloat)) return Type::Float;
+    if (setter == g_base + cp2077::build::at(kSetInt)) return Type::Int;
     return Type::Unknown;
 }
 
@@ -343,21 +345,27 @@ void attach(uintptr_t image_base, size_t image_span, const char* command_file) {
     g_base = image_base;
     g_span = image_span;
     g_usable = false;
-    if (!in_image(image_base + kCtorOff, sizeof(kCtorWords)) || !in_image(image_base + kSystemSlotOff, 8)) {
+    cp2077::build::detect(image_base);
+    const uintptr_t ctor = image_base + cp2077::build::at(kCtorOff);
+    if (!in_image(ctor, sizeof(kCtorWords)) || !in_image(image_base + cp2077::build::at(kSystemSlotOff), 8)) {
         CYP_LOGW(kTag, "Config variables: the image (%p, span 0x%zx) does not reach the expected offsets; in-game "
                  "graphics presets are off", reinterpret_cast<void*>(image_base), image_span);
         return;
     }
-    if (std::memcmp(reinterpret_cast<const void*>(image_base + kCtorOff), kCtorWords, sizeof(kCtorWords)) != 0) {
-        const auto* w = reinterpret_cast<const uint32_t*>(image_base + kCtorOff);
+    bool ctor_known = true;
+    for (size_t i = 0; ctor_known && i < 7; ++i) {
+        ctor_known = reinterpret_cast<const uint32_t*>(ctor)[i] == cp2077::build::word(kCtorOff + 4 * i, kCtorWords[i]);
+    }
+    if (!ctor_known) {
+        const auto* w = reinterpret_cast<const uint32_t*>(ctor);
         CYP_LOGW(kTag, "Config variables: the constructor at image+0x%llx is %08x %08x %08x ..., not the known game "
                  "build's; in-game graphics presets are off",
                  static_cast<unsigned long long>(kCtorOff), w[0], w[1], w[2]);
         return;
     }
     g_usable = true;
-    CYP_LOGI(kTag, "Config variables: game build recognised (image %p, %zu MiB); the registry is read on demand",
-             reinterpret_cast<void*>(image_base), image_span >> 20);
+    CYP_LOGI(kTag, "Config variables: game build recognised (%s, image %p, %zu MiB); the registry is read on demand",
+             cp2077::build::name(), reinterpret_cast<void*>(image_base), image_span >> 20);
     if (command_file && command_file[0] != '\0') {
         std::thread(command_file_main, std::string(command_file)).detach();
         CYP_LOGI(kTag, "Config variables: commands are read from %s (set / scale / reset / get Group/Name ...)",
