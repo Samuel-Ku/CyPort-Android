@@ -39,3 +39,19 @@ and one start.
 
 Debug tab (ВІДЛАДКА) gained two toggles: `robustBufferAccess` and "Перевірка меж малювання" (DRAW BOUNDS lines
 in the log). Both are for artefact hunts, not gameplay; they cost fps while on.
+
+## Outcome on the phone (2026-12-10, build 0.1.363)
+
+- Baseline, marker absent: `Indexed draw split ... OFF -- not Adreno 830 (only the 830 hangs) | GPU model 0x840,
+  Turnip yes, Mesa 26.3.0-devel`. The auto gate is Adreno 830 only, as upstream intended.
+- Marker "1" is NOT "on": a number in the file is the chunk size, so 1 became the 16-index minimum and the runtime
+  split 7875 draws into 2.27 million chunks with 2.26 million barriers in ten seconds - a good reminder that the
+  marker takes either words ("on", "nowait", "off") or a chunk size.
+- Marker "on" (default 6144): forced ON, and in gameplay it split 2475 draws into 5550 chunks with 3075 barriers per
+  ten seconds. No DEVICE_LOST, no RBBM/GPC error, no crash: the workaround is harmless on this GPU.
+- The in-game benchmark is not a useful test for it: its scene produced **0 draws above 6144 indices**, so the split
+  does nothing there. Its result (29.64 avg with FSR 3, 540p, no frame generation) is a different configuration and
+  not comparable to the MetalFX Quality + frame generation runs (59.55 avg / 56.07 min).
+
+Conclusion: keep the split auto (off on 840, on for 830), and use the marker only if a large-draw hang ever shows up
+on this phone. Nothing in the test argues for enabling it by default here.
