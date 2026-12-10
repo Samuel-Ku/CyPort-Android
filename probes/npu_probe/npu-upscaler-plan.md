@@ -150,3 +150,27 @@ phone, so its argument handling is the reference to copy. Until that path is wir
 
 Milestone 1 (the port's real frames) does not depend on this: it only needs the daemon to accept two dmabufs of the
 right size, which it already does.
+
+## After reading the fsr4-hexagon whitepaper (2026-12-11, night)
+
+Full extraction in `fsr4-whitepaper-extract.md`. The short version that changes this plan:
+
+- Their +22% is **native 1080p vs 540p internal + upscaler**, not NPU-upscaler vs GPU-upscaler at equal internal
+  resolution. Our profile already renders internally at ~853x480 for a 720p output, so the raster saving left on the
+  table is small, while FSR4's GPU-side passes (feature + post + RCAS, ~12.5 ms on their older Adreno) would be the
+  new cost. At 720p output the honest expectation is a **quality play, not a framerate win**.
+- Their pitfalls are ours to avoid: ION rather than DMA_BUF registration when the latter misbehaves; keep the
+  GPU->NPU tensor small and int8 (writes cost ~10x, reads are free); do not bundle libcdsprpc; DCVS vote; per-
+  resolution model builds; temporal history must actually be fed back.
+- Our Vulkan port is strictly better placed than their GL stack for the bridge (AHB imported as a VkImage already
+  exists, and the abstract-socket fd bridge is proven at 0.53 ms), and our v81 HTP should be ~2x their v73.
+- The deployment blocker stands: the daemon needs the shell domain.
+
+Consequence: before writing any port-side pass, do step 1 of `fsr4-whitepaper-extract.md` section 6 - prove the
+FSR4 W8A8 context can be built for HTP v81 at all (AMD FidelityFX SDK 2.0.0 -> W8A8 -> ONNX -> DLC -> context
+binary). If that pipeline does not work, the rest of the plan is moot.
+
+Alternative use of the same NPU budget, if the upscaler turns out to be a quality-only play: a **neural frame
+interpolator** behind our existing FG seam. A learned in-between frame adds a presented frame where our FSR3-style FG
+already operates, and the NPU's 1-4 ms is cheap next to the GPU passes an upscaler needs. No model exists for it in
+our tree yet - that is the same "model" risk as FSR4, but the integration surface is simpler.

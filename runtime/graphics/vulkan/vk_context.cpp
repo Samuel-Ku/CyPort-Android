@@ -357,6 +357,53 @@ bool VkContext::init(ANativeWindow* window, uint32_t width, uint32_t height, con
         }
     }
 
+    // Advertising QCOM image processing is not enough: the exact color and weight formats also need the right
+    // optimal-tiling feature bits. This only queries the physical device; it does not enable the extension.
+    if (avail_set.count(VK_QCOM_IMAGE_PROCESSING_EXTENSION_NAME) &&
+        (props.apiVersion >= VK_API_VERSION_1_3 || avail_set.count(VK_KHR_FORMAT_FEATURE_FLAGS_2_EXTENSION_NAME)) &&
+        vkGetPhysicalDeviceFeatures2 && vkGetPhysicalDeviceProperties2 && vkGetPhysicalDeviceFormatProperties2) {
+        VkPhysicalDeviceImageProcessingFeaturesQCOM image_proc{};
+        image_proc.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_PROCESSING_FEATURES_QCOM;
+        VkPhysicalDeviceFeatures2 image_features{};
+        image_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+        image_features.pNext = &image_proc;
+        vkGetPhysicalDeviceFeatures2(physical_device_, &image_features);
+        VkPhysicalDeviceImageProcessingPropertiesQCOM image_limits{};
+        image_limits.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_PROCESSING_PROPERTIES_QCOM;
+        VkPhysicalDeviceProperties2 image_props{};
+        image_props.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+        image_props.pNext = &image_limits;
+        vkGetPhysicalDeviceProperties2(physical_device_, &image_props);
+        CYP_LOGI(kTag,
+                 "QCOM image processing (query only): weighted=%u box=%u block_match=%u; "
+                 "weights max %ux%u/%u phases, box max %ux%u",
+                 image_proc.textureSampleWeighted, image_proc.textureBoxFilter, image_proc.textureBlockMatch,
+                 image_limits.maxWeightFilterDimension.width, image_limits.maxWeightFilterDimension.height,
+                 image_limits.maxWeightFilterPhases, image_limits.maxBoxFilterBlockSize.width,
+                 image_limits.maxBoxFilterBlockSize.height);
+        constexpr struct { VkFormat format; const char* name; } kFormats[] = {
+            {VK_FORMAT_B10G11R11_UFLOAT_PACK32, "B10G11R11_UFLOAT_PACK32"},
+            {VK_FORMAT_R16G16B16A16_SFLOAT, "R16G16B16A16_SFLOAT"},
+            {VK_FORMAT_R8G8B8A8_UNORM, "R8G8B8A8_UNORM"},
+            {VK_FORMAT_R16G16_SFLOAT, "R16G16_SFLOAT"},
+            {VK_FORMAT_R16_SFLOAT, "R16_SFLOAT"},
+            {VK_FORMAT_R32_SFLOAT, "R32_SFLOAT"},
+        };
+        for (const auto& f : kFormats) {
+            VkFormatProperties3 flags{};
+            flags.sType = VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_3;
+            VkFormatProperties2 fmt{};
+            fmt.sType = VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_2;
+            fmt.pNext = &flags;
+            vkGetPhysicalDeviceFormatProperties2(physical_device_, f.format, &fmt);
+            const auto has = [&](VkFormatFeatureFlags2 bit) { return (flags.optimalTilingFeatures & bit) ? 1u : 0u; };
+            CYP_LOGI(kTag, "QCOM image processing optimal %s: weighted_input=%u weight_table=%u box=%u block_match=%u",
+                     f.name, has(VK_FORMAT_FEATURE_2_WEIGHT_SAMPLED_IMAGE_BIT_QCOM),
+                     has(VK_FORMAT_FEATURE_2_WEIGHT_IMAGE_BIT_QCOM), has(VK_FORMAT_FEATURE_2_BOX_FILTER_SAMPLED_BIT_QCOM),
+                     has(VK_FORMAT_FEATURE_2_BLOCK_MATCHING_BIT_QCOM));
+        }
+    }
+
     std::vector<const char*> dev_exts;
     if (surface_ != VK_NULL_HANDLE && avail_set.count(VK_KHR_SWAPCHAIN_EXTENSION_NAME)) {
         dev_exts.push_back(VK_KHR_SWAPCHAIN_EXTENSION_NAME);

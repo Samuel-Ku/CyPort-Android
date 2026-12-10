@@ -22,6 +22,7 @@ LAYER = re.compile(
     r"com\.cyport\.android\.GameActivity\]\(BLAST\)#\d+)"
 )
 ROW = re.compile(r"\s*(\d+)\s+(\d+)\s+(\d+)\s*")
+M3_CLOCK_RANGE = re.compile(r"mono_ns=\[(\d+),(\d+)\)")
 
 
 def parse_latency(text):
@@ -108,6 +109,26 @@ def summarize(polls, start_ns, end_ns):
     }
 
 
+def correlate_m3(display_intervals, log):
+    """Return overlaps in the device monotonic clock, never an inferred cause."""
+    gpu = []
+    for i, line in enumerate(log, 1):
+        if "(M3), longest:" not in line:
+            continue
+        for a, b in M3_CLOCK_RANGE.findall(line):
+            begin, end = int(a), int(b)
+            if begin < end:
+                gpu.append((i, begin, end))
+    matches = []
+    for a, b in display_intervals:
+        for line, g0, g1 in gpu:
+            ns = min(b, g1) - max(a, g0)
+            if ns > 0:
+                matches.append({"display_ns": [a, b], "gpu_gap_ns": [g0, g1], "log_line": line,
+                                "overlap_ms": ns / 1e6, "overlap_fraction": ns / (b - a)})
+    return sorted(matches, key=lambda row: (-row["overlap_ms"], row["log_line"]))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
@@ -120,6 +141,7 @@ def main():
     report.add_argument("polls", type=Path)
     report.add_argument("--start-ns", type=int, required=True)
     report.add_argument("--end-ns", type=int, required=True)
+    report.add_argument("--m3-log", type=Path, help="matching runtime log with mono_ns gap ranges")
     args = parser.parse_args()
     if args.command == "capture":
         if not 0 < args.seconds <= 600 or not .25 <= args.interval <= 2:
@@ -130,7 +152,11 @@ def main():
             parser.error("invalid scene bounds")
         try:
             with args.polls.open(encoding="utf-8") as f:
-                print(json.dumps(summarize(map(json.loads, f), args.start_ns, args.end_ns), indent=2))
+                result = summarize(map(json.loads, f), args.start_ns, args.end_ns)
+            if args.m3_log:
+                with args.m3_log.open(encoding="utf-8", errors="replace") as log:
+                    result["m3_overlaps"] = correlate_m3(result["long_intervals_ns"], log)
+            print(json.dumps(result, indent=2))
         except ValueError as exc:
             parser.error(str(exc))
 
