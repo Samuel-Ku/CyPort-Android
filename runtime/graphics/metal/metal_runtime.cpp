@@ -4,6 +4,7 @@
 #include "../npu/npu_upscaler.hpp"
 #include "npu_pass.hpp"
 #include "gpu_upscale.hpp"
+#include "indexed_draw_split.hpp"
 
 #include <android/hardware_buffer.h>
 #include "metal_rt_guard.hpp"

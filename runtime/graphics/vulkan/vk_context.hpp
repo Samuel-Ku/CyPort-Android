@@ -149,6 +149,8 @@ public:
     // VK_KHR_ray_query. Set before init(). What the driver offers is logged either way; supports_ray_query() says
     // whether the device really got them.
     void set_ray_query_requested(bool on) { ray_query_requested_ = on; }
+    // ARM Mali only: ray query stays off there unless this is set (marker cyport_mali_rt; unverified on Mali).
+    void set_mali_ray_query(bool on) { mali_ray_query_ = on; }
     bool supports_ray_query() const { return has_ray_query_; }
     // VK_KHR_present_id2 / present_wait2 / VK_EXT_present_timing (experimental, default off): the device is created
     // with them and the swapchain's timing properties are logged; the pacer does not use them yet.
@@ -514,6 +516,7 @@ private:
     bool has_buffer_marker_ = false;
     PFN_vkCmdWriteBufferMarkerAMD write_buffer_marker_ = nullptr;
     bool ray_query_requested_ = false;
+    bool mali_ray_query_ = false;
     bool has_ray_query_ = false;
     bool present_timing_requested_ = false;
     bool has_present_id2_ = false;
