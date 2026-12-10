@@ -156,7 +156,8 @@ check lands.
   the phone's aspect ratio and disables low latency; it reduces output pixels by about 56% from 1080p wide.
 - On-screen gamepad, plus USB / Bluetooth controllers.
 - An offline GOG Galaxy shim, so the game and its DLC start without the GOG client.
-- English interface by default, Ukrainian available (the EN / UA switch at the top of the launcher).
+- CyPort interface in the same 19 languages as the game text packs. It follows the Android language by default,
+  with English as the fallback; the language menu can also pin a language or return to automatic selection.
 
 ## Requirements
 
@@ -181,6 +182,11 @@ check lands.
   (Steam), for LSFG frame generation. Choose it on the launcher's **GRAPHICS** tab. It is copied into the app's
   private storage and never leaves the phone. The game's MetalFX frame generation works without it.
 - Vulkan driver packages (Mesa Turnip builds in the adrenotools `.zip` format), installed on the **GRAPHICS** tab.
+- Game language is selected independently on the **SYSTEM** tab. Automatic mode follows the Android language when its
+  text pack is installed; otherwise it falls back to English. The selector lists all supported game text locales and
+  marks packs missing from the selected game folder. At launch the app updates only Cyberpunk's saved `OnScreen` and
+  `Subtitles` values, preserves the other settings and voice-over language, and exposes the selected locale through
+  CoreFoundation.
 
 ## Install and run
 

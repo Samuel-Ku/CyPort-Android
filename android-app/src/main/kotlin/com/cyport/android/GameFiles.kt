@@ -38,7 +38,7 @@ object GameFiles {
 
     const val EXE = "Cyberpunk2077.app/Contents/MacOS/Cyberpunk2077"
     /** A voice-over pack of any language the game ships (`lang_pl_voice.archive`, ...). */
-    private val VOICE_ARCHIVE = Regex("^lang_.+_voice\.archive$", RegexOption.IGNORE_CASE)
+    private val VOICE_ARCHIVE = Regex("^lang_.+_voice\\.archive$", RegexOption.IGNORE_CASE)
     // One entry list per manifest: GOG's game_files.tsv and Steam's game_files_steam.tsv.
     private val entries = HashMap<String, List<Entry>>()
 
