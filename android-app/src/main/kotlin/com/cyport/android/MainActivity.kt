@@ -378,6 +378,7 @@ class MainActivity : Activity() {
             .putBoolean(LogStorage.KEY_SHADER_DEBUG, shaderDebug)
             .putInt(LogStorage.KEY_RENDER_HEIGHT, renderHeight)
             .putString(LogStorage.KEY_VK_DRIVER, driverId)
+            .putString(GameLanguage.PREF_KEY, gameLanguage)
             .putBoolean(LogStorage.KEY_PERF_DIAG, perfDiag)
             .putBoolean(LogStorage.KEY_GPU_BREADCRUMBS, gpuBreadcrumbs)
             .putBoolean(LogStorage.KEY_PRESENT_TIMING, presentTiming)
@@ -1360,7 +1361,7 @@ class MainActivity : Activity() {
         col.addView(ram, ui.panelLp())
 
         val cpu = ui.panel(Cyber.YELLOW)
-        cpu.addView(ui.header("05", tr("CPU cores", "Ядра CPU"), "AFFINITY"))
+        cpu.addView(ui.header("06", tr("CPU cores", "Ядра CPU"), "AFFINITY"))
         val cpuStatus = ui.body("", Cyber.TEXT, 12f)
         fun cpuText() { cpuStatus.text = tr("Cores available to the game: ${live.cpuSummary()}", "Грі доступні ядра: ${live.cpuSummary()}") }
         cpuText()

@@ -69,6 +69,7 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
         const val EXTRA_AB_FLAGS = "ab_flags"
         const val EXTRA_LSFG_DLL = "lsfg_dll"                 // path of the player's Lossless.dll, "" = no frame gen
         const val EXTRA_GAME_RAM_MB = "game_ram_mb"           // memory the game is told the machine has; 0 = real
+        const val EXTRA_GAME_LANGUAGE = "game_language"       // locale exposed to the macOS game through CoreFoundation
         const val EXTRA_FILES_CHECK = "files_check"           // the launcher's game file check of this start, for the log
 
         /** Render width for `height` at the screen's aspect ratio (a multiple of 8). */
@@ -183,6 +184,7 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
     private lateinit var settingsPanel: GameSettingsPanel
     // The PSO compile screen has no game picture: its progress is the log, so the full HUD always shows there.
     private var psoWarmupOnly = false
+    private var gameLanguage = GameLanguage.EN_US
     private val hudMode: Int get() = if (psoWarmupOnly) LiveSettings.HUD_FULL_LOG else live.hudMode
 
     /** Adreno GPU load from kgsl sysfs (system-wide); null when SELinux denies the read on this device. */
@@ -657,6 +659,7 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
         perfDiag = intent.getBooleanExtra(EXTRA_PERF_DIAG, true)
         abFlags = intent.getIntExtra(EXTRA_AB_FLAGS, 0)
         psoWarmupOnly = intent.getBooleanExtra(EXTRA_PSO_WARMUP_ONLY, false)
+        gameLanguage = GameLanguage.sanitize(intent.getStringExtra(EXTRA_GAME_LANGUAGE))
         live = LiveSettings.load(this)
         activityManager = getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
 
@@ -1061,6 +1064,7 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
                 abFlags,
                 gpuBreadcrumbs,
                 presentTiming,
+                gameLanguage,
             )
             // The runtime is gone once nativeRunGame returned (it saved the pipeline cache and flushed the log
             // itself): nothing native may be called from here on.

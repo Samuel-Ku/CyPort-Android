@@ -52,6 +52,8 @@ object CyPortJni {
         // Experimental present timing (Debug tab switch, default off): VK_KHR_present_id2 / present_wait2 /
         // VK_EXT_present_timing; the runtime logs the swapchain timing properties.
         presentTiming: Boolean,
+        // Preferred macOS locale exposed to the game through CFLocaleCopyPreferredLanguages.
+        gameLocale: String,
     ): Int
 
     /**
