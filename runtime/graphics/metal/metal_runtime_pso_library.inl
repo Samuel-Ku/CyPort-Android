@@ -367,6 +367,19 @@ VkRenderPass compat_render_pass(const RtSignature& sig) {
     return rp;
 }
 
+// VK_KHR_fragment_shading_rate (marker cyport_vrs): chains the shading-rate state onto a pipeline create info when the
+// marker set a fragment size and the driver supports the extension. Both pipeline paths (full compile and pipeline
+// library link) call this, so a linked pipeline shades exactly like the full one replacing it.
+void chain_vrs_state(VkGraphicsPipelineCreateInfo& g, VkPipelineFragmentShadingRateStateCreateInfoKHR* storage) {
+    if (g_debug_opts.vrs_rate == 0 || g_vk == nullptr || !g_vk->caps().fragment_shading_rate) return;
+    storage->fragmentSize.width = static_cast<uint32_t>((g_debug_opts.vrs_rate >> 8) & 0xFFu);
+    storage->fragmentSize.height = static_cast<uint32_t>(g_debug_opts.vrs_rate & 0xFFu);
+    storage->combinerOps[0] = VK_FRAGMENT_SHADING_RATE_COMBINER_OP_REPLACE_KHR;
+    storage->combinerOps[1] = VK_FRAGMENT_SHADING_RATE_COMBINER_OP_KEEP_KHR;
+    storage->pNext = const_cast<void*>(g.pNext);
+    g.pNext = storage;
+}
+
 // Fixed-function state of a graphics pipeline: everything but the stages, the layout and the render pass. One
 // definition for the full compile and for the pipeline-library parts (metal_runtime_pso_gpl.inl), so a linked pipeline
 // and the full one replacing it carry the same state. Holds pointers into itself: not copyable.
@@ -381,6 +394,10 @@ struct GfxFixedState {
     BlendStates cbas{};
     VkPipelineColorBlendStateCreateInfo cb{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
     VkPipelineDepthStencilStateCreateInfo dss{VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
+    // VK_KHR_fragment_shading_rate: shade blocks of fragments instead of single pixels (marker cyport_vrs). Only the
+    // pipeline state is used; combiner REPLACE makes the size authoritative, KEEP leaves any other source alone.
+    VkPipelineFragmentShadingRateStateCreateInfoKHR vrs{
+        VK_STRUCTURE_TYPE_PIPELINE_FRAGMENT_SHADING_RATE_STATE_CREATE_INFO_KHR};
     uint32_t n_color = 0;
 
     GfxFixedState(bool rasterization_enabled, const RtSignature& sig, const BlendStates& blend,
@@ -455,6 +472,9 @@ struct GfxFixedState {
     }
     GfxFixedState(const GfxFixedState&) = delete;
     GfxFixedState& operator=(const GfxFixedState&) = delete;
+
+    // Chains the fragment shading rate state when the marker asked for it and the driver supports it.
+    void chain_vrs(VkGraphicsPipelineCreateInfo& g) { chain_vrs_state(g, &vrs); }
 
     void apply_all(VkGraphicsPipelineCreateInfo& g) const {
         g.pVertexInputState = &vi;
@@ -636,6 +656,7 @@ VkPipeline compile_graphics_pipeline_for_rp(
         gpci.stageCount = static_cast<uint32_t>(stages.size());
         gpci.pStages = stages.data();
         fx.apply_all(gpci);
+        fx.chain_vrs(gpci);
         gpci.layout = layout;
         gpci.renderPass = rp;
         if (g_perf_diag && g_vk->supports_executable_stats() && !cache_only) {

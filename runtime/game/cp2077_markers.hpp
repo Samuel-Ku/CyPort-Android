@@ -41,6 +41,10 @@ struct MarkerSettings {
     // cyport_anf: Adreno Neural Fusion frame generation (libanf.so). Opt-in: it is new, and the game must be unaffected
     // when the library is absent.
     bool anf_fg = false;
+
+    // cyport_mobile_profile: apply the mobile profile to the game's hidden settings (crowd density, motion blur,
+    // anisotropy, HDD mode) at launch, with a one-time backup of the player's file.
+    bool mobile_profile = false;
     int console_fps = 30;
     bool upscaler_npu = false;  // detect a legacy visible Hexagon request to warn that it is ignored
     bool upscaler_gpu = false;  // the Adreno fp16 implementation (gpu_upscale.*)
@@ -73,6 +77,9 @@ struct MarkerSettings {
     // cyport_split_indexed_draws (Mesa issue 17166, Adreno 830 + Turnip hang): 0 = no file (the runtime decides by
     // GPU and driver), 1 = "off", 2 = forced on, 3 = forced on without a barrier ("nowait"); threshold 0 = 6144.
     uint32_t split_indexed_draws = 0;
+    // cyport_vrs: fragment shading rate for the game's pipelines. 0 = no file; "1x2", "2x2", "2x4" = that fragment
+    // size (packed (width << 8) | height); "off" = explicitly off.
+    uint32_t vrs_rate = 0;
     uint32_t split_indexed_threshold = 0;
     bool mali_rt = false;           // cyport_mali_rt: ray query on ARM Mali too (off there by default, unverified)
     bool mali_draw_records = true;  // false = cyport_no_mali_draw_records (Mali forensic runs: no CPU draw records)

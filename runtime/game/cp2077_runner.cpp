@@ -3,6 +3,7 @@
 #include "bink_trace.hpp"
 #include "cp2077_cvars.hpp"
 #include "cp2077_markers.hpp"
+#include "cp2077_mobile_profile.hpp"
 #include "cp2077_memory_budget.hpp"
 
 #include <algorithm>
@@ -1987,6 +1988,7 @@ void configure_metal(const RunnerConfig& cfg, const MarkerSettings& m) {
     mdo.sync_test_serial = m.sync_test_serial;
     mdo.args_ring_delay = m.args_ring_delay;
     mdo.split_indexed_draws = m.split_indexed_draws;  // logged by the Metal layer once the GPU is known
+    mdo.vrs_rate = m.vrs_rate;                        // 0 = off, else the packed fragment size
     mdo.split_indexed_threshold = m.split_indexed_threshold;
     mdo.mali_draw_records = m.mali_draw_records;  // ARM Mali only (ensure_bindless_infra)
     // The launcher's Debug A/B switch does the same as the marker file (default 16 presents); the file's N wins.
@@ -2411,6 +2413,9 @@ int run_cp2077(const RunnerConfig& cfg) {
     prepare_fsr3_upscaler_option(cfg);
     const MarkerSettings markers = read_marker_settings(cfg.game_root, log_dir);
     apply_marker_switches(markers);
+    // Mobile profile (opt-in): the game's hidden settings the graphics menu never shows - crowd density, HDD mode,
+    // motion blur, anisotropy. Applied before the game reads them, with a one-time backup of the player's file.
+    apply_mobile_profile(cfg.data_dir, markers.mobile_profile);
     // 8 GB phone simulation: the game is told an 8 GB phone's RAM (when the setting is Auto) before anything sizes
     // itself from it (configure_metal's low-memory defaults, the memory budget); the balloon comes after Vulkan.
     if ((cfg.ab_flags & RunnerConfig::kExpRam8Gb) && darwin_reported_memory_override() == 0) {

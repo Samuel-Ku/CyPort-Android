@@ -355,6 +355,10 @@ VkPipeline gpl_link(CypMTLFunction* vs_fn, CypMTLFunction* fs_fn, bool raster, c
     g.pNext = &lci;
     g.layout = layout;
     g.renderPass = rp;
+    // The linked pipeline is the executable one: the fragment shading rate state belongs here, not on the parts.
+    VkPipelineFragmentShadingRateStateCreateInfoKHR vrs_state{
+        VK_STRUCTURE_TYPE_PIPELINE_FRAGMENT_SHADING_RATE_STATE_CREATE_INFO_KHR};
+    chain_vrs_state(g, &vrs_state);
     VkPipeline pipe = VK_NULL_HANDLE;
     const int64_t t0 = steady_now_ns();
     const VkResult r = vkCreateGraphicsPipelines(g_vk->device(), VK_NULL_HANDLE, 1, &g, nullptr, &pipe);

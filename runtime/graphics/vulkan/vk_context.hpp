@@ -117,6 +117,9 @@ public:
         bool tile_shading = false;
         bool tile_memory_heap = false;
         bool ray_query = false;
+        // VK_KHR_fragment_shading_rate usable: the extension AND the feature bit. The Metal layer can then create
+        // pipelines that shade fragments coarser than the pixel grid (marker cyport_vrs).
+        bool fragment_shading_rate = false;
         bool ray_tracing_pipeline = false;
         bool present_timing_enabled = false;
         std::string driver_name;

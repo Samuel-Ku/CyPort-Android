@@ -115,6 +115,10 @@ MarkerSettings read_marker_settings(const std::string& game_root, const std::str
         m.anf_fg = true;
         CYP_LOGW(kTag, "%s: Adreno Neural Fusion frame generation requested", p.c_str());
     }
+    if (const std::string p = marker("cyport_mobile_profile"); file_exists(p)) {
+        m.mobile_profile = true;
+        CYP_LOGW(kTag, "%s: the mobile profile will be applied to the game's hidden settings", p.c_str());
+    }
     if (const std::string p = marker("cyport_console"); file_exists(p)) {
         const auto words = read_words(p, 16);
         m.console_mode = true;
@@ -285,6 +289,21 @@ MarkerSettings read_marker_settings(const std::string& game_root, const std::str
                                               : "forced ON with a barrier between chunks",
                  m.split_indexed_threshold ? "" : "default ",
                  m.split_indexed_threshold ? m.split_indexed_threshold : 6144u);
+    }
+    // Fragment shading rate (VK_KHR_fragment_shading_rate): "1x2", "2x2", "2x4" or "off". Empty file = 2x2.
+    if (const std::string p = marker("cyport_vrs"); file_exists(p)) {
+        const std::string words = read_words(p, 16);
+        uint32_t w = 2, h = 2;
+        bool off = words.find("off") != std::string::npos;
+        const size_t x = words.find('x');
+        if (x != std::string::npos) {
+            const uint32_t a = static_cast<uint32_t>(std::strtoul(words.c_str(), nullptr, 10));
+            const uint32_t b = static_cast<uint32_t>(std::strtoul(words.c_str() + x + 1, nullptr, 10));
+            if (a && b) { w = a; h = b; }
+        }
+        m.vrs_rate = off ? 0u : ((w & 0xFFu) << 8) | (h & 0xFFu);
+        CYP_LOGW(kTag, "%s exists: fragment shading rate %s", p.c_str(),
+                 off ? "OFF" : (std::to_string(w) + "x" + std::to_string(h)).c_str());
     }
     // ARM Mali only (the runtime ignores both on other GPUs). Ray tracing is unverified on Mali and off there unless
     // this file exists.

@@ -145,6 +145,10 @@ struct MetalDebugOptions {
     // on with a barrier between chunks, 3 = forced on without it. Threshold in indices, 0 = 6144.
     uint32_t split_indexed_draws = 0;
     uint32_t split_indexed_threshold = 0;
+    // VK_KHR_fragment_shading_rate (marker cyport_vrs): shade fragments in blocks coarser than the pixel grid.
+    // Packed (width << 8) | height of the fragment size, 0 = off: 1x2 halves the vertical rate, 2x2 quarters the count.
+    // The game's edges are reconstructed by the MetalFX temporal upscaler, so the loss is mostly in the periphery.
+    uint32_t vrs_rate = 0;
     // ARM Mali only: forensic runs (GPU breadcrumbs) record each draw's buffer arguments on the CPU (Mali has no
     // VK_AMD_buffer_marker), so a DEVICE_LOST fault pointer found in game memory can be traced to the draws that were
     // given it. false = marker file cyport_no_mali_draw_records.

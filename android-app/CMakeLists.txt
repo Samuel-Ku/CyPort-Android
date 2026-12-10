@@ -68,6 +68,7 @@ add_library(cyport SHARED
     "${RUNTIME_DIR}/graphics/metal/metal_runtime.cpp"
     "${RUNTIME_DIR}/game/cp2077_runner.cpp"
     "${RUNTIME_DIR}/game/cp2077_markers.cpp"
+    "${RUNTIME_DIR}/game/cp2077_mobile_profile.cpp"
     "${RUNTIME_DIR}/game/bink_trace.cpp"
     "${RUNTIME_DIR}/game/cp2077_cvars.cpp"
     "${RUNTIME_DIR}/game/cp2077_build.cpp"

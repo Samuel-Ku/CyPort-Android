@@ -437,6 +437,15 @@ bool VkContext::init(ANativeWindow* window, uint32_t width, uint32_t height, con
         *query_tail = &icc_feat;
         query_tail = &icc_feat.pNext;
     }
+    // Fragment shading rate (marker cyport_vrs): shade fragments coarser than the pixel grid. Only the pipeline state
+    // is used (no shading-rate attachment, no primitive rate), which is all the game's passes need.
+    const bool vrs_ext = avail_set.count(VK_KHR_FRAGMENT_SHADING_RATE_EXTENSION_NAME) != 0;
+    VkPhysicalDeviceFragmentShadingRateFeaturesKHR vrs_feat{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADING_RATE_FEATURES_KHR};
+    if (vrs_ext) {
+        *query_tail = &vrs_feat;
+        query_tail = &vrs_feat.pNext;
+    }
     // Presentation timing (experimental, launcher "Present timing" in Debug): VK_KHR_present_id2, present_wait2 and
     // VK_EXT_present_timing. The NDK header is Vulkan 1.3, so the types come from vulkan_present_timing_ext.h. The
     // feature structs are queried only when asked for; enabling them does not change the present call yet, it only
@@ -471,6 +480,13 @@ bool VkContext::init(ANativeWindow* window, uint32_t width, uint32_t height, con
     vkGetPhysicalDeviceFeatures2(physical_device_, &feat2);
 
     has_dynamic_rendering_ = (vk13.dynamicRendering == VK_TRUE);
+    caps_.fragment_shading_rate = vrs_ext && vrs_feat.pipelineFragmentShadingRate == VK_TRUE;
+    if (vrs_ext) {
+        CYP_LOGI(kTag, "Fragment shading rate: extension 1, pipeline state %u, primitive %u, attachment %u -> %s",
+                 vrs_feat.pipelineFragmentShadingRate ? 1u : 0u, vrs_feat.primitiveFragmentShadingRate ? 1u : 0u,
+                 vrs_feat.attachmentFragmentShadingRate ? 1u : 0u,
+                 caps_.fragment_shading_rate ? "usable (marker cyport_vrs)" : "not usable");
+    }
     caps_.present_id2_feature = pid2_feat.presentId2 == VK_TRUE;
     caps_.present_wait2_feature = pwait2_feat.presentWait2 == VK_TRUE;
     caps_.present_timing_feature = ptiming_feat.presentTiming == VK_TRUE;
@@ -713,6 +729,14 @@ bool VkContext::init(ANativeWindow* window, uint32_t width, uint32_t height, con
     CYP_LOGI(kTag, "Shader module identifiers: extension=%u feature=%u requested=%u -> %s", smi_ext ? 1u : 0u,
              smi_ext ? smi_feat.shaderModuleIdentifier : 0u, module_ids_requested_ ? 1u : 0u,
              has_module_ids_ ? "ON (cache hits need no SPIR-V)" : "off");
+    VkPhysicalDeviceFragmentShadingRateFeaturesKHR en_vrs{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADING_RATE_FEATURES_KHR};
+    if (caps_.fragment_shading_rate) {
+        en_vrs.pipelineFragmentShadingRate = VK_TRUE;
+        *enable_tail = &en_vrs;
+        enable_tail = &en_vrs.pNext;
+        dev_exts.push_back(VK_KHR_FRAGMENT_SHADING_RATE_EXTENSION_NAME);
+    }
     VkPhysicalDeviceImageCompressionControlFeaturesEXT en_icc{
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_COMPRESSION_CONTROL_FEATURES_EXT};
     if (icc_ext && icc_feat.imageCompressionControl) {
