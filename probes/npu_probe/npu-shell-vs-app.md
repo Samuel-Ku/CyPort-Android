@@ -53,3 +53,12 @@ hook, so the frame bridge plugs into our own upscaler pass instead.
 
 Latency: the reference project reports a few frames of added input delay - the bridge has to stay one frame behind,
 not queue.
+
+## What a learned upscale costs on this HTP (measured 2026-12-10)
+
+The cached `anime720` model (1280x720x4 uint8 in, small conv net, the earlier Anime4K-style experiment) through
+`qnn-throughput-net-run --config cfg_anime720.json`, 100 executions, HTP burst profile:
+
+    htp_thread:anime:graphExecute:  avg 1444 us, min 1233 us, max 5295 us
+
+~1.4 ms per 720p frame: inference is not the bottleneck. The frame bridge and the model quality are.

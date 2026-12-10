@@ -56,3 +56,14 @@ CPU-side bound in this configuration, not fragment bound, so a fragment-rate lev
 
 Conclusion: VRS stays in the runtime behind the marker (implemented, verified active, harmless), but it is not a win
 for this game at 720p. The next lever is the CPU side of the translation, not the GPU.
+
+## NPU upscale cost on this phone (2026-12-10, shell domain)
+
+| model | input | executions | avg | min | max |
+|---|---|---:|---:|---:|---:|
+| anime720 (cached HTP context) | 1280x720x4 uint8 | 100 | 1444 us | 1233 us | 5295 us |
+| zero_copy_exec_probe graph | 512x512x8 uint8 | warm-up | 1061 us | 818 us | - |
+
+Both run from the shell domain (`/dev/fastrpc-cdsp` is open to it); the app domain is what SELinux blocks. A 720p
+learned upscale at ~1.4 ms leaves the whole frame budget free - the cost of an NPU upscaler is the bridge and its
+latency, not the inference. Plan: probes/npu_probe/npu-upscaler-plan.md.

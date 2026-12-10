@@ -914,7 +914,9 @@ bool VkContext::init(ANativeWindow* window, uint32_t width, uint32_t height, con
 
     if (suballoc_requested_) {
         allocator_ = std::make_unique<GpuAllocator>(*this);
-        allocator_->start();
+        // The burst policy is calibrated on the POCO F8 Ultra's Turnip image pool, not on other drivers/types.
+        constexpr uint32_t kPocoAdreno840Id = 0x44050a31u;
+        allocator_->start(reserve_burst_requested_ && driver_is_turnip_ && caps_.device_id == kPocoAdreno840Id);
     } else {
         CYP_LOGI(kTag, "GPU allocator (M1): off - every buffer and image gets an allocation of its own (launcher A/B "
                  "switch \"Old memory allocation\")");

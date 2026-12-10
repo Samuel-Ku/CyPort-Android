@@ -217,6 +217,7 @@ public:
     // took get a range of a shared block instead of a vkAllocateMemory of their own, and dedicated memory is freed on
     // the allocator's thread. Set before init(); off = one allocation per resource (the launcher's A/B switch).
     void set_suballocation(bool on) { suballoc_requested_ = on; }
+    void set_reserve_burst_requested(bool on) { reserve_burst_requested_ = on; }
     // VK_EXT_shader_module_identifier wanted (A/B bit kAbLegacyModuleIds = off); read in init().
     void set_module_identifiers_requested(bool on) { module_ids_requested_ = on; }
     // Constant buffers through push-descriptor UBOs (Qualcomm's driver only; on by default since 0.1.279, +2-3 fps measured
@@ -543,6 +544,7 @@ private:
     std::atomic<uint64_t> mem_pool_blocks_{0}, mem_pool_used_{0}, img_dedicated_pref_{0};
     std::unique_ptr<GpuAllocator> allocator_;
     bool suballoc_requested_ = false;
+    bool reserve_burst_requested_ = false;
     std::mutex lazy_map_mtx_;  // map_lazily
     VkDeviceSize buffer_image_granularity_ = 1;
     std::atomic<size_t> last_saved_cache_size_{0};

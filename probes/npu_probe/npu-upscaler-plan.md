@@ -1,0 +1,99 @@
+# NPU upscaler for CyPort: what was measured, what the plan is
+
+Status 2026-12-10 (night): capability proven on the phone, no integration written yet. This document is the
+hand-over for the next session.
+
+## 1. The NPU is usable - only from the shell domain
+
+Our in-app probes always failed (`0x3f1` QNN_COMMON_ERROR_LOADING_BINARIES, SELinux `untrusted_app_34` denied on
+the vendor DSP paths), which is why the port gave up on the Hexagon. That conclusion was too broad:
+
+    # from adb shell (shell domain), /data/local/tmp/qnn
+    ./zero_copy_exec_probe
+    deviceCreate with arch=V81 config
+    graph finalize rc=0x0 inputs=1 outputs=1
+    RAW       avg=1.441 ms min=1.131 ms
+    MEMHANDLE avg=1.061 ms min=0.818 ms
+
+`/dev/fastrpc-cdsp` and `/dev/fastrpc-nsp1000` exist and are open to the shell domain. So the block is the app's
+SELinux domain, not the hardware and not a device-tree flipper - the `rp6-npu-unlock` approach (unlocked bootloader,
+EDL, modified dtbo) does not apply to this phone and must not be attempted.
+
+## 2. A learned upscale on this HTP costs ~1.2-1.4 ms
+
+The cached `anime720` model (1280x720x4 uint8 input, small conv net, the earlier Anime4K-style experiment) through
+`qnn-throughput-net-run`, 100 executions, HTP burst profile:
+
+    htp_thread:anime:graphExecute:  avg 1444 us, min 1233 us, max 5295 us
+
+So the inference budget is not the problem: a 720p learned upscale is ~1.4 ms, an order of magnitude under a
+16.7 ms frame. A heavier FSR4 W8A8 graph (the reference project reports 2.8 ms for 640x360 on HTP v73) would land
+around 5-10 ms at 1080p on v81 and still fit a 30 fps budget. Frame exchange, not inference, is the risk.
+
+## 3. What the reference project actually gained (honest reading)
+
+`fsr4-hexagon` (Retroid Pocket 6, QCM8550/HTP v73, QAIRT 2.50, Wine/Box64 + DXVK) reports +22% fps at the Lowest
+preset. Read closely, that is **native 1080p against rendering at 540p and upscaling to 1080p** - not "GPU
+upscaler vs NPU upscaler with the same inputs". Energy per frame in the hybrid path actually rose at a 30 fps cap
+(365 -> 410 mJ at 1080p, 291 -> 319 mJ at 720p), and the added latency is about four frames (~133 ms at 30 fps).
+Their own methodology section says so. The interesting engineering is the architecture: a native daemon, zero-copy
+buffers, ring buffers, several requests in flight.
+
+## 4. Where the gain could come from for CyPort
+
+Our MetalFX-compatible upscale costs ~0.78 ms of GPU per frame at 853x480 -> 1280x720 (measured in the FG-off
+run). Replacing it with the NPU saves at most that ~0.8 ms if the internal resolution stays the same - not worth
+the added latency. The real lever is the one the reference project uses:
+
+    render 960x540 (or 853x480) -> present 1280x720 / 1920x1080 with a better upscaler
+
+i.e. drop the internal resolution by one step and win back the sharpness with the NPU model instead of the GPU
+scaler. That is a quality-vs-frametime trade, not a free speedup, and it must be proven against the current
+pipeline at the same internal size before it goes anywhere near the main client.
+
+The other honest option: keep the internal resolution and use the NPU for a **neural frame interpolator** instead
+(our FG path already doubles frames; INT8 DP4A on the GPU is the cheaper experiment there - see the DP4A probe).
+
+## 5. Plan (in the order the risks die)
+
+Milestone 0 - daemon skeleton, no GPU involved (half a day)
+- `tools/npu_upscaler_daemon.cpp`: native ARM64 binary, listens on a Unix socket under `/data/local/tmp`, speaks a
+  tiny protocol: `{w, h, stride, frame_id, fd}` in, `{frame_id, fd}` out. Runs the existing `anime720` context for
+  now, so the whole loop can be measured before any model work.
+- Launch: `adb shell` one process per session, `LD_LIBRARY_PATH`/`ADSP_LIBRARY_PATH` to `/data/local/tmp/qnn`.
+- Accept: 100 frames round-tripped at 1280x720 with correct hashes and p99 latency reported.
+
+Milestone 1 - shared memory both ways (one day)
+- The port allocates the input/output buffers as AHardwareBuffer (dmabuf) and passes the fds over the socket with
+  `SCM_RIGHTS`; the daemon registers them with `QnnMem_register` (the probe already does exactly this, and
+  MEMHANDLE measured faster than RAW). No copies.
+- Validate: fd numbers, strides, format, and cache coherency in both directions; a wrong stride here is the classic
+  silent corruption.
+- Accept: end-to-end 1280x720 process (GPU readback -> NPU -> GPU upload) measured on device, p99 under one frame.
+
+Milestone 2 - the model worth running (the long pole)
+- FSR4 W8A8 is not redistributable: the AMD FidelityFX SDK 2.0.0 checkout must be converted with the QAIRT
+  toolchain to an HTP v81 context (qnn-onnx-converter + qnn-context-binary-generator, both on the phone already).
+  Until that pipeline exists, the `anime720` model is a stand-in and its quality is not FSR4.
+- Fallback while building it: our own INT8 upscaler (the GPU CNN weights we already have), quantized and converted -
+  a worse model, but it exercises the full path.
+- Accept: a model that beats the current MetalFX output at the same internal resolution, judged on moving frames.
+
+Milestone 3 - integration behind a marker
+- Marker `cyport_npu_upscale`, launcher switch later. The port's MetalFX seam already receives the upscale request;
+  the NPU path returns the frame instead of running the GPU shader. Daemon death must fall back to the GPU scaler
+  within one frame, never freeze the game.
+- Accept: A/B against the current pipeline at equal internal resolution and equal thermal state; report fps, p99,
+  input latency, and the daemon's share of CPU.
+
+## 6. Risks, stated plainly
+
+- The daemon is outside the app: a user-facing product cannot require `adb shell`. Integration into the APK would
+  need either a different SELinux domain (root/rootless unlock) or a vendor-sanctioned path. For our own testing
+  this is fine; for the main client it is a blocker to decide on deliberately.
+- Latency: the reference project's ~4 frames of added delay is real. At 30 fps that is 133 ms, which FG hides badly
+  and input feels. The bridge must stay one frame behind, not queue.
+- Energy per frame rose in the reference measurements; do not claim "same energy" without our own measurement.
+- Model quality is unknown until the FSR4 conversion works; the anime model is a placeholder.
+- Screen and game already run at 30 fps capped in the current profile: measure with FG off and a fixed scene, or the
+  effect will be invisible in the noise (see the VRS experiment for how that goes wrong).

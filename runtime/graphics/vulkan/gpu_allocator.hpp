@@ -74,7 +74,7 @@ public:
     GpuAllocator(const GpuAllocator&) = delete;
     GpuAllocator& operator=(const GpuAllocator&) = delete;
 
-    void start();     // the reserve thread
+    void start(bool reserve_burst = false);  // the reserve thread; experimental burst refill is off by default
     void shutdown();  // stops it, frees queued memory and every block (caller: device idle)
 
     // A range for a resource with requirements `req` in memory type `mem_type`; `mapped`: a host-visible buffer the
@@ -112,6 +112,7 @@ private:
     std::atomic<Pool*> pools_[2][2][kMaxTypes] = {};  // [kind][mapped][type], made on first use
     std::mutex pools_mtx_;                           // making a pool
     std::atomic<bool> running_{false};
+    bool reserve_burst_ = false;  // written before the worker starts, immutable while it runs
 
     std::mutex thread_mtx_;
     std::condition_variable thread_cv_;

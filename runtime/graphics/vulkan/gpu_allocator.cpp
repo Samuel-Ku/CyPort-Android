@@ -32,6 +32,32 @@ constexpr int64_t kActiveNs = 10'000'000'000LL;    // a pool allocated from this
 constexpr int64_t kIdleBlockNs = 4'000'000'000LL;  // an empty block older than this is freed (unless needed)
 constexpr int64_t kTickNs = 500'000'000LL;          // the reserve thread looks at the pools at least this often
 
+// Experiment on Turnip/Adreno 840: a synchronous image block growth is a real signal of a burst, unlike a
+// permanently larger watermark. One attempt per observed game-thread growth; with the ready-byte cap below,
+// it can add one 32 MiB block while this pool has less than one block of free space. Do not apply to buffers.
+constexpr int64_t kBurstNs = 2'000'000'000LL;
+constexpr uint64_t kBurstMinAvailKiB = (1152 + 32) * 1024;  // leave at least 1152 MiB at the sampled pressure level
+constexpr bool burst_pending(int64_t now, int64_t last_grow, int64_t attempted_for, VkDeviceSize free) {
+    return last_grow > attempted_for && now >= last_grow && now - last_grow < kBurstNs &&
+           free < kLimits[GpuAllocator::kOptimal].block;
+}
+static_assert(burst_pending(2, 1, 0, 0));
+static_assert(!burst_pending(2, 1, 1, 0));
+static_assert(!burst_pending(kBurstNs + 1, 1, 0, 0));
+static_assert(!burst_pending(2, 1, 0, kLimits[GpuAllocator::kOptimal].block));
+
+bool burst_memory_headroom() {
+    FILE* f = std::fopen("/proc/meminfo", "re");
+    if (!f) return false;
+    char line[160];
+    unsigned long long available = 0;
+    while (std::fgets(line, sizeof(line), f)) {
+        if (std::sscanf(line, "MemAvailable: %llu kB", &available) == 1) break;
+    }
+    std::fclose(f);
+    return available >= kBurstMinAvailKiB;
+}
+
 // TLSF classes: below 4 KiB one class per 256 B granule (first level 0), above that 16 classes per power of two.
 constexpr unsigned kSlLog = 4;
 constexpr unsigned kSl = 1u << kSlLog;
@@ -111,6 +137,8 @@ struct GpuAllocator::Pool {
     VkDeviceSize used_bytes CYP_GUARDED_BY(mtx) = 0;
     uint64_t live CYP_GUARDED_BY(mtx) = 0;
     int64_t last_alloc_ns CYP_GUARDED_BY(mtx) = 0;
+    int64_t last_game_grow_ns CYP_GUARDED_BY(mtx) = 0;
+    int64_t burst_attempted_for_ns CYP_GUARDED_BY(mtx) = 0;
     bool disabled CYP_GUARDED_BY(mtx) = false;  // no whole-block buffer on this memory type
     // Window counters.
     uint64_t w_allocs CYP_GUARDED_BY(mtx) = 0, w_frees CYP_GUARDED_BY(mtx) = 0;
@@ -278,8 +306,10 @@ GpuAllocator::GpuAllocator(VkContext& ctx) : ctx_(ctx) {}
 
 GpuAllocator::~GpuAllocator() { shutdown(); }
 
-void GpuAllocator::start() {
+void GpuAllocator::start(bool reserve_burst) {
     if (running_.exchange(true)) return;
+    reserve_burst_ = reserve_burst;
+    if (reserve_burst_) CYP_LOGI(kTag, "GPU allocator burst refill: on (optimal type 0, bounded by MemAvailable)");
     {
         std::lock_guard lk(thread_mtx_);
         stop_ = false;
@@ -514,6 +544,7 @@ bool GpuAllocator::allocate(Kind kind, uint32_t mem_type, bool mapped, const VkM
             }
             ++p.w_game_blocks;
             p.w_game_block_ns += static_cast<uint64_t>(make_ns);
+            if (reserve_burst_ && p.kind == kOptimal && p.type == 0) p.last_game_grow_ns = make_start + make_ns;
             add_block_locked(p, std::move(b));
             Node* n = p.take(size, align);
             if (!n) {
@@ -658,22 +689,38 @@ void GpuAllocator::tick(bool trim_all) {
                 if (!pp) continue;
                 Pool& p = *pp;
                 bool grow = false;
+                bool burst = false;
                 {
                     std::lock_guard lk(p.mtx);
                     const bool active = p.last_alloc_ns != 0 && now - p.last_alloc_ns < kActiveNs;
                     grow = !trim_all && active && !p.disabled && p.free_bytes < p.lim.low_water;
+                    if (trim_all) p.burst_attempted_for_ns = p.last_game_grow_ns;
+                    burst = !grow && !trim_all && reserve_burst_ && p.kind == kOptimal && p.type == 0 &&
+                            !p.disabled && burst_pending(now, p.last_game_grow_ns, p.burst_attempted_for_ns, p.free_bytes);
                 }
-                if (grow) {
-                    std::lock_guard g(p.grow_mtx);
-                    {
-                        std::lock_guard lk(p.mtx);  // a game thread may have grown it meanwhile
-                        grow = !p.disabled && p.free_bytes < p.lim.low_water;
-                    }
-                    std::unique_ptr<Block> b = grow ? make_block(p) : nullptr;
-                    std::lock_guard lk(p.mtx);
-                    if (b) {
-                        ++p.w_reserve_blocks;
-                        add_block_locked(p, std::move(b));
+                if (burst) burst = burst_memory_headroom();
+                if (grow || burst) {
+                    std::unique_lock g(p.grow_mtx, std::defer_lock);
+                    // Opportunistic extra work must not make the reserve thread line up behind foreground growth.
+                    if (grow) g.lock();
+                    else g.try_lock();
+                    if (g.owns_lock()) {
+                        {
+                            std::lock_guard lk(p.mtx);  // a game thread may have grown it meanwhile
+                            grow = !p.disabled && p.free_bytes < p.lim.low_water;
+                            burst = burst && !grow && !p.disabled &&
+                                    burst_pending(now_ns(), p.last_game_grow_ns, p.burst_attempted_for_ns, p.free_bytes);
+                            if (burst) p.burst_attempted_for_ns = p.last_game_grow_ns;
+                        }
+                        std::unique_ptr<Block> b = (grow || burst) ? make_block(p) : nullptr;
+                        const bool primed = burst && b != nullptr;
+                        if (b) {
+                            std::lock_guard lk(p.mtx);
+                            ++p.w_reserve_blocks;
+                            add_block_locked(p, std::move(b));
+                        }
+                        g.unlock();
+                        if (primed) CYP_LOGI(kTag, "GPU allocator burst refill: added one 32 MiB image block");
                     }
                 }
                 std::vector<std::unique_ptr<Block>> gone;
