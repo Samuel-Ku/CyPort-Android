@@ -101,6 +101,10 @@ struct CypMTLRenderCommandEncoder : objc::ObjcObject {
     VkDeviceSize vb_off[32]{};
     VkDeviceSize vb_base_off[32]{};  // offset of the bound MTLBuffer inside vb_buf (setVertexBufferOffset: adds to it)
     uint64_t vb_stride[32]{};        // attributeStride of the *:attributeStride: setters (0 = not given)
+    // Draw bounds check (g_draw_bounds_check): where the bytes a binding may read end inside vb_buf (the buffer's
+    // size, or the end of a setVertexBytes copy in the args ring; bit set in vb_bytes_mask).
+    VkDeviceSize vb_end[32]{};
+    uint32_t vb_bytes_mask = 0;
     // Vertex / index buffer bindings this encoder last recorded into rec->cmd (redundant binds are skipped). Valid
     // only while the encoder stays rec's raster owner: apply_raster_state_locked clears the flags on an owner change.
     // Zero (calloc) = invalid. vb_last_stride is kVbStrideStatic for a bind without a stride (non-dynamic PSO).

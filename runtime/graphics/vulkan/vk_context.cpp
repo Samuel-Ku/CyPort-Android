@@ -529,6 +529,11 @@ bool VkContext::init(ANativeWindow* window, uint32_t width, uint32_t height, con
     has_sampler_aniso_ = feat2.features.samplerAnisotropy == VK_TRUE;
     CYP_LOGI(kTag, "Sampler: anisotropy=%u (max %.0f) mirrorClampToEdge=%u", feat2.features.samplerAnisotropy,
              max_sampler_aniso_, vk12.samplerMirrorClampToEdge);
+    // robustBufferAccess (launcher A/B, Adreno 830 DEVICE_LOST hunt 2026-12-06): out-of-range vertex attribute fetches
+    // and descriptor buffer accesses read zeros instead of faulting. Off by default (it costs bounds checks).
+    enable_feat2.features.robustBufferAccess = robust_buffer_on_ ? feat2.features.robustBufferAccess : VK_FALSE;
+    CYP_LOGI(kTag, "robustBufferAccess=%u -> %s", feat2.features.robustBufferAccess,
+             !robust_buffer_on_ ? "off" : feat2.features.robustBufferAccess ? "ON (launcher A/B experiment)" : "unsupported");
     enable_feat2.features.multiDrawIndirect = feat2.features.multiDrawIndirect;
     enable_feat2.features.independentBlend = feat2.features.independentBlend;
     enable_feat2.features.fillModeNonSolid = feat2.features.fillModeNonSolid;

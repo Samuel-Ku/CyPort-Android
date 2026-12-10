@@ -1975,6 +1975,7 @@ void configure_metal(const RunnerConfig& cfg, const MarkerSettings& m) {
         CYP_LOGW(kTag, "Args ring delay: chunks stay idle %u presents before reuse (launcher A/B switch)",
                  mdo.args_ring_delay);
     }
+    mdo.draw_bounds_check = (cfg.ab_flags & RunnerConfig::kExpDrawBounds) != 0;
     mdo.depth_clamp = m.depth_clamp;
     mdo.force_shader_quirks = m.shader_quirks;
     gfx::metal::set_relaxed_precision(m.relaxed_precision, m.relaxed_shaders.c_str());
@@ -2124,6 +2125,7 @@ bool init_vulkan(const RunnerConfig& cfg, const MarkerSettings& m, const gfx::vk
     // DXVK / vkd3d-proton review item 1: pipelines named by module identifier (A/B bit: always from SPIR-V).
     vk_ctx.set_module_identifiers_requested((cfg.ab_flags & RunnerConfig::kAbLegacyModuleIds) == 0);
     vk_ctx.set_robust_image_off((cfg.ab_flags & RunnerConfig::kExpNoRobustImage) != 0);
+    vk_ctx.set_robust_buffer_on((cfg.ab_flags & RunnerConfig::kExpRobustBuffer) != 0);
     if (!vk_ctx.init(cfg.window, cfg.width, cfg.height, &vk_driver)) {
         CYP_LOGE(kTag, "VkContext init failed (window=%p)", static_cast<void*>(cfg.window));
         return false;

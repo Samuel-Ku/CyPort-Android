@@ -222,6 +222,7 @@ public:
     // Launcher A/B experiment (EXP 0x100000): robustImageAccess left off. It makes out-of-bounds image access defined (the
     // 1x1 fallback descriptors), and may cost texture instructions on Qualcomm's driver; read in init().
     void set_robust_image_off(bool on) { robust_image_off_ = on; }
+    void set_robust_buffer_on(bool on) { robust_buffer_on_ = on; }
     bool suballocation_enabled() const { return allocator_ != nullptr; }
     GpuAllocator* allocator() { return allocator_.get(); }
     // The block buffer over a sub-allocated resource's range (GPU fills of a new texture's memory).
@@ -507,6 +508,7 @@ private:
     bool ubo_cbuffers_requested_ = true;
     bool clip_distance_emulated_ = false;
     bool robust_image_off_ = false;
+    bool robust_buffer_on_ = false;
     bool ubo_cbuffers_ = false;
     bool driver_is_qualcomm_ = false;
     PFN_vkCmdPushDescriptorSetKHR push_descriptor_set_ = nullptr;

@@ -1595,6 +1595,16 @@ class MainActivity : Activity() {
                 "Лише для драйверів Turnip. Turnip сам вибирає GMEM або sysmem для кожного проходу замість " +
                 "постійного sysmem. На деяких драйверах можливі темні об’єкти на один кадр. Для тесту " +
                 "вильотів на Adreno 830."))
+        abToggle(CyPortJni.EXP_ROBUST_BUFFER, tr("robustBufferAccess on (Adreno 830 test)", "robustBufferAccess увімкнено (тест Adreno 830)"),
+            tr("Out-of-range vertex and buffer reads return zeros instead of crashing the GPU. Slightly slower. For " +
+                "the Adreno 830 crash test.",
+                "Читання вершин і буферів за їх межами повертає нулі, а не валить GPU. Трохи повільніше. Для " +
+                "тесту збоїв на Adreno 830."))
+        abToggle(CyPortJni.EXP_DRAW_BOUNDS, tr("Draw bounds check", "Перевірка меж малювання"),
+            tr("Before every draw the CPU checks that vertex, index and indirect reads stay inside their buffers and " +
+                "writes DRAW BOUNDS lines to the log. Works on any GPU. Lower fps while on.",
+                "Перед кожним малюванням CPU перевіряє, що читання вершин, індексів і аргументів не виходить за " +
+                "буфери, і пише рядки DRAW BOUNDS у лог. Працює на будь-якому GPU. Поки увімкнено, fps нижчий."))
         ab.addView(ui.label(tr("CPU count told to the game", "Число ядер для гри"), top = 10))
         // "System" = the cores the game may use (all, or the "CPU cores" choice); then this phone's own count and the
         // two below it (the field holds up to 15).

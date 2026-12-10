@@ -19,6 +19,7 @@
 #include <cstdio>
 #include <dlfcn.h>
 #include <cstring>
+#include <cstdarg>
 #include <filesystem>
 #include <fstream>
 #include <map>
@@ -374,6 +375,10 @@ void set_debug_options(const MetalDebugOptions& opts) {
     sync_test::g_sites.store(opts.sync_test_sites, std::memory_order_relaxed);
     sync_test::g_serial.store(opts.sync_test_serial, std::memory_order_relaxed);
     g_args_delay_frames.store(opts.args_ring_delay, std::memory_order_relaxed);
+    if (g_draw_bounds_check.exchange(opts.draw_bounds_check, std::memory_order_relaxed) != opts.draw_bounds_check) {
+        CYP_LOGW(kTag, "Draw bounds check: %s", opts.draw_bounds_check ? "ON (every draw's vertex, index and indirect "
+                 "reads are checked against the buffer sizes; \"DRAW BOUNDS\" lines)" : "off");
+    }
     g_depth_clamp_allowed.store(opts.depth_clamp, std::memory_order_relaxed);
     {
         // Logged at start and whenever the value changes (set_debug_options may be called again).

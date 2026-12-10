@@ -96,6 +96,10 @@ struct RunnerConfig {
     static constexpr int exp_cpu_split(uint32_t flags) {
         return (flags & kExpCpuSplitPrime ? 1 : 0) | (flags & kExpCpuSplitRuntimePerf ? 2 : 0);
     }
+    // Adreno 830 diagnostics (ported from upstream): these took 0x1000000/0x2000000 upstream, which our CPU-split bits
+    // already use, so they moved up to the next two free bits.
+    static constexpr uint32_t kExpRobustBuffer = 0x4000000u;   // VkContext::set_robust_buffer_on(true)
+    static constexpr uint32_t kExpDrawBounds = 0x8000000u;     // MetalDebugOptions::draw_bounds_check
     static constexpr uint32_t kExpCpuCountShift = 16u;         // bits 16-19: darwin::set_reported_cpu_count, 0 = system
     static constexpr uint32_t kExpCpuCountMask = 0xFu << kExpCpuCountShift;
     static constexpr uint32_t exp_cpu_count(uint32_t flags) { return (flags & kExpCpuCountMask) >> kExpCpuCountShift; }
@@ -104,7 +108,7 @@ struct RunnerConfig {
                                          kAbLegacyRuntimeThreads | kAbLegacySpatialAudio | kAbLegacyVkDispatch |
                                          kAbLegacyPrivateMapped | kAbLegacyAllocation | kAbLegacyModuleIds | kExpBigCoreAffinity |
                                          kExpStagedYield | kExpQcomUboCbuffers | kExpBcDecode | kExpNoRobustImage | kExpRam8Gb | kExpArgsRingDelay | kExpTurnipAuto |
-                                         kExpCpuSplitPrime | kExpCpuSplitRuntimePerf |
+                                         kExpCpuSplitPrime | kExpCpuSplitRuntimePerf | kExpRobustBuffer | kExpDrawBounds |
                                          kExpCpuCountMask;
     uint32_t ab_flags = 0;
 };

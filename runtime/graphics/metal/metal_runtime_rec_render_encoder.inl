@@ -669,6 +669,8 @@ void enc_set_vertex_buffer(CypMTLRenderCommandEncoder* enc, CypMTLBuffer* buf, u
     enc->vs_buf_base[idx] = base;
     ubo_slot_set_buffer(enc->vs_ubo, idx, buf);
     enc->vb_buf[idx] = buf ? buf->vk_buf.buffer : VK_NULL_HANDLE;
+    enc->vb_end[idx] = buf ? buf->vk_buf.size : 0;
+    enc->vb_bytes_mask &= ~(1u << idx);
     enc->vb_base_off[idx] = 0;
     enc->vb_off[idx] = off;
     enc->vb_stride[idx] = 0;

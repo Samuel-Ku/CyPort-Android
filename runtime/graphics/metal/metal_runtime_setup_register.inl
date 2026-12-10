@@ -2387,6 +2387,8 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
             enc->vb_buf[idx] = vb;
             enc->vb_off[idx] = vo;
             enc->vb_base_off[idx] = vo;
+            enc->vb_end[idx] = vo + len;
+            enc->vb_bytes_mask |= 1u << idx;
             enc_set_vertex_stride(enc, stride, idx);
         }));
     objc::register_method(g_cls_render_enc, "setVertexBuffers:offsets:withRange:",
@@ -2409,6 +2411,8 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
             enc->vb_buf[idx] = vb;
             enc->vb_off[idx] = vo;
             enc->vb_base_off[idx] = vo;
+            enc->vb_end[idx] = vo + len;
+            enc->vb_bytes_mask |= 1u << idx;
             enc->vb_stride[idx] = 0;
         }));
     objc::register_method(g_cls_render_enc, "setVertexTexture:atIndex:",
@@ -2567,6 +2571,9 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
                 resolve_draw_push_constants(enc, pc);
             }
             probe_log_draw(enc, "drawIndirect");
+            if (g_draw_bounds_check.load(std::memory_order_relaxed)) {
+                draw_bounds_check(enc, prim, 0, UINT64_MAX, UINT64_MAX, 0, nullptr, 0, false, 0, ibuf, ioff);
+            }
             RecGuard rg(enc->rec);
             if (ready) {
                 bind_graphics_push_and_desc_locked(enc->rec, pc, enc);
@@ -2600,6 +2607,10 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
             }
             VkIndexType vk_it = (itype == 0) ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT32;
             probe_log_draw(enc, "drawIndexedIndirect");
+            if (g_draw_bounds_check.load(std::memory_order_relaxed)) {
+                draw_bounds_check(enc, prim, 0, UINT64_MAX, UINT64_MAX, 0, ibuf, ioff, vk_it == VK_INDEX_TYPE_UINT16, 0,
+                                  indbuf, indoff);
+            }
             RecGuard rg(enc->rec);
             if (ready) {
                 bind_graphics_push_and_desc_locked(enc->rec, pc, enc);

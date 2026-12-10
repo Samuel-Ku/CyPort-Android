@@ -149,6 +149,9 @@ struct MetalDebugOptions {
     // VK_AMD_buffer_marker), so a DEVICE_LOST fault pointer found in game memory can be traced to the draws that were
     // given it. false = marker file cyport_no_mali_draw_records.
     bool mali_draw_records = true;
+    // DIAGNOSTIC (launcher Debug A/B "Draw bounds check", ported from upstream): the CPU checks every draw's vertex /
+    // index / indirect reads against the bound buffers' sizes and logs "DRAW BOUNDS" lines.
+    bool draw_bounds_check = false;
     // DIAGNOSTIC (marker file cyport_no_depth_clamp, 0.1.195, black strands over trees on Turnip only):
     // setDepthClipMode:Clamp is ignored and geometry outside the depth range is clipped, as on Qualcomm's driver
     // (it has no dynamic depth clamp). Pipelines stay the same (the state is still dynamic, only its value is off).

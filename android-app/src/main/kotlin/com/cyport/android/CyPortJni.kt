@@ -80,6 +80,9 @@ object CyPortJni {
     const val EXP_TURNIP_AUTO = 0x800000  // 0.1.295: Turnip chooses GMEM / sysmem itself (no forced TU_DEBUG=sysmem)
     const val EXP_CPU_SPLIT_PRIME = 0x1000000  // D10: interactive game threads -> Prime cores (SM8850: 6-7)
     const val EXP_CPU_SPLIT_RUNTIME_PERF = 0x2000000  // D10: the runtime's frame threads -> Performance cores
+    // Adreno 830 diagnostics (ported from upstream); upstream had these on 0x1000000/0x2000000, which the CPU split above uses.
+    const val EXP_ROBUST_BUFFER = 0x4000000  // Vulkan robustBufferAccess on (Adreno 830 DEVICE_LOST test)
+    const val EXP_DRAW_BOUNDS = 0x8000000  // CPU checks draws' vertex / index / indirect reads ("DRAW BOUNDS")
     const val EXP_CPU_COUNT_SHIFT = 16// 4 bits: CPU count told to the game, 0 = the system's
     const val EXP_CPU_COUNT_MASK = 0xF shl EXP_CPU_COUNT_SHIFT
 

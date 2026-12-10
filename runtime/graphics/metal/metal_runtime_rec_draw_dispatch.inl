@@ -66,6 +66,212 @@ void count_vertex_source(const CypMTLRenderCommandEncoder* enc, uint64_t verts) 
     }
 }
 
+// DIAGNOSTIC: draw bounds check (launcher Debug A/B "Draw bounds check", 0.1.296, Adreno 830 DEVICE_LOST hunt; Qualcomm's
+// driver reported a GPU read at address 0 in a depth pass). Before each draw the CPU works out what fixed-function
+// fetch will read (vertex buffers of the PSO's vertex input, the index buffer, the indirect arguments) and compares it
+// with the bound buffers' sizes. Indices are read from the index buffer when the CPU can see it (results cached per
+// buffer range: the check reports what was there when the draw was recorded). Works on any GPU, so reads that only
+// the Adreno 830 faults on show up on other phones too. Off by default; costs CPU time while on.
+std::atomic<bool> g_draw_bounds_check{false};
+std::atomic<uint64_t> g_dbc_draws{0}, g_dbc_bad{0}, g_dbc_no_indices{0};
+
+uint32_t vk_vertex_format_bytes(VkFormat f) {
+    switch (f) {
+        case VK_FORMAT_R8_UINT: case VK_FORMAT_R8_SINT: case VK_FORMAT_R8_UNORM: case VK_FORMAT_R8_SNORM: return 1;
+        case VK_FORMAT_R8G8_UINT: case VK_FORMAT_R8G8_SINT: case VK_FORMAT_R8G8_UNORM: case VK_FORMAT_R8G8_SNORM:
+        case VK_FORMAT_R16_UINT: case VK_FORMAT_R16_SINT: case VK_FORMAT_R16_UNORM: case VK_FORMAT_R16_SNORM:
+        case VK_FORMAT_R16_SFLOAT: return 2;
+        case VK_FORMAT_R8G8B8_UINT: case VK_FORMAT_R8G8B8_SINT: case VK_FORMAT_R8G8B8_UNORM:
+        case VK_FORMAT_R8G8B8_SNORM: return 3;
+        case VK_FORMAT_R16G16B16_UINT: case VK_FORMAT_R16G16B16_SINT: case VK_FORMAT_R16G16B16_UNORM:
+        case VK_FORMAT_R16G16B16_SNORM: case VK_FORMAT_R16G16B16_SFLOAT: return 6;
+        case VK_FORMAT_R16G16B16A16_UINT: case VK_FORMAT_R16G16B16A16_SINT: case VK_FORMAT_R16G16B16A16_UNORM:
+        case VK_FORMAT_R16G16B16A16_SNORM: case VK_FORMAT_R16G16B16A16_SFLOAT: case VK_FORMAT_R32G32_SFLOAT:
+        case VK_FORMAT_R32G32_SINT: case VK_FORMAT_R32G32_UINT: return 8;
+        case VK_FORMAT_R32G32B32_SFLOAT: case VK_FORMAT_R32G32B32_SINT: case VK_FORMAT_R32G32B32_UINT: return 12;
+        case VK_FORMAT_R32G32B32A32_SFLOAT: case VK_FORMAT_R32G32B32A32_SINT: case VK_FORMAT_R32G32B32A32_UINT: return 16;
+        default: return 4;  // 4-byte formats: RGBA8, R16G16, R32, packed 32-bit, BGRA8
+    }
+}
+
+// What a draw's indices hold: smallest and largest index other than the restart value, and how many restart values.
+struct DbcIndexRange {
+    uint32_t min = 0, max = 0;
+    uint64_t restarts = 0;
+    bool any = false;
+};
+// nullopt when the index buffer is not visible to the CPU.
+std::optional<DbcIndexRange> dbc_index_range(const CypMTLBuffer* ib, uint64_t off, uint64_t count, bool u16) {
+    const uint8_t* base = static_cast<const uint8_t*>(ib->vk_buf.mapped);
+    const uint64_t isz = u16 ? 2 : 4;
+    if (!base || off + count * isz > ib->vk_buf.size) return std::nullopt;
+    struct Key {
+        VkBuffer b;
+        uint64_t off, count;
+        bool u16;
+        bool operator==(const Key& o) const { return b == o.b && off == o.off && count == o.count && u16 == o.u16; }
+    };
+    struct KeyHash {
+        size_t operator()(const Key& k) const {
+            uint64_t h = reinterpret_cast<uint64_t>(k.b) * 0x9E3779B97F4A7C15ull;
+            h ^= (k.off + 0x632BE59BD9B4E019ull) * 0xBF58476D1CE4E5B9ull;
+            h ^= (k.count * 2 + (k.u16 ? 1 : 0)) * 0x94D049BB133111EBull;
+            return static_cast<size_t>(h ^ (h >> 31));
+        }
+    };
+    static std::mutex mtx;
+    static std::unordered_map<Key, DbcIndexRange, KeyHash> cache;
+    const Key key{ib->vk_buf.buffer, off, count, u16};
+    {
+        std::lock_guard lock(mtx);
+        auto it = cache.find(key);
+        if (it != cache.end()) return it->second;
+    }
+    DbcIndexRange r;
+    r.min = UINT32_MAX;
+    const uint32_t restart = u16 ? 0xFFFFu : 0xFFFFFFFFu;
+    for (uint64_t i = 0; i < count; ++i) {
+        uint32_t v;
+        if (u16) {
+            uint16_t s;
+            std::memcpy(&s, base + off + i * 2, 2);
+            v = s;
+        } else {
+            std::memcpy(&v, base + off + i * 4, 4);
+        }
+        if (v == restart) {
+            ++r.restarts;
+            continue;
+        }
+        r.any = true;
+        r.min = std::min(r.min, v);
+        r.max = std::max(r.max, v);
+    }
+    if (!r.any) r.min = 0;
+    std::lock_guard lock(mtx);
+    if (cache.size() > (1u << 18)) cache.clear();
+    cache.emplace(key, r);
+    return r;
+}
+
+// Logs one problem: the first time for each (kind, shaders, binding), and every problem's count in the summary line.
+void dbc_report(const CypMTLRenderCommandEncoder* enc, const char* kind, int binding, const char* fmt, ...)
+    __attribute__((format(printf, 4, 5)));
+void dbc_report(const CypMTLRenderCommandEncoder* enc, const char* kind, int binding, const char* fmt, ...) {
+    g_dbc_bad.fetch_add(1, std::memory_order_relaxed);
+    const CypMTLRenderPipelineState* pso = enc->active_pso;
+    const std::string vs = pso ? trace_fn_tag(pso->vertex_fn) : std::string("-");
+    const std::string fs = pso ? trace_fn_tag(pso->fragment_fn) : std::string("-");
+    {
+        static std::mutex mtx;
+        static std::unordered_set<std::string> seen;
+        std::lock_guard lock(mtx);
+        if (seen.size() >= 256) return;
+        if (!seen.insert(std::string(kind) + "|" + vs + "|" + fs + "|" + std::to_string(binding)).second) return;
+    }
+    char detail[320];
+    va_list ap;
+    va_start(ap, fmt);
+    std::vsnprintf(detail, sizeof(detail), fmt, ap);
+    va_end(ap);
+    CYP_LOGW(kTag, "DRAW BOUNDS %s: %s+%s pass %.0fx%.0f frame %llu: %s", kind, vs.c_str(), fs.c_str(),
+             static_cast<double>(enc->cur_vp.width), static_cast<double>(std::fabs(enc->cur_vp.height)),
+             static_cast<unsigned long long>(g_present_count.load(std::memory_order_relaxed)), detail);
+}
+
+// `ib` null for non-indexed draws (then `first` / `count` are the vertices); `ib_count` unknown (indirect) = UINT64_MAX.
+void draw_bounds_check(const CypMTLRenderCommandEncoder* enc, uint64_t prim, uint64_t first, uint64_t count,
+                       uint64_t inst_count, uint64_t base_inst, const CypMTLBuffer* ib, uint64_t ib_off, bool ib_u16,
+                       int64_t base_vertex, const CypMTLBuffer* ind, uint64_t ind_off) {
+    const uint64_t n = g_dbc_draws.fetch_add(1, std::memory_order_relaxed) + 1;
+    if ((n & 0x3FFFF) == 0) {
+        CYP_LOGI(kTag, "Draw bounds check: %llu draws, %llu problems, %llu indexed draws with indices the CPU cannot "
+                 "see", static_cast<unsigned long long>(n),
+                 static_cast<unsigned long long>(g_dbc_bad.load(std::memory_order_relaxed)),
+                 static_cast<unsigned long long>(g_dbc_no_indices.load(std::memory_order_relaxed)));
+    }
+    if (ind) {
+        const uint64_t need = ind_off + (ib ? 20u : 16u);
+        if (ind->vk_buf.buffer == VK_NULL_HANDLE || need > ind->vk_buf.size || (ind_off & 3) != 0) {
+            dbc_report(enc, "indirect args", -1, "indirect buffer size %llu, args at %llu..%llu",
+                       static_cast<unsigned long long>(ind->vk_buf.size), static_cast<unsigned long long>(ind_off),
+                       static_cast<unsigned long long>(need));
+        }
+    }
+    const bool strip = prim == 2 || prim == 4;
+    bool vertex_known = !ib && count != UINT64_MAX;
+    uint64_t vmin = first, vmax = count ? first + count - 1 : first;
+    if (ib && count != UINT64_MAX) {
+        const uint64_t isz = ib_u16 ? 2 : 4;
+        if (ib_off + count * isz > ib->vk_buf.size) {
+            dbc_report(enc, "index buffer", -1, "index buffer size %llu, %llu %s indices from offset %llu end at %llu",
+                       static_cast<unsigned long long>(ib->vk_buf.size), static_cast<unsigned long long>(count),
+                       ib_u16 ? "u16" : "u32", static_cast<unsigned long long>(ib_off),
+                       static_cast<unsigned long long>(ib_off + count * isz));
+        } else if (const auto r = dbc_index_range(ib, ib_off, count, ib_u16)) {
+            if (r->restarts && !strip) {
+                dbc_report(enc, "restart index in a list", -1, "%llu of %llu indices are %s in a %s draw (no restart: "
+                           "the GPU fetches vertex %u + baseVertex)", static_cast<unsigned long long>(r->restarts),
+                           static_cast<unsigned long long>(count), ib_u16 ? "0xFFFF" : "0xFFFFFFFF",
+                           prim == 0 ? "point" : prim == 1 ? "line" : "triangle", ib_u16 ? 0xFFFFu : 0xFFFFFFFFu);
+            }
+            const int64_t lo = static_cast<int64_t>(r->min) + base_vertex;
+            const int64_t hi = static_cast<int64_t>(r->max) + base_vertex;
+            if (r->any && lo < 0) {
+                dbc_report(enc, "negative vertex", -1, "index %u + baseVertex %lld = %lld", r->min,
+                           static_cast<long long>(base_vertex), static_cast<long long>(lo));
+            }
+            vertex_known = r->any;
+            vmin = static_cast<uint64_t>(std::max<int64_t>(lo, 0));
+            vmax = static_cast<uint64_t>(std::max<int64_t>(hi, 0));
+            // A list's restart values are fetched as real vertices.
+            if (r->restarts && !strip) vmax = std::max<uint64_t>(vmax, (ib_u16 ? 0xFFFFull : 0xFFFFFFFFull) + base_vertex);
+        } else {
+            g_dbc_no_indices.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+    const VertexInputState* vi = enc->active_pso ? enc->active_pso->vertex_input : nullptr;
+    if (!vi) return;
+    const uint64_t imax = base_inst + std::max<uint64_t>(1, inst_count) - 1;
+    const bool inst_known = inst_count != UINT64_MAX;
+    const bool dyn = vi->dyn_stride_mask != 0 && g_pfn_bind_vb2;
+    for (const auto& b : vi->bindings) {
+        if (b.binding >= 32 || b.binding == kZeroVertexBinding) continue;
+        uint64_t attr_end = 0;
+        for (const auto& a : vi->attrs) {
+            if (a.binding == b.binding) attr_end = std::max<uint64_t>(attr_end, a.offset + vk_vertex_format_bytes(a.format));
+        }
+        if (attr_end == 0) continue;
+        const VkBuffer vb = enc->vb_buf[b.binding];
+        if (vb == VK_NULL_HANDLE) {
+            dbc_report(enc, "no vertex buffer", static_cast<int>(b.binding),
+                       "binding %u has no buffer (the null buffer is bound, %u bytes per element read)", b.binding,
+                       static_cast<unsigned>(attr_end));
+            continue;
+        }
+        uint64_t stride = b.stride;
+        if (dyn && (vi->dyn_stride_mask & (1u << b.binding))) stride = enc->vb_stride[b.binding];
+        const bool per_inst = b.inputRate == VK_VERTEX_INPUT_RATE_INSTANCE;
+        if (per_inst ? !inst_known : !vertex_known) continue;
+        const uint64_t elem = per_inst ? imax : vmax;
+        const uint64_t vo = enc->vb_off[b.binding];
+        const uint64_t end = enc->vb_end[b.binding];
+        const uint64_t need = vo + elem * stride + attr_end;
+        if (need > end) {
+            const bool bytes = (enc->vb_bytes_mask & (1u << b.binding)) != 0;
+            dbc_report(enc, bytes ? "vertex bytes overrun" : "vertex buffer overrun", static_cast<int>(b.binding),
+                       "binding %u (%s, stride %llu): %s %llu (min %llu) reads up to byte %llu of %s ending at %llu "
+                       "(offset %llu, %llu bytes past the end)", b.binding, per_inst ? "per instance" : "per vertex",
+                       static_cast<unsigned long long>(stride), per_inst ? "instance" : "vertex",
+                       static_cast<unsigned long long>(elem),
+                       static_cast<unsigned long long>(per_inst ? base_inst : vmin),
+                       static_cast<unsigned long long>(need), bytes ? "the setVertexBytes copy" : "the buffer",
+                       static_cast<unsigned long long>(end), static_cast<unsigned long long>(vo),
+                       static_cast<unsigned long long>(need - end));
+        }
+    }
+}
+
 void enc_draw_primitives_impl(
     CypMTLRenderCommandEncoder* enc,
     uint64_t prim,
@@ -82,6 +288,9 @@ void enc_draw_primitives_impl(
         resolve_draw_push_constants(enc, pc);
     }
     probe_log_draw(enc, "draw");
+    if (g_draw_bounds_check.load(std::memory_order_relaxed)) {
+        draw_bounds_check(enc, prim, vstart, vcount, inst_count, base_inst, nullptr, 0, false, 0, nullptr, 0);
+    }
     {
         RecGuard rg(enc->rec);
         if (ready) {
@@ -195,6 +404,10 @@ void enc_draw_indexed_impl(
     }
     VkIndexType vk_it = (idx_type == 0) ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT32;
     probe_log_draw(enc, "drawIndexed");
+    if (g_draw_bounds_check.load(std::memory_order_relaxed)) {
+        draw_bounds_check(enc, prim, 0, idx_count, inst_count, base_inst, idx_buf, idx_off,
+                          vk_it == VK_INDEX_TYPE_UINT16, base_vertex, nullptr, 0);
+    }
     {
         RecGuard rg(enc->rec);
         if (ready) {
