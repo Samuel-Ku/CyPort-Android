@@ -174,3 +174,69 @@ Alternative use of the same NPU budget, if the upscaler turns out to be a qualit
 interpolator** behind our existing FG seam. A learned in-between frame adds a presented frame where our FSR3-style FG
 already operates, and the NPU's 1-4 ms is cheap next to the GPU passes an upscaler needs. No model exists for it in
 our tree yet - that is the same "model" risk as FSR4, but the integration surface is simpler.
+
+## Milestone 2 progress (2026-12-11, night): the FSR4 model is recovered, not converted yet
+
+The FSR4 weights are **not** in the public FidelityFX SDK tags any more (v2.0.0's tree has no `fsr4_model_v07_*`
+directory; the internals appeared briefly under MIT and were removed). They survive in a reference mirror,
+`Rolaand-Jayz/FSR-4.0.2-reference`, which carries the MIT snapshot with
+`Kits/FidelityFX/upscalers/fsr4/internal/shaders/fsr4_model_v07_i8_quality/`: `initializers.bin`, `passes_1080.hlsl`,
+`pre.hlsl`, `post.hlsl`. The reference project's extractor (`model/extract/build_weights.py`) runs against it
+unchanged:
+
+    FIDELITYFX_SDK_ROOT=<mirror> python build_weights.py
+    ...
+    ALL GATES PASSED
+    wrote artifacts/fsr4_quality_weights.npz (100 arrays) and graph_spec.json
+    total int8 weight tensors: 42; biases: 44
+
+(`work/fsr4-model/build_weights.py`, `work/artifacts/` - both gitignored, the weights are AMD's MIT snapshot and stay
+out of the repo.)
+
+The ONNX stage also works: `build_onnx.py` (+ the reference `model/sim/fsr4_sim.py`) produces
+`work/artifacts/fsr4_i8_1080.onnx` - a static-shape QDQ graph, opset 17, 352 nodes, 460 initializers:
+
+    input  input_i8  [1, 16, 540, 960]  uint8
+    output cast_812  [1, 8, 1080, 1920] float16
+
+15.97 GMACs and 113,600 parameters per the QAIRT converter's own statistics - the whitepaper's "113.6k params"
+exactly. This is the real FSR4 quality network, 540p -> 1080p, not a placeholder.
+
+### The QAIRT converter runs (patched) on Linux
+
+Our QAIRT 2.53 host toolkit is missing the clip-free/quantizer pieces and needed four fixes, all local to `work/`:
+
+1. Python 3.12 exactly (the SDK ships libDlModelToolsPy312), plus numpy/onnx/pyyaml/packaging/setuptools.
+2. `libpython3.12.so.1.0` from the uv Python install in `LD_LIBRARY_PATH`, and `libc++.so.1`/`libc++abi.so.1` from
+   the Arch `libc++`/`libc++abi` packages.
+3. `libunwind.so.1` is not shipped anywhere here; the only symbol the native modules need is `_Unwind_Resume`, which
+   libgcc_s exports, so a `libunwind.so.1 -> libgcc_s.so.1` symlink in the loader path is enough.
+4. The converter hands one-element numpy arrays to the pybind IR (`addFloat`/`addInt32`), which faults; `stripped_enc`
+   in `onnx/data_translations.py` now scalarizes size-1 arrays.
+
+### Where it stops: quantization
+
+`qairt-converter -i fsr4_i8_1080.onnx --output_path fsr4_a8.dlc --quantization_overrides encodings.json` converts and
+writes a DLC (315,424 bytes) but logs "Following OPs fallback to float" for every op - the QDQ encodings are not
+picked up from the graph or from a hand-built overrides file (89 activation + 40 param entries, `make_overrides.py`).
+The reference pipeline does not use overrides either: it converts a float graph and then runs **`qairt-quantizer`
+with a calibration list** to produce the A8 DLC. That tool is not in our QAIRT staging (we have qairt-converter,
+qnn-model-lib-generator, qnn-context-binary-generator, qnn-net-run).
+
+Next, in order of likelihood of working:
+
+1. Get `qairt-quantizer` (full QAIRT release) and run the reference step 3-4 chain as written: build_qdq_clipfree with
+   an encoding dump, then quantizer with a calibration list generated from synthetic 540p frames.
+2. Or teach the converter the overrides: dump the DLC's internal tensor names (the DLC container API needs a working
+   handle; `dlcontainer.Container` has no constructor in the pybind build) and key the encodings by those names.
+3. Or quantize in the ONNX itself into a form the converter accepts (the reference's clipfree graph exists precisely
+   because bare QDQ was not enough).
+
+After the A8 DLC exists: `qnn-context-binary-generator` on the phone (arch V81, O:3, vtcm 8 MB) -> context binary ->
+`qnn-net-run` latency on device -> then the daemon (milestone 0, working) and the port-side Vulkan feature/post
+passes. The daemon's cached-context load path (contextCreateFromBinary + graphRetrieve + IO tensor creation) is the
+other open piece named earlier.
+
+Artifacts on this machine, gitignored: `work/fsr4-model/` (scripts + i8_quality sources), `work/artifacts/`
+(`fsr4_quality_weights.npz`, `graph_spec.json`, `fsr4_i8_1080.onnx`), `/tmp/ffx-mirror/` (SDK layout for the
+extractor), `/tmp/qairt-libs/` (the loader shims), `/tmp/qairt-venv/` (Python 3.12 env).

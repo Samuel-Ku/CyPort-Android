@@ -218,6 +218,8 @@ public:
     // the allocator's thread. Set before init(); off = one allocation per resource (the launcher's A/B switch).
     void set_suballocation(bool on) { suballoc_requested_ = on; }
     void set_reserve_burst_requested(bool on) { reserve_burst_requested_ = on; }
+    void set_dp4a_probe_requested(bool on) { dp4a_probe_requested_ = on; }
+    bool shader_integer_dot_product_enabled() const { return shader_integer_dot_product_enabled_; }
     // VK_EXT_shader_module_identifier wanted (A/B bit kAbLegacyModuleIds = off); read in init().
     void set_module_identifiers_requested(bool on) { module_ids_requested_ = on; }
     // Constant buffers through push-descriptor UBOs (Qualcomm's driver only; on by default since 0.1.279, +2-3 fps measured
@@ -545,6 +547,8 @@ private:
     std::unique_ptr<GpuAllocator> allocator_;
     bool suballoc_requested_ = false;
     bool reserve_burst_requested_ = false;
+    bool dp4a_probe_requested_ = false;
+    bool shader_integer_dot_product_enabled_ = false;
     std::mutex lazy_map_mtx_;  // map_lazily
     VkDeviceSize buffer_image_granularity_ = 1;
     std::atomic<size_t> last_saved_cache_size_{0};

@@ -671,6 +671,10 @@ bool VkContext::init(ANativeWindow* window, uint32_t width, uint32_t height, con
     VkPhysicalDeviceVulkan13Features en13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
     en13.dynamicRendering = vk13.dynamicRendering;
     en13.synchronization2 = vk13.synchronization2;
+    // A driver accepting the probe SPIR-V is not permission to use DotProduct without enabling the feature.
+    shader_integer_dot_product_enabled_ = dp4a_probe_requested_ && props.apiVersion >= VK_API_VERSION_1_3 &&
+                                          vk13.shaderIntegerDotProduct;
+    en13.shaderIntegerDotProduct = shader_integer_dot_product_enabled_ ? VK_TRUE : VK_FALSE;
     en13.subgroupSizeControl = wave64_pinned_stages_ ? VK_TRUE : VK_FALSE;  // wave size pin (see above)
     // Out-of-bounds image reads/writes (e.g. a shader writing a full-size grid into a 1x1 fallback
     // descriptor) become well defined instead of faulting the GPU.
