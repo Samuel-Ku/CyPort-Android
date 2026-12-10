@@ -97,3 +97,36 @@ Milestone 3 - integration behind a marker
 - Model quality is unknown until the FSR4 conversion works; the anime model is a placeholder.
 - Screen and game already run at 30 fps capped in the current profile: measure with FG off and a fixed scene, or the
   effect will be invisible in the noise (see the VRS experiment for how that goes wrong).
+
+## Milestone 0 result (2026-12-10 night): the bridge works
+
+`tools/npu_daemon/npu_daemon.cpp` runs as a shell-domain process, composes the HTP graph (arch V81, the test model
+from `libqnn_mem.so`), listens on an **abstract** Unix socket and exchanges AHardwareBuffer dmabuf fds with a client
+over `SCM_RIGHTS`. Measured on the phone:
+
+    client buffers: in fd=7 out fd=9
+    round trip: 200/200 frames, avg 527 us, worst 1940 us
+    (daemon side: 200 frames, avg 528 us, worst 1940 us)
+
+0.53 ms per frame for fd handoff + QNN registration reuse + HTP execute (512x512 -> 1024x512 graph). That is the
+whole mechanism the upscaler needs, at a third of a 16.7 ms frame.
+
+Two findings worth keeping:
+
+- **SELinux blocks a filesystem Unix socket in /data/local/tmp** (`bind` -> EACCES 13) even though ordinary files
+  there are writable. The abstract namespace (`@cyport_npu_upscaler`, `sun_path[0] = 0`) has no inode and needs no
+  directory permission - that is what the daemon uses.
+- **QNN's teardown faults** (`libQnnHtpPrepare.so`, null deref) when the process exits after a graph was prepared;
+  the daemon exits through `_exit()` instead of returning from main. It also needs a warm-up execute right after
+  `graphFinalize` - without it the prepare path faults while the process waits for a client.
+
+Build and run:
+
+    $NDK/aarch64-linux-android34-clang++ -std=c++17 -O2 -fPIE -pie tools/npu_daemon/npu_daemon.cpp \
+        -o npu_daemon -I work/qairt/include -landroid -llog -ldl -static-libstdc++
+    adb push npu_daemon /data/local/tmp/qnn/
+    adb shell 'cd /data/local/tmp/qnn && LD_LIBRARY_PATH=$PWD ADSP_LIBRARY_PATH=$PWD ./npu_daemon --serve &'
+    adb shell 'cd /data/local/tmp/qnn && LD_LIBRARY_PATH=$PWD ADSP_LIBRARY_PATH=$PWD ./npu_daemon --client 200'
+
+Next: milestone 1 (the port's real frames, correct formats/strides both ways) and milestone 2 (a model worth
+running - the composed test graph is a placeholder; the FSR4 W8A8 context for v81 is the long pole).
