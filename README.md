@@ -1,3 +1,10 @@
+> [!IMPORTANT]
+> **This project has moved to [Machlator](https://github.com/K1rAQu/Machlator).** CyPort-Android is archived and no
+> longer updated. New versions, bug reports and development are in the new repository.
+>
+> **Проект переехал в [Machlator](https://github.com/K1rAQu/Machlator).** CyPort-Android в архиве и больше не
+> обновляется. Новые версии, сообщения об ошибках и разработка теперь в новом репозитории.
+
 <p align="center">
   <img src="android-app/src/main/res/mipmap-xxxhdpi/ic_launcher.png" width="128" alt="CyPort-Android icon">
 </p>
