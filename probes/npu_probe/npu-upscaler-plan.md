@@ -372,3 +372,37 @@ can still be tested through the daemon's own client.
 
 Not done: the real-frame path (`run_frame` is a stub) and the MetalFX seam integration. That needs the game's colour
 in the feature pass's R11G11B10F buffer form and the seam's encode hook - the next piece after the self-test passes.
+
+## How FSR4 has to sit inside the MetalFX seam (design, before touching it)
+
+The seam is `metal_runtime_mtlfx.inl`: `MTLFXTemporalScaler::encodeToCommandBuffer` hands us the game's colour, depth,
+motion, exposure, jitter and the output texture, and picks an implementation (`g_impl`): ours (the FSR1/FSR3-style
+chain), SGSR2, the GPU residual path, or the parked NPU residual path.
+
+The parked NPU path is the template for FSR4 because it solves the same structural problem: a compute pass cannot
+submit the game's command buffer mid-recording, so the NPU work for frame N completes *outside* it and a **ring of
+slots** (with a one-frame lag) feeds the composite pass of a later frame. It blits the game's colour into a ring slot,
+a worker owns the NPU round trip, and `npu_pass` composites the returned residual with the current colour.
+
+FSR4 cannot simply copy that lag. Its post pass writes the recurrent state and the mu-law history that the *next*
+frame's feature pass reads, so a slot that arrives one frame late would pair frame N's reprojection with frame N-1's
+output and the history would drift (exactly the "frozen seed" class of bug the reference whitepaper warns about).
+
+So the integration has two honest options:
+
+1. **Mid-frame sync (correct, slower):** at an FSR4 encode, record the feature pass, submit it on a dedicated queue,
+   wait for it, do the blocking bridge round trip, then record post+RCAS into the game's command buffer. Cost: one
+   GPU submit + one host wait per frame. The NPU round trip is ~1-5 ms (to be measured), so this is where the
+   reference's "few frames of latency" comes from, but the state stays consistent.
+2. **Two-stage frame pipeline (faster, complex):** keep per-frame slots but split the passes: feature( N) records
+   into the game cb; a worker sends N's slot to the daemon after the cb's fence; when N's output arrives, N+1's
+   encode records post(N) *then* feature(N+1) in the same cb. The state stays one frame behind but consistent, no
+   mid-frame wait; the cost is one extra frame of displayed latency.
+
+Either way the real-frame path also needs an adapter from the game's colour format to the feature pass's raw
+R11G11B10F buffer (the reference's LR frame) and from the game's motion texture to the fp16 velocity buffer; the
+feature shader reads SSBOs, so a small conversion compute pass (or sampling variants of the shader) sits in front.
+
+Not started: the seam wiring and the adapter pass. The self-test call is in place, so the evening run answers the
+questions the design depends on (AHB import on Turnip, bridge fds from the app domain, model latency with registered
+buffers) before any of this is written.

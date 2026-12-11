@@ -2,8 +2,8 @@
 // algorithm). Runs in mu-law domain on the post pass's history output, converts at the end.
 //
 // Bindings: 10 = history SSBO (input, mu-law fp16 RGBA), 11 = RGBA8 final, 14 = optional fp16 output.
-// The 1920x1080 constants are the model's output resolution (the 1080p arm); a 720p model build would need them
-// parameterised.
+// Output dimensions come from the push constants: the 1080p arm writes 1920x1080 and the 720p arm 1280x720 (the
+// network is fully convolutional, each arm is its own model build).
 
 // Ported from / derived from AMD FidelityFX SDK compute kernels.
 // Original math (c) AMD, FidelityFX SDK license governs the derived algorithm;
@@ -31,6 +31,8 @@ layout(push_constant) uniform Push {
     float expo;    /* exposure for the final division */
     float sharp;   /* game sharpness [0,1] */
     float out16;   /* >0.5: also write the fp16 frame */
+    uint out_w;    /* output width  */
+    uint out_h;    /* output height */
 } pc;
 
 const float FSR_RCAS_LIMIT = 0.25 - 1.0 / 16.0;
@@ -39,8 +41,8 @@ vec3 removeMuLaw(vec3 rgb) {
  return max((exp(8.51788 * rgb) - 1.0) / 150.0, vec3(0.0));
 }
 vec3 load3(ivec2 p) {
- p = clamp(p, ivec2(0), ivec2(1919, 1079));
- uint base = (uint(p.y) * 1920u + uint(p.x)) * 2u;
+ p = clamp(p, ivec2(0), ivec2(int(pc.out_w) - 1, int(pc.out_h) - 1));
+ uint base = (uint(p.y) * pc.out_w + uint(p.x)) * 2u;
  return max(vec3(unpackHalf2x16(inc[base]), unpackHalf2x16(inc[base + 1u]).x), vec3(0.0)); // hist is unclamped
 }
 /* shared 10x10-word-pair tile covering this group's 8x8 + halo.
@@ -50,8 +52,8 @@ vec3 load3(ivec2 p) {
  * provably in [0,9] since taps span [gid*8-1, gid*8+8]). */
 shared uint s_t[10 * 10 * 2];
 vec3 load3T(ivec2 p, ivec2 base) {
- int lx = clamp(clamp(p.x, 0, 1919) - base.x, 0, 9);
- int ly = clamp(clamp(p.y, 0, 1079) - base.y, 0, 9);
+ int lx = clamp(clamp(p.x, 0, int(pc.out_w) - 1) - base.x, 0, 9);
+ int ly = clamp(clamp(p.y, 0, int(pc.out_h) - 1) - base.y, 0, 9);
  uint idx = (uint(ly) * 10u + uint(lx)) * 2u;
  return max(vec3(unpackHalf2x16(s_t[idx]), unpackHalf2x16(s_t[idx + 1u]).x), vec3(0.0));
 }
@@ -69,14 +71,14 @@ void main() {
  ivec2 base = ivec2(gl_WorkGroupID.xy) * 8 - 1;
  for (uint i = gl_LocalInvocationIndex; i < 200u; i += 64u) {
  uint t = i >> 1; uint w = i & 1u;
- ivec2 p = ivec2(clamp(base.x + int(t % 10u), 0, 1919),
- clamp(base.y + int(t / 10u), 0, 1079));
- s_t[i] = inc[(uint(p.y) * 1920u + uint(p.x)) * 2u + w];
+ ivec2 p = ivec2(clamp(base.x + int(t % 10u), 0, int(pc.out_w) - 1),
+ clamp(base.y + int(t / 10u), 0, int(pc.out_h) - 1));
+ s_t[i] = inc[(uint(p.y) * pc.out_w + uint(p.x)) * 2u + w];
  }
  barrier();
 
  uvec2 tid = gl_GlobalInvocationID.xy;
- if (tid.x >= 1920u || tid.y >= 1080u) return;
+ if (tid.x >= pc.out_w || tid.y >= pc.out_h) return;
  ivec2 sp = ivec2(tid);
 
  vec3 b = load3T(sp + ivec2(0, -1), base);

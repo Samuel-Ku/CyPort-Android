@@ -63,8 +63,9 @@ static_assert(sizeof(PostPush) == 48, "must match fsr4_post.comp's push block");
 
 struct RcasPush {
     float expo, sharp, out16;
+    uint32_t out_w, out_h;
 };
-static_assert(sizeof(RcasPush) == 12, "must match fsr4_rcas.comp's push block");
+static_assert(sizeof(RcasPush) == 20, "must match fsr4_rcas.comp's push block");
 
 struct Request {
     uint32_t magic;
@@ -695,7 +696,7 @@ bool run_selftest() {
     }
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g.rcas.pipeline);
     vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g.rcas.layout, 0, 1, &g.rcas.set, 0, nullptr);
-    RcasPush rp{1.0f, 0.35f, 0.0f};
+    RcasPush rp{1.0f, 0.35f, 0.0f, g.dims.out_w, g.dims.out_h};
     vkCmdPushConstants(cmd, g.rcas.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(rp), &rp);
     vkCmdDispatch(cmd, ((g.dims.out_w / 2) + 7) / 8, ((g.dims.out_h / 2) + 7) / 8, 1);
     const bool ok = submit_and_wait(cmd);
