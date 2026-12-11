@@ -21,7 +21,7 @@ namespace cyport::gfx::metal::fsr4 {
 namespace {
 
 const uint32_t kFsr4FeaturesSpv[] = {
-#include "shaders/fsr4_features.spv.inc"
+#include "shaders/fsr4_features_tex.spv.inc"
 };
 const uint32_t kFsr4PostSpv[] = {
 #include "shaders/fsr4_post.spv.inc"
@@ -48,9 +48,10 @@ struct FeaturePush {
     float reset;
     float expo;
     float bftau;
+    float mv_scale_x, mv_scale_y;
     uint32_t in_w, in_h, lr_w, lr_h;
 };
-static_assert(sizeof(FeaturePush) == 36, "must match fsr4_features.comp's push block");
+static_assert(sizeof(FeaturePush) == 44, "must match fsr4_features_tex.comp's push block");
 
 struct PostPush {
     float exposure, jitter_x, jitter_y, blend_floor;
@@ -119,8 +120,12 @@ struct State {
 
     // State across frames (all host-visible: small buffers on a UMA device, and the self-test reads them).
     Buffer weights;  // 264 words: pass-0 conv + bias
-    Buffer rawlr;    // R11G11B10F LR frame, 1 word/texel
-    Buffer mvec;     // fp16 velocity pair, 1 word/texel
+    VkImage lr_color = VK_NULL_HANDLE;      // synthetic LR colour for the self-test (the seam provides the real one)
+    VkDeviceMemory lr_color_mem = VK_NULL_HANDLE;
+    VkImageView lr_color_view = VK_NULL_HANDLE;
+    VkImage motion = VK_NULL_HANDLE;        // synthetic zero motion for the self-test
+    VkDeviceMemory motion_mem = VK_NULL_HANDLE;
+    VkImageView motion_view = VK_NULL_HANDLE;
     Buffer hist;     // mu-law history, 2 words/texel
     Buffer rpj;      // rectified history, 2 words/texel
     Buffer mulr;     // mu-law'd LR, 2 words/texel
@@ -186,6 +191,78 @@ bool make_buffer(VkDeviceSize size, VkBufferUsageFlags usage, Buffer& out) {
     if (vkMapMemory(g.device, out.memory, 0, size, 0, &out.mapped) != VK_SUCCESS) return false;
     out.size = size;
     return true;
+}
+
+// Defined further down (submission helpers); declared here because the upload path uses them.
+bool submit_and_wait(VkCommandBuffer cmd);
+bool begin_cmd(VkCommandPool pool, VkCommandBuffer* out);
+
+bool make_upload_image(uint32_t w, uint32_t h, VkFormat format, const void* pixels, VkImage& image,
+                       VkDeviceMemory& memory, VkImageView& view) {
+    VkImageCreateInfo ci{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+    ci.imageType = VK_IMAGE_TYPE_2D;
+    ci.format = format;
+    ci.extent = {w, h, 1};
+    ci.mipLevels = 1;
+    ci.arrayLayers = 1;
+    ci.samples = VK_SAMPLE_COUNT_1_BIT;
+    ci.tiling = VK_IMAGE_TILING_OPTIMAL;
+    ci.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    ci.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    if (vkCreateImage(g.device, &ci, nullptr, &image) != VK_SUCCESS) return false;
+    VkMemoryRequirements req{};
+    vkGetImageMemoryRequirements(g.device, image, &req);
+    const uint32_t type = find_memory_type(g.physical, req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    if (type == UINT32_MAX) return false;
+    VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+    ai.allocationSize = req.size;
+    ai.memoryTypeIndex = type;
+    if (vkAllocateMemory(g.device, &ai, nullptr, &memory) != VK_SUCCESS) return false;
+    if (vkBindImageMemory(g.device, image, memory, 0) != VK_SUCCESS) return false;
+    VkImageViewCreateInfo vi{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+    vi.image = image;
+    vi.viewType = VK_IMAGE_VIEW_TYPE_2D;
+    vi.format = format;
+    vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    if (vkCreateImageView(g.device, &vi, nullptr, &view) != VK_SUCCESS) return false;
+
+    // Upload through a host-visible staging buffer.
+    Buffer staging;
+    const VkDeviceSize bytes = static_cast<VkDeviceSize>(w) * h * 4;
+    if (!make_buffer(bytes, 0, staging)) return false;
+    std::memcpy(staging.mapped, pixels, static_cast<size_t>(bytes));
+    VkCommandPoolCreateInfo pci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
+    pci.queueFamilyIndex = g.queue_family;
+    VkCommandPool pool = VK_NULL_HANDLE;
+    VkCommandBuffer cmd = VK_NULL_HANDLE;
+    if (vkCreateCommandPool(g.device, &pci, nullptr, &pool) != VK_SUCCESS || !begin_cmd(pool, &cmd)) return false;
+    VkImageMemoryBarrier to_dst{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+    to_dst.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    to_dst.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    to_dst.srcQueueFamilyIndex = to_dst.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    to_dst.image = image;
+    to_dst.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    to_dst.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0,
+                         nullptr, 1, &to_dst);
+    VkBufferImageCopy region{};
+    region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    region.imageExtent = {w, h, 1};
+    vkCmdCopyBufferToImage(cmd, staging.buffer, image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
+    VkImageMemoryBarrier to_read = to_dst;
+    to_read.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    to_read.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    to_read.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    to_read.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, nullptr, 0,
+                         nullptr, 1, &to_read);
+    const bool ok = submit_and_wait(cmd);
+    vkFreeCommandBuffers(g.device, pool, 1, &cmd);
+    vkDestroyCommandPool(g.device, pool, nullptr);
+    if (staging.mapped) vkUnmapMemory(g.device, staging.memory);
+    if (staging.buffer) vkDestroyBuffer(g.device, staging.buffer, nullptr);
+    if (staging.memory) vkFreeMemory(g.device, staging.memory, nullptr);
+    return ok;
 }
 
 bool make_storage_image(uint32_t w, uint32_t h, VkImage& image, VkDeviceMemory& memory, VkImageView& view) {
@@ -439,8 +516,6 @@ bool init(const Init& cfg) {
     // Buffers. Vector sizes must match what the shaders index: 2 words per texel for RGBA fp16 pairs.
     const bool buffers_ok =
         make_buffer(264 * f32, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, g.weights) &&
-        make_buffer(f32 * lr_w * lr_h, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, g.rawlr) &&
-        make_buffer(f32 * lr_w * lr_h, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, g.mvec) &&
         make_buffer(f32 * 2 * lr_w * lr_h, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, g.mulr) &&
         make_buffer(f32 * lr_w * lr_h, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, g.disto) &&
         make_buffer(f32 * 2 * out_w * out_h, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, g.hist) &&
@@ -460,6 +535,25 @@ bool init(const Init& cfg) {
     std::memset(g.rpj.mapped, 0, g.rpj.size);
     std::memset(g.disto.mapped, 0, g.disto.size);
 
+    // Synthetic seam inputs: a colour ramp and zero motion (the self-test path; run_frame() will take real views).
+    std::vector<uint8_t> colour(static_cast<size_t>(lr_w) * lr_h * 4);
+    for (uint32_t y = 0; y < lr_h; ++y) {
+        for (uint32_t x = 0; x < lr_w; ++x) {
+            uint8_t* p = &colour[(static_cast<size_t>(y) * lr_w + x) * 4];
+            p[0] = static_cast<uint8_t>((x * 255) / (lr_w - 1));
+            p[1] = static_cast<uint8_t>((y * 255) / (lr_h - 1));
+            p[2] = static_cast<uint8_t>(((x / 16 + y / 16) & 1) ? 200 : 40);
+            p[3] = 255;
+        }
+    }
+    std::vector<uint8_t> zeros(static_cast<size_t>(lr_w) * lr_h * 4, 0);
+    if (!make_upload_image(lr_w, lr_h, VK_FORMAT_R8G8B8A8_UNORM, colour.data(), g.lr_color, g.lr_color_mem,
+                           g.lr_color_view) ||
+        !make_upload_image(lr_w, lr_h, VK_FORMAT_R16G16_SFLOAT, zeros.data(), g.motion, g.motion_mem,
+                           g.motion_view)) {
+        CYP_LOGW(kTag, "synthetic input image creation failed");
+        return false;
+    }
     if (!make_storage_image(out_w, out_h, g.rec_image, g.rec_memory, g.rec_view)) {
         CYP_LOGW(kTag, "recurrent image creation failed");
         return false;
@@ -539,8 +633,26 @@ bool init(const Init& cfg) {
     bind_storage(g.feature.set, 1, g.weights);
     bind_storage(g.feature.set, 2, g.rpj);
     bind_storage(g.feature.set, 3, g.hist);
-    bind_storage(g.feature.set, 4, g.mvec);
-    bind_storage(g.feature.set, 5, g.rawlr);
+    {
+        VkDescriptorImageInfo info{g.sampler, g.motion_view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+        VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+        w.dstSet = g.feature.set;
+        w.dstBinding = 4;
+        w.descriptorCount = 1;
+        w.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+        w.pImageInfo = &info;
+        vkUpdateDescriptorSets(g.device, 1, &w, 0, nullptr);
+    }
+    {
+        VkDescriptorImageInfo info{g.sampler, g.lr_color_view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+        VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+        w.dstSet = g.feature.set;
+        w.dstBinding = 5;
+        w.descriptorCount = 1;
+        w.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+        w.pImageInfo = &info;
+        vkUpdateDescriptorSets(g.device, 1, &w, 0, nullptr);
+    }
     bind_storage(g.feature.set, 6, g.disto);
     {
         VkDescriptorImageInfo info{g.sampler, g.rec_view, VK_IMAGE_LAYOUT_GENERAL};
@@ -590,8 +702,12 @@ void shutdown() {
     destroy_ahb_buffer(g.npu_in);
     destroy_ahb_buffer(g.npu_out);
     destroy_buffer(g.weights);
-    destroy_buffer(g.rawlr);
-    destroy_buffer(g.mvec);
+    if (g.lr_color_view) vkDestroyImageView(g.device, g.lr_color_view, nullptr);
+    if (g.lr_color) vkDestroyImage(g.device, g.lr_color, nullptr);
+    if (g.lr_color_mem) vkFreeMemory(g.device, g.lr_color_mem, nullptr);
+    if (g.motion_view) vkDestroyImageView(g.device, g.motion_view, nullptr);
+    if (g.motion) vkDestroyImage(g.device, g.motion, nullptr);
+    if (g.motion_mem) vkFreeMemory(g.device, g.motion_mem, nullptr);
     destroy_buffer(g.mulr);
     destroy_buffer(g.disto);
     destroy_buffer(g.hist);
@@ -628,20 +744,7 @@ Stats stats() { return g.st; }
 // stays free of game-state dependencies.
 bool run_selftest() {
     if (!g.is_ready) return false;
-    // Synthetic LR: an R11G11B10F ramp (the feature pass decodes that format), zero motion.
-    auto* raw = static_cast<uint32_t*>(g.rawlr.mapped);
-    auto* mv = static_cast<uint32_t*>(g.mvec.mapped);
-    for (uint32_t y = 0; y < g.dims.lr_h; ++y) {
-        for (uint32_t x = 0; x < g.dims.lr_w; ++x) {
-            const uint32_t i = y * g.dims.lr_w + x;
-            // R = x/width, G = y/height, B = a checkerboard; f11 encoding of ~[0,1).
-            const uint32_t r = (x * 1600u) / g.dims.lr_w;
-            const uint32_t gg = (y * 1600u) / g.dims.lr_h;
-            const uint32_t b = ((x / 16 + y / 16) & 1) ? 1600u : 200u;
-            raw[i] = r | (gg << 11) | (b << 22);
-            mv[i] = 0;
-        }
-    }
+    // The synthetic inputs were uploaded at init; the feature pass samples them.
     VkCommandPoolCreateInfo pci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
     pci.queueFamilyIndex = g.queue_family;
     VkCommandPool pool = VK_NULL_HANDLE;
@@ -652,7 +755,7 @@ bool run_selftest() {
     if (!begin_cmd(pool, &cmd)) return false;
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g.feature.pipeline);
     vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g.feature.layout, 0, 1, &g.feature.set, 0, nullptr);
-    FeaturePush fp{0.0f, 0.0f, 1.0f, 1.0f, 0.0f, g.dims.lr_w, g.dims.lr_h, g.dims.lr_w, g.dims.lr_h};
+    FeaturePush fp{0.0f, 0.0f, 1.0f, 1.0f, 0.0f, 1.0f, 1.0f, g.dims.out_w, g.dims.out_h, g.dims.lr_w, g.dims.lr_h};
     vkCmdPushConstants(cmd, g.feature.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(fp), &fp);
     vkCmdDispatch(cmd, (g.dims.lr_w + 7) / 8, (g.dims.lr_h + 7) / 8, 1);
     if (!submit_and_wait(cmd)) {
