@@ -1990,6 +1990,7 @@ void configure_metal(const RunnerConfig& cfg, const MarkerSettings& m) {
     mdo.split_indexed_draws = m.split_indexed_draws;  // logged by the Metal layer once the GPU is known
     mdo.vrs_rate = m.vrs_rate;                        // 0 = off, else the packed fragment size
     mdo.dp4a_probe = m.dp4a_probe;                    // INT8 dot-product check, once, when the device exists
+    mdo.fsr4_selftest = m.fsr4_selftest;              // FSR4/NPU chain self-test, once, when the device exists
     mdo.split_indexed_threshold = m.split_indexed_threshold;
     mdo.mali_draw_records = m.mali_draw_records;  // ARM Mali only (ensure_bindless_infra)
     // The launcher's Debug A/B switch does the same as the marker file (default 16 presents); the file's N wins.

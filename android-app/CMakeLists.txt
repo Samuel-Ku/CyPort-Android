@@ -52,6 +52,7 @@ add_library(cyport SHARED
     "${RUNTIME_DIR}/graphics/metal/gpu_upscale.cpp"
     "${RUNTIME_DIR}/graphics/metal/anf_fg.cpp"
     "${RUNTIME_DIR}/graphics/metal/dp4a_probe.cpp"
+    "${RUNTIME_DIR}/graphics/metal/fsr4_pipeline.cpp"
     "${RUNTIME_DIR}/graphics/metal/metal_shaders.cpp"
     "${RUNTIME_DIR}/graphics/metal/air_decode.cpp"
     "${RUNTIME_DIR}/graphics/metal/air_layout.cpp"

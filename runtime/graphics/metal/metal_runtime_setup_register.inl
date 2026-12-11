@@ -9,6 +9,14 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
     // Before any render pass exists: with barriers between chunks every render pass carries a self-dependency.
     init_indexed_draw_split(g_debug_opts);
     if (g_debug_opts.dp4a_probe && g_vk) dp4a::run_check(*g_vk);
+    if (g_debug_opts.fsr4_selftest && g_vk) {
+        fsr4::Init cfg;
+        cfg.device = g_vk->device();
+        cfg.physical = g_vk->physical_device();
+        cfg.queue = g_vk->graphics_queue();
+        cfg.queue_family = g_vk->graphics_queue_family();
+        if (fsr4::init(cfg)) fsr4::run_selftest();
+    }
     if (g_vk && g_debug_opts.perf_diagnostics) install_vk_call_accounting();
     log_format_capabilities();
     storage_write_selftest();

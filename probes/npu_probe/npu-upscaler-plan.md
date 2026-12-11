@@ -340,3 +340,35 @@ Model facts to code against (from `work/artifacts/fsr4_model.cpp`):
   output `dummy_out` {1,1,1,8}       QNN_DATATYPE_SFIXED_POINT_8
 The int8 output matches `post_real.comp`'s `s8ch()`/`S_OUT = 0.303211569786` decode exactly - the post shader already
 expects this packing.
+
+## The port side now has a pipeline module and a self-test (2026-12-11, before the phone is back)
+
+`runtime/graphics/metal/fsr4_pipeline.{hpp,cpp}` holds the whole FSR4 chain on the port side:
+
+- state buffers in the shaders' exact layouts (pass-0 weights, raw LR R11G11B10F, motion vectors, mu-law LR,
+  history, rectified history, chroma distance, final fp16 colour, RGBA8 mirror, recurrent image);
+- the three compute pipelines from the ported SPIR-V (densely bound 0..7 so the port's descriptor helper applies);
+- the two cross-engine tensors as AHardwareBuffers **imported as VkBuffers** (`VK_ANDROID_external_memory_
+  android_hardware_buffer`, graciously sized so `w*h*4` equals the int8 tensor bytes) and their dmabuf fds;
+- the daemon bridge: abstract socket, SCM_RIGHTS of both fds, one request/reply per frame, NPU latency statistics.
+
+`run_selftest()` exercises the full chain with a synthetic LR frame: feature dispatch -> fence -> daemon ->
+post + RCAS dispatches -> wait -> readback summary. It is gated by the marker `cyport_fsr4_selftest`, wired in
+`register_metal_framework` next to the DP4A probe, so the normal game path is untouched.
+
+Evening sequence for the self-test (APK 0.1.369):
+
+    adb shell "mkdir -p /data/local/tmp/fsr4"
+    tools/npu_fsr4_test.sh --build            # pushes model + QNN + daemon, runs qnn-net-run and the daemon client
+    adb shell "cd /data/local/tmp/fsr4 && (LD_LIBRARY_PATH=\$PWD ADSP_LIBRARY_PATH=\$PWD ./npu_daemon --serve --arm 1080 &)"
+    adb install -r work/CyPort-Android-ludashi.apk
+    adb shell "touch /storage/emulated/0/Download/games/cyport_fsr4_selftest"
+    # launch the game; logcat -s CYP_MTL / FSR4 lines show init, AHB import, NPU latency and the readback summary
+
+What it proves in one run: the AHB->VkBuffer import on Turnip, the feature shader on the real driver, the bridge
+fd handoff from the app domain to the shell daemon, the model executing with registered client buffers, the post and
+RCAS shaders, and the state layouts. If the AHB import is what Turnip refuses, the log says so at init and the rest
+can still be tested through the daemon's own client.
+
+Not done: the real-frame path (`run_frame` is a stub) and the MetalFX seam integration. That needs the game's colour
+in the feature pass's R11G11B10F buffer form and the seam's encode hook - the next piece after the self-test passes.

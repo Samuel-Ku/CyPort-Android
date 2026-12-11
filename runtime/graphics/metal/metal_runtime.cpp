@@ -6,6 +6,7 @@
 #include "gpu_upscale.hpp"
 #include "indexed_draw_split.hpp"
 #include "dp4a_probe.hpp"
+#include "fsr4_pipeline.hpp"
 
 #include <android/hardware_buffer.h>
 #include "metal_rt_guard.hpp"

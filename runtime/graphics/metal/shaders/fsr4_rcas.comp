@@ -21,11 +21,11 @@
 
 layout(local_size_x = 8, local_size_y = 8) in;
 
-layout(binding = 10) buffer InC { uint inc[]; }; // SSBO10 (mu-law model color
+layout(binding = 0) buffer InC { uint inc[]; }; // SSBO10 (mu-law model color
  // = postA's history write; clamp >=0 on load
  // makes it identical to the old SSBO7 path)
-layout(binding = 11) buffer Out8 { uint out8w[]; }; // RGBA8 final
-layout(binding = 14) buffer OutC2 { uint outf[]; }; // fp16 converted (out16 path)
+layout(binding = 1) buffer Out8 { uint out8w[]; }; // RGBA8 final
+layout(binding = 2) buffer OutC2 { uint outf[]; }; // fp16 converted (out16 path)
 
 layout(push_constant) uniform Push {
     float expo;    /* exposure for the final division */

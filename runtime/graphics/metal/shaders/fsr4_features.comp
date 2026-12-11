@@ -57,13 +57,13 @@
 
 layout(local_size_x = 8, local_size_y = 8) in;
 
-layout(binding = 1) buffer OutQ { uint outq[]; };
-layout(binding = 2) buffer Weights { uint wb[]; }; // 256 weight words then 8 bias words
-layout(binding = 9) buffer Repj { uint rpj[]; }; // fp16 RGBA @1080p
-layout(binding = 10) buffer Hist { uint hst[]; }; // fp16 RGBA mu-law @1080p
-layout(binding = 12) buffer Mvec { uint mvec[]; };
+layout(binding = 0) buffer OutQ { uint outq[]; };
+layout(binding = 1) buffer Weights { uint wb[]; }; // 256 weight words then 8 bias words
+layout(binding = 2) buffer Repj { uint rpj[]; }; // fp16 RGBA @1080p
+layout(binding = 3) buffer Hist { uint hst[]; }; // fp16 RGBA mu-law @1080p
+layout(binding = 4) buffer Mvec { uint mvec[]; };
 layout(binding = 5) buffer RawLr { uint rawlr[]; }; // raw R11G11B10F (1 word/texel)
-layout(binding = 15) buffer DistO { uint disto[]; };// compact dist (postA's bftau read)
+layout(binding = 6) buffer DistO { uint disto[]; };// compact dist (postA's bftau read)
 
 layout(binding = 7) uniform sampler2D u_rec;
 layout(push_constant) uniform Push {

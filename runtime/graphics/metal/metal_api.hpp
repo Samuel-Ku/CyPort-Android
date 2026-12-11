@@ -153,6 +153,9 @@ struct MetalDebugOptions {
     // The extension list says the driver advertises VK_KHR_shader_integer_dot_product; this proves it executes it,
     // which is what a quantized neural upscaler or frame interpolator on Adreno needs.
     bool dp4a_probe = false;
+    // FSR4/NPU self-test (marker cyport_fsr4_selftest): builds the FSR4 pipeline, runs one synthetic frame through
+    // feature -> NPU daemon -> post -> RCAS and logs the result. Proves the chain before the MetalFX seam is touched.
+    bool fsr4_selftest = false;
     // ARM Mali only: forensic runs (GPU breadcrumbs) record each draw's buffer arguments on the CPU (Mali has no
     // VK_AMD_buffer_marker), so a DEVICE_LOST fault pointer found in game memory can be traced to the draws that were
     // given it. false = marker file cyport_no_mali_draw_records.

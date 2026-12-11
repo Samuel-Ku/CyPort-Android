@@ -1,0 +1,732 @@
+#include "fsr4_pipeline.hpp"
+
+#include <android/hardware_buffer.h>
+#include <dlfcn.h>
+#include <errno.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <unistd.h>
+
+#include <chrono>
+#include <cmath>
+#include <cstddef>
+#include <cstdio>
+#include <cstring>
+#include <mutex>
+#include <vector>
+
+#include "../../core/logger.hpp"
+
+namespace cyport::gfx::metal::fsr4 {
+namespace {
+
+const uint32_t kFsr4FeaturesSpv[] = {
+#include "shaders/fsr4_features.spv.inc"
+};
+const uint32_t kFsr4PostSpv[] = {
+#include "shaders/fsr4_post.spv.inc"
+};
+const uint32_t kFsr4RcasSpv[] = {
+#include "shaders/fsr4_rcas.spv.inc"
+};
+
+
+constexpr const char* kTag = "FSR4";
+constexpr const char* kSocketName = "cyport_npu_upscaler";  // the daemon's abstract socket
+constexpr uint32_t kMagic = 0x4E505502;
+constexpr uint32_t kMaxFds = 2;
+
+// ---- shader interfaces -----------------------------------------------------------------------------------------
+
+struct ArmDims {
+    uint32_t lr_w, lr_h, out_w, out_h;
+};
+constexpr ArmDims kDims[2] = {{960, 540, 1920, 1080}, {640, 360, 1280, 720}};
+
+struct FeaturePush {
+    float jitter_x, jitter_y;
+    float reset;
+    float expo;
+    float bftau;
+    uint32_t in_w, in_h, lr_w, lr_h;
+};
+static_assert(sizeof(FeaturePush) == 36, "must match fsr4_features.comp's push block");
+
+struct PostPush {
+    float exposure, jitter_x, jitter_y, blend_floor;
+    uint32_t os_w, os_h, lr_w, lr_h;
+    float rcas;
+    float bftau;
+    float pad0, pad1;
+};
+static_assert(sizeof(PostPush) == 48, "must match fsr4_post.comp's push block");
+
+struct RcasPush {
+    float expo, sharp, out16;
+};
+static_assert(sizeof(RcasPush) == 12, "must match fsr4_rcas.comp's push block");
+
+struct Request {
+    uint32_t magic;
+    uint32_t frame_id;
+    uint32_t width;
+    uint32_t height;
+};
+struct Reply {
+    uint32_t magic;
+    uint32_t frame_id;
+    uint64_t latency_us;
+    int32_t status;
+};
+
+// ---- Vulkan objects ---------------------------------------------------------------------------------------------
+
+struct Buffer {
+    VkBuffer buffer = VK_NULL_HANDLE;
+    VkDeviceMemory memory = VK_NULL_HANDLE;
+    VkDeviceSize size = 0;
+    void* mapped = nullptr;
+};
+
+struct AhbBuffer {
+    AHardwareBuffer* ahb = nullptr;
+    int fd = -1;
+    VkBuffer buffer = VK_NULL_HANDLE;
+    VkDeviceMemory memory = VK_NULL_HANDLE;
+    VkDeviceSize size = 0;
+};
+
+struct Pipeline {
+    VkShaderModule shader = VK_NULL_HANDLE;
+    VkDescriptorSetLayout set_layout = VK_NULL_HANDLE;
+    VkPipelineLayout layout = VK_NULL_HANDLE;
+    VkPipeline pipeline = VK_NULL_HANDLE;
+    VkDescriptorSet set = VK_NULL_HANDLE;
+};
+
+struct State {
+    std::mutex lock;
+    VkDevice device = VK_NULL_HANDLE;
+    VkPhysicalDevice physical = VK_NULL_HANDLE;
+    VkQueue queue = VK_NULL_HANDLE;
+    uint32_t queue_family = 0;
+    ArmDims dims{};
+    bool is_ready = false;
+    VkDescriptorPool pool = VK_NULL_HANDLE;
+    VkSampler sampler = VK_NULL_HANDLE;
+
+
+    // State across frames (all host-visible: small buffers on a UMA device, and the self-test reads them).
+    Buffer weights;  // 264 words: pass-0 conv + bias
+    Buffer rawlr;    // R11G11B10F LR frame, 1 word/texel
+    Buffer mvec;     // fp16 velocity pair, 1 word/texel
+    Buffer hist;     // mu-law history, 2 words/texel
+    Buffer rpj;      // rectified history, 2 words/texel
+    Buffer mulr;     // mu-law'd LR, 2 words/texel
+    Buffer disto;    // compact chroma distance, 1 word/texel
+    Buffer outf;     // final colour fp16 RGBA, 2 words/texel
+    Buffer out8;     // RGBA8 mirror, 1 word/texel
+    VkImage rec_image = VK_NULL_HANDLE;
+    VkDeviceMemory rec_memory = VK_NULL_HANDLE;
+    VkImageView rec_view = VK_NULL_HANDLE;
+
+    // The cross-engine tensors.
+    AhbBuffer npu_in;   // int8 NHWC lr_w x lr_h x 16
+    AhbBuffer npu_out;  // int8 NHWC out_w x out_h x 8
+
+    Pipeline feature, post, rcas;
+
+    // Bridge.
+    int sock = -1;
+    uint32_t frame_id = 0;
+    Stats st{};
+    int64_t npu_us_sum = 0;
+};
+
+State g;
+
+// ---- helpers ----------------------------------------------------------------------------------------------------
+
+uint32_t find_memory_type(VkPhysicalDevice physical, uint32_t bits, VkMemoryPropertyFlags want) {
+    VkPhysicalDeviceMemoryProperties props{};
+    vkGetPhysicalDeviceMemoryProperties(physical, &props);
+    for (uint32_t i = 0; i < props.memoryTypeCount; ++i) {
+        if ((bits & (1u << i)) && (props.memoryTypes[i].propertyFlags & want) == want) return i;
+    }
+    return UINT32_MAX;
+}
+
+void destroy_buffer(Buffer& b) {
+    if (b.mapped) {
+        vkUnmapMemory(g.device, b.memory);
+        b.mapped = nullptr;
+    }
+    if (b.buffer != VK_NULL_HANDLE) vkDestroyBuffer(g.device, b.buffer, nullptr);
+    if (b.memory != VK_NULL_HANDLE) vkFreeMemory(g.device, b.memory, nullptr);
+    b = Buffer{};
+}
+
+bool make_buffer(VkDeviceSize size, VkBufferUsageFlags usage, Buffer& out) {
+    VkBufferCreateInfo ci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+    ci.size = size;
+    ci.usage = usage | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+    ci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    if (vkCreateBuffer(g.device, &ci, nullptr, &out.buffer) != VK_SUCCESS) return false;
+    VkMemoryRequirements req{};
+    vkGetBufferMemoryRequirements(g.device, out.buffer, &req);
+    const uint32_t type = find_memory_type(g.physical, req.memoryTypeBits,
+                                           VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+    if (type == UINT32_MAX) return false;
+    VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+    ai.allocationSize = req.size;
+    ai.memoryTypeIndex = type;
+    if (vkAllocateMemory(g.device, &ai, nullptr, &out.memory) != VK_SUCCESS) return false;
+    if (vkBindBufferMemory(g.device, out.buffer, out.memory, 0) != VK_SUCCESS) return false;
+    if (vkMapMemory(g.device, out.memory, 0, size, 0, &out.mapped) != VK_SUCCESS) return false;
+    out.size = size;
+    return true;
+}
+
+bool make_storage_image(uint32_t w, uint32_t h, VkImage& image, VkDeviceMemory& memory, VkImageView& view) {
+    VkImageCreateInfo ci{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+    ci.imageType = VK_IMAGE_TYPE_2D;
+    ci.format = VK_FORMAT_R8G8B8A8_UNORM;
+    ci.extent = {w, h, 1};
+    ci.mipLevels = 1;
+    ci.arrayLayers = 1;
+    ci.samples = VK_SAMPLE_COUNT_1_BIT;
+    ci.tiling = VK_IMAGE_TILING_OPTIMAL;
+    ci.usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+    ci.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    if (vkCreateImage(g.device, &ci, nullptr, &image) != VK_SUCCESS) return false;
+    VkMemoryRequirements req{};
+    vkGetImageMemoryRequirements(g.device, image, &req);
+    const uint32_t type = find_memory_type(g.physical, req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    if (type == UINT32_MAX) return false;
+    VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+    ai.allocationSize = req.size;
+    ai.memoryTypeIndex = type;
+    if (vkAllocateMemory(g.device, &ai, nullptr, &memory) != VK_SUCCESS) return false;
+    if (vkBindImageMemory(g.device, image, memory, 0) != VK_SUCCESS) return false;
+    VkImageViewCreateInfo vi{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+    vi.image = image;
+    vi.viewType = VK_IMAGE_VIEW_TYPE_2D;
+    vi.format = ci.format;
+    vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    return vkCreateImageView(g.device, &vi, nullptr, &view) == VK_SUCCESS;
+}
+
+// ---- AHardwareBuffer tensors ------------------------------------------------------------------------------------
+
+using GetNativeHandleFn = const void* (*)(AHardwareBuffer*);
+const void* ahb_native_handle(AHardwareBuffer* ahb) {
+    static GetNativeHandleFn fn = nullptr;
+    if (!fn) {
+        void* lib = ::dlopen("libandroid.so", RTLD_NOW | RTLD_LOCAL);
+        fn = lib ? reinterpret_cast<GetNativeHandleFn>(::dlsym(lib, "AHardwareBuffer_getNativeHandle")) : nullptr;
+    }
+    return fn ? fn(ahb) : nullptr;
+}
+
+// The AHB geometry is chosen so that width*height*4 equals the tensor's byte size; the tensor shape itself is only
+// what QNN is told when it registers the dmabuf.
+bool create_ahb_buffer(uint32_t ahb_w, uint32_t ahb_h, VkDeviceSize tensor_bytes, AhbBuffer& out) {
+    AHardwareBuffer_Desc desc = {};
+    desc.width = ahb_w;
+    desc.height = ahb_h;
+    desc.layers = 1;
+    desc.format = AHARDWAREBUFFER_FORMAT_R8G8B8A8_UNORM;
+    desc.usage = AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE | AHARDWAREBUFFER_USAGE_GPU_FRAMEBUFFER |
+                 AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN | AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN;
+    if (AHardwareBuffer_allocate(&desc, &out.ahb) != 0 || !out.ahb) return false;
+    out.size = tensor_bytes;
+    const void* handle = ahb_native_handle(out.ahb);
+    if (!handle) return false;
+    // struct native_handle: version, numFds, numInts, data[] - the first int is the dmabuf fd.
+    const int* ints = static_cast<const int*>(handle);
+    out.fd = ints[3];
+
+    VkExternalMemoryBufferCreateInfo ext{VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO};
+    ext.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_ANDROID_HARDWARE_BUFFER_BIT_ANDROID;
+    VkBufferCreateInfo ci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+    ci.pNext = &ext;
+    ci.size = tensor_bytes;
+    ci.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+    ci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    if (vkCreateBuffer(g.device, &ci, nullptr, &out.buffer) != VK_SUCCESS) return false;
+    VkMemoryRequirements req{};
+    vkGetBufferMemoryRequirements(g.device, out.buffer, &req);
+    const uint32_t type = find_memory_type(g.physical, req.memoryTypeBits, 0);
+    if (type == UINT32_MAX) return false;
+    VkImportAndroidHardwareBufferInfoANDROID import{VK_STRUCTURE_TYPE_IMPORT_ANDROID_HARDWARE_BUFFER_INFO_ANDROID};
+    import.buffer = out.ahb;
+    VkMemoryDedicatedAllocateInfo dedicated{VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO};
+    dedicated.pNext = &import;
+    dedicated.buffer = out.buffer;
+    VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+    ai.pNext = &dedicated;
+    ai.allocationSize = req.size;
+    ai.memoryTypeIndex = type;
+    if (vkAllocateMemory(g.device, &ai, nullptr, &out.memory) != VK_SUCCESS) return false;
+    return vkBindBufferMemory(g.device, out.buffer, out.memory, 0) == VK_SUCCESS;
+}
+
+void destroy_ahb_buffer(AhbBuffer& b) {
+    if (b.buffer != VK_NULL_HANDLE) vkDestroyBuffer(g.device, b.buffer, nullptr);
+    if (b.memory != VK_NULL_HANDLE) vkFreeMemory(g.device, b.memory, nullptr);
+    if (b.ahb) AHardwareBuffer_release(b.ahb);
+    b = AhbBuffer{};
+}
+
+// ---- pipelines --------------------------------------------------------------------------------------------------
+
+bool create_pipeline(const uint32_t* spv, size_t spv_bytes, const std::vector<VkDescriptorType>& types,
+                     uint32_t push_size, Pipeline& out) {
+    VkShaderModuleCreateInfo sm{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+    sm.codeSize = spv_bytes;
+    sm.pCode = spv;
+    if (vkCreateShaderModule(g.device, &sm, nullptr, &out.shader) != VK_SUCCESS) return false;
+
+    std::vector<VkDescriptorSetLayoutBinding> bindings(types.size());
+    for (size_t i = 0; i < types.size(); ++i) {
+        bindings[i].binding = static_cast<uint32_t>(i);
+        bindings[i].descriptorType = types[i];
+        bindings[i].descriptorCount = 1;
+        bindings[i].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+    }
+    VkDescriptorSetLayoutCreateInfo dsl{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+    dsl.bindingCount = static_cast<uint32_t>(bindings.size());
+    dsl.pBindings = bindings.data();
+    if (vkCreateDescriptorSetLayout(g.device, &dsl, nullptr, &out.set_layout) != VK_SUCCESS) return false;
+
+    VkPushConstantRange range{VK_SHADER_STAGE_COMPUTE_BIT, 0, push_size};
+    VkPipelineLayoutCreateInfo pl{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+    pl.setLayoutCount = 1;
+    pl.pSetLayouts = &out.set_layout;
+    pl.pushConstantRangeCount = 1;
+    pl.pPushConstantRanges = &range;
+    if (vkCreatePipelineLayout(g.device, &pl, nullptr, &out.layout) != VK_SUCCESS) return false;
+
+    VkComputePipelineCreateInfo cp{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
+    cp.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    cp.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+    cp.stage.module = out.shader;
+    cp.stage.pName = "main";
+    cp.layout = out.layout;
+    return vkCreateComputePipelines(g.device, VK_NULL_HANDLE, 1, &cp, nullptr, &out.pipeline) == VK_SUCCESS;
+}
+
+void bind_storage_ahb(VkDescriptorSet set, uint32_t binding, const AhbBuffer& b) {
+    VkDescriptorBufferInfo info{b.buffer, 0, b.size};
+    VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+    w.dstSet = set;
+    w.dstBinding = binding;
+    w.descriptorCount = 1;
+    w.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    w.pBufferInfo = &info;
+    vkUpdateDescriptorSets(g.device, 1, &w, 0, nullptr);
+}
+
+void bind_storage(VkDescriptorSet set, uint32_t binding, const Buffer& b) {
+    VkDescriptorBufferInfo info{b.buffer, 0, b.size};
+    VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+    w.dstSet = set;
+    w.dstBinding = binding;
+    w.descriptorCount = 1;
+    w.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    w.pBufferInfo = &info;
+    vkUpdateDescriptorSets(g.device, 1, &w, 0, nullptr);
+}
+
+// ---- the bridge -------------------------------------------------------------------------------------------------
+
+bool bridge_connect() {
+    if (g.sock >= 0) return true;
+    const int s = ::socket(AF_UNIX, SOCK_STREAM, 0);
+    if (s < 0) return false;
+    sockaddr_un addr{};
+    addr.sun_family = AF_UNIX;
+    addr.sun_path[0] = '\0';
+    std::snprintf(addr.sun_path + 1, sizeof(addr.sun_path) - 1, "%s", kSocketName);
+    const socklen_t len = static_cast<socklen_t>(offsetof(sockaddr_un, sun_path) + 1 + std::strlen(kSocketName));
+    if (::connect(s, reinterpret_cast<sockaddr*>(&addr), len) != 0) {
+        ::close(s);
+        return false;
+    }
+    g.sock = s;
+    return true;
+}
+
+bool bridge_send(int in_fd, int out_fd, uint64_t* latency_us) {
+    if (!bridge_connect()) return false;
+    Request req{kMagic, ++g.frame_id, g.dims.lr_w, g.dims.lr_h};
+    iovec iov{&req, sizeof(req)};
+    char cmsg[CMSG_SPACE(sizeof(int) * kMaxFds)] = {};
+    msghdr msg{};
+    msg.msg_iov = &iov;
+    msg.msg_iovlen = 1;
+    msg.msg_control = cmsg;
+    msg.msg_controllen = CMSG_SPACE(sizeof(int) * kMaxFds);
+    cmsghdr* c = CMSG_FIRSTHDR(&msg);
+    c->cmsg_level = SOL_SOCKET;
+    c->cmsg_type = SCM_RIGHTS;
+    c->cmsg_len = CMSG_LEN(sizeof(int) * kMaxFds);
+    const int fds[kMaxFds] = {in_fd, out_fd};
+    std::memcpy(CMSG_DATA(c), fds, sizeof(fds));
+    if (::sendmsg(g.sock, &msg, 0) != static_cast<ssize_t>(sizeof(req))) {
+        ::close(g.sock);
+        g.sock = -1;
+        return false;
+    }
+    Reply reply{};
+    iovec riov{&reply, sizeof(reply)};
+    msghdr rmsg{};
+    rmsg.msg_iov = &riov;
+    rmsg.msg_iovlen = 1;
+    if (::recvmsg(g.sock, &rmsg, 0) != static_cast<ssize_t>(sizeof(reply)) || reply.magic != kMagic ||
+        reply.status != 0) {
+        ::close(g.sock);
+        g.sock = -1;
+        return false;
+    }
+    if (latency_us) *latency_us = reply.latency_us;
+    return true;
+}
+
+// ---- submission -------------------------------------------------------------------------------------------------
+
+bool submit_and_wait(VkCommandBuffer cmd) {
+    if (vkEndCommandBuffer(cmd) != VK_SUCCESS) return false;
+    VkFenceCreateInfo fci{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+    VkFence fence = VK_NULL_HANDLE;
+    if (vkCreateFence(g.device, &fci, nullptr, &fence) != VK_SUCCESS) return false;
+    VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+    si.commandBufferCount = 1;
+    si.pCommandBuffers = &cmd;
+    bool ok = vkQueueSubmit(g.queue, 1, &si, fence) == VK_SUCCESS &&
+              vkWaitForFences(g.device, 1, &fence, VK_TRUE, 5ull * 1000 * 1000 * 1000) == VK_SUCCESS;
+    vkDestroyFence(g.device, fence, nullptr);
+    return ok;
+}
+
+bool begin_cmd(VkCommandPool pool, VkCommandBuffer* out) {
+    VkCommandBufferAllocateInfo ai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+    ai.commandPool = pool;
+    ai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+    ai.commandBufferCount = 1;
+    if (vkAllocateCommandBuffers(g.device, &ai, out) != VK_SUCCESS) return false;
+    VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+    bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    return vkBeginCommandBuffer(*out, &bi) == VK_SUCCESS;
+}
+
+}  // namespace
+
+// ---- public API -------------------------------------------------------------------------------------------------
+
+bool init(const Init& cfg) {
+    std::lock_guard<std::mutex> guard(g.lock);
+    if (g.is_ready) return true;
+    g.device = cfg.device;
+    g.physical = cfg.physical;
+    g.queue = cfg.queue;
+    g.queue_family = cfg.queue_family;
+    g.dims = kDims[cfg.arm == Arm::Arm720p ? 1 : 0];
+
+    const uint32_t lr_w = g.dims.lr_w, lr_h = g.dims.lr_h, out_w = g.dims.out_w, out_h = g.dims.out_h;
+    const VkDeviceSize f32 = 4;
+    // Buffers. Vector sizes must match what the shaders index: 2 words per texel for RGBA fp16 pairs.
+    const bool buffers_ok =
+        make_buffer(264 * f32, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, g.weights) &&
+        make_buffer(f32 * lr_w * lr_h, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, g.rawlr) &&
+        make_buffer(f32 * lr_w * lr_h, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, g.mvec) &&
+        make_buffer(f32 * 2 * lr_w * lr_h, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, g.mulr) &&
+        make_buffer(f32 * lr_w * lr_h, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, g.disto) &&
+        make_buffer(f32 * 2 * out_w * out_h, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, g.hist) &&
+        make_buffer(f32 * 2 * out_w * out_h, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, g.rpj) &&
+        make_buffer(f32 * 2 * out_w * out_h, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, g.outf) &&
+        make_buffer(f32 * out_w * out_h, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, g.out8);
+    if (!buffers_ok) {
+        CYP_LOGW(kTag, "buffer allocation failed");
+        return false;
+    }
+    std::memset(g.weights.mapped, 0, g.weights.size);  // the caller fills it from pass0_wb.raw
+    std::memset(g.hist.mapped, 0, g.hist.size);
+    std::memset(g.rpj.mapped, 0, g.rpj.size);
+    std::memset(g.mulr.mapped, 0, g.mulr.size);
+    std::memset(g.outf.mapped, 0, g.outf.size);
+    std::memset(g.out8.mapped, 0, g.out8.size);
+    std::memset(g.rpj.mapped, 0, g.rpj.size);
+    std::memset(g.disto.mapped, 0, g.disto.size);
+
+    if (!make_storage_image(out_w, out_h, g.rec_image, g.rec_memory, g.rec_view)) {
+        CYP_LOGW(kTag, "recurrent image creation failed");
+        return false;
+    }
+
+    // AHB geometry: bytes(w*h*4) == tensor bytes. Input is int8 NHWC lr_w x lr_h x 16, output out_w x out_h x 8.
+    if (!create_ahb_buffer(lr_w, lr_h * 4, static_cast<VkDeviceSize>(lr_w) * lr_h * 16, g.npu_in) ||
+        !create_ahb_buffer(out_w, out_h * 2, static_cast<VkDeviceSize>(out_w) * out_h * 8, g.npu_out)) {
+        CYP_LOGW(kTag, "AHardwareBuffer import failed (external memory or the AHB itself)");
+        return false;
+    }
+
+    const std::vector<VkDescriptorType> st = {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER};
+    std::vector<VkDescriptorType> feature_types = {st[0], st[0], st[0], st[0], st[0], st[0], st[0],
+                                                   VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER};
+    std::vector<VkDescriptorType> post_types = {st[0], st[0], st[0], st[0], st[0], st[0], st[0],
+                                                VK_DESCRIPTOR_TYPE_STORAGE_IMAGE};
+    std::vector<VkDescriptorType> rcas_types = {st[0], st[0], st[0]};
+    if (!create_pipeline(kFsr4FeaturesSpv, sizeof(kFsr4FeaturesSpv), feature_types, sizeof(FeaturePush),
+                         g.feature) ||
+        !create_pipeline(kFsr4PostSpv, sizeof(kFsr4PostSpv), post_types, sizeof(PostPush), g.post) ||
+        !create_pipeline(kFsr4RcasSpv, sizeof(kFsr4RcasSpv), rcas_types, sizeof(RcasPush), g.rcas)) {
+        CYP_LOGW(kTag, "pipeline creation failed");
+        return false;
+    }
+
+    VkDescriptorPoolSize sizes[3] = {{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 24},
+                                     {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 2},
+                                     {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 2}};
+    VkDescriptorPoolCreateInfo pci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
+    pci.maxSets = 4;
+    pci.poolSizeCount = 3;
+    pci.pPoolSizes = sizes;
+    if (vkCreateDescriptorPool(g.device, &pci, nullptr, &g.pool) != VK_SUCCESS) return false;
+    VkDescriptorSetAllocateInfo ai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+    ai.descriptorPool = g.pool;
+    ai.descriptorSetCount = 1;
+    ai.pSetLayouts = &g.feature.set_layout;
+    if (vkAllocateDescriptorSets(g.device, &ai, &g.feature.set) != VK_SUCCESS) return false;
+    ai.pSetLayouts = &g.post.set_layout;
+    if (vkAllocateDescriptorSets(g.device, &ai, &g.post.set) != VK_SUCCESS) return false;
+    ai.pSetLayouts = &g.rcas.set_layout;
+    if (vkAllocateDescriptorSets(g.device, &ai, &g.rcas.set) != VK_SUCCESS) return false;
+
+    // The recurrent image is sampled by the feature pass and written by the post pass: GENERAL serves both.
+    {
+        VkCommandPoolCreateInfo pci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
+        pci.queueFamilyIndex = g.queue_family;
+        VkCommandPool pool = VK_NULL_HANDLE;
+        VkCommandBuffer cmd = VK_NULL_HANDLE;
+        if (vkCreateCommandPool(g.device, &pci, nullptr, &pool) != VK_SUCCESS) return false;
+        if (!begin_cmd(pool, &cmd)) return false;
+        VkImageMemoryBarrier b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+        b.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        b.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+        b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        b.image = g.rec_image;
+        b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        b.srcAccessMask = 0;
+        b.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0,
+                             nullptr, 0, nullptr, 1, &b);
+        const bool transitioned = submit_and_wait(cmd);
+        vkFreeCommandBuffers(g.device, pool, 1, &cmd);
+        vkDestroyCommandPool(g.device, pool, nullptr);
+        if (!transitioned) return false;
+    }
+
+    VkSamplerCreateInfo sci{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
+    sci.magFilter = VK_FILTER_LINEAR;
+    sci.minFilter = VK_FILTER_LINEAR;
+    sci.addressModeU = sci.addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    if (vkCreateSampler(g.device, &sci, nullptr, &g.sampler) != VK_SUCCESS) return false;
+
+    // Feature: outq, weights, rpj, hist, mvec, rawlr, disto, rec sampler.
+    bind_storage_ahb(g.feature.set, 0, g.npu_in);
+    bind_storage(g.feature.set, 1, g.weights);
+    bind_storage(g.feature.set, 2, g.rpj);
+    bind_storage(g.feature.set, 3, g.hist);
+    bind_storage(g.feature.set, 4, g.mvec);
+    bind_storage(g.feature.set, 5, g.rawlr);
+    bind_storage(g.feature.set, 6, g.disto);
+    {
+        VkDescriptorImageInfo info{g.sampler, g.rec_view, VK_IMAGE_LAYOUT_GENERAL};
+        VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+        w.dstSet = g.feature.set;
+        w.dstBinding = 7;
+        w.descriptorCount = 1;
+        w.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+        w.pImageInfo = &info;
+        vkUpdateDescriptorSets(g.device, 1, &w, 0, nullptr);
+    }
+    // Post: npu output, dist, rpj, outf, hist, out8, mulr, rec storage image.
+    bind_storage_ahb(g.post.set, 0, g.npu_out);
+    bind_storage(g.post.set, 1, g.disto);
+    bind_storage(g.post.set, 2, g.rpj);
+    bind_storage(g.post.set, 3, g.outf);
+    bind_storage(g.post.set, 4, g.hist);
+    bind_storage(g.post.set, 5, g.out8);
+    bind_storage(g.post.set, 6, g.mulr);
+    {
+        VkDescriptorImageInfo info{nullptr, g.rec_view, VK_IMAGE_LAYOUT_GENERAL};
+        VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+        w.dstSet = g.post.set;
+        w.dstBinding = 7;
+        w.descriptorCount = 1;
+        w.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+        w.pImageInfo = &info;
+        vkUpdateDescriptorSets(g.device, 1, &w, 0, nullptr);
+    }
+    // RCAS: hist in, out8, outf.
+    bind_storage(g.rcas.set, 0, g.hist);
+    bind_storage(g.rcas.set, 1, g.out8);
+    bind_storage(g.rcas.set, 2, g.outf);
+
+    g.is_ready = true;
+    CYP_LOGI(kTag, "pipeline ready: arm %s, %ux%u -> %ux%u, NPU buffers in %.1f MB out %.1f MB",
+             cfg.arm == Arm::Arm720p ? "720p" : "1080p", lr_w, lr_h, out_w, out_h, g.npu_in.size / 1048576.0,
+             g.npu_out.size / 1048576.0);
+    return true;
+}
+
+void shutdown() {
+    std::lock_guard<std::mutex> guard(g.lock);
+    if (!g.is_ready) return;
+    if (g.sock >= 0) ::close(g.sock);
+    g.sock = -1;
+    destroy_ahb_buffer(g.npu_in);
+    destroy_ahb_buffer(g.npu_out);
+    destroy_buffer(g.weights);
+    destroy_buffer(g.rawlr);
+    destroy_buffer(g.mvec);
+    destroy_buffer(g.mulr);
+    destroy_buffer(g.disto);
+    destroy_buffer(g.hist);
+    destroy_buffer(g.rpj);
+    destroy_buffer(g.outf);
+    destroy_buffer(g.out8);
+    if (g.rec_view) vkDestroyImageView(g.device, g.rec_view, nullptr);
+    if (g.rec_image) vkDestroyImage(g.device, g.rec_image, nullptr);
+    if (g.rec_memory) vkFreeMemory(g.device, g.rec_memory, nullptr);
+    if (g.sampler) vkDestroySampler(g.device, g.sampler, nullptr);
+    for (Pipeline* p : {&g.feature, &g.post, &g.rcas}) {
+        if (p->pipeline) vkDestroyPipeline(g.device, p->pipeline, nullptr);
+        if (p->layout) vkDestroyPipelineLayout(g.device, p->layout, nullptr);
+        if (p->set_layout) vkDestroyDescriptorSetLayout(g.device, p->set_layout, nullptr);
+        if (p->shader) vkDestroyShaderModule(g.device, p->shader, nullptr);
+    }
+    if (g.pool) vkDestroyDescriptorPool(g.device, g.pool, nullptr);
+    g.is_ready = false;
+    g.sock = -1;
+    g.dims = ArmDims{};
+    g.feature = Pipeline{};
+    g.post = Pipeline{};
+    g.rcas = Pipeline{};
+    g.st = Stats{};
+    g.frame_id = 0;
+    g.npu_us_sum = 0;
+}
+
+bool ready() { return g.is_ready; }
+
+Stats stats() { return g.st; }
+
+// The self-test: a synthetic LR frame through the whole chain. Filled by the caller (the runner) so that this file
+// stays free of game-state dependencies.
+bool run_selftest() {
+    if (!g.is_ready) return false;
+    // Synthetic LR: an R11G11B10F ramp (the feature pass decodes that format), zero motion.
+    auto* raw = static_cast<uint32_t*>(g.rawlr.mapped);
+    auto* mv = static_cast<uint32_t*>(g.mvec.mapped);
+    for (uint32_t y = 0; y < g.dims.lr_h; ++y) {
+        for (uint32_t x = 0; x < g.dims.lr_w; ++x) {
+            const uint32_t i = y * g.dims.lr_w + x;
+            // R = x/width, G = y/height, B = a checkerboard; f11 encoding of ~[0,1).
+            const uint32_t r = (x * 1600u) / g.dims.lr_w;
+            const uint32_t gg = (y * 1600u) / g.dims.lr_h;
+            const uint32_t b = ((x / 16 + y / 16) & 1) ? 1600u : 200u;
+            raw[i] = r | (gg << 11) | (b << 22);
+            mv[i] = 0;
+        }
+    }
+    VkCommandPoolCreateInfo pci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
+    pci.queueFamilyIndex = g.queue_family;
+    VkCommandPool pool = VK_NULL_HANDLE;
+    if (vkCreateCommandPool(g.device, &pci, nullptr, &pool) != VK_SUCCESS) return false;
+
+    // 1. Feature pass.
+    VkCommandBuffer cmd = VK_NULL_HANDLE;
+    if (!begin_cmd(pool, &cmd)) return false;
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g.feature.pipeline);
+    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g.feature.layout, 0, 1, &g.feature.set, 0, nullptr);
+    FeaturePush fp{0.0f, 0.0f, 1.0f, 1.0f, 0.0f, g.dims.lr_w, g.dims.lr_h, g.dims.lr_w, g.dims.lr_h};
+    vkCmdPushConstants(cmd, g.feature.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(fp), &fp);
+    vkCmdDispatch(cmd, (g.dims.lr_w + 7) / 8, (g.dims.lr_h + 7) / 8, 1);
+    if (!submit_and_wait(cmd)) {
+        vkFreeCommandBuffers(g.device, pool, 1, &cmd);
+        vkDestroyCommandPool(g.device, pool, nullptr);
+        return false;
+    }
+    vkFreeCommandBuffers(g.device, pool, 1, &cmd);
+
+    // 2. The NPU.
+    uint64_t npu_us = 0;
+    if (!g.st.frames && !bridge_send(g.npu_in.fd, g.npu_out.fd, &npu_us)) {
+        CYP_LOGW(kTag, "selftest: the daemon is not reachable (start npu_daemon --serve first)");
+        vkDestroyCommandPool(g.device, pool, nullptr);
+        return false;
+    }
+    if (g.st.frames && !bridge_send(g.npu_in.fd, g.npu_out.fd, &npu_us)) {
+        CYP_LOGW(kTag, "selftest: bridge send failed");
+        ++g.st.bridge_failures;
+        vkDestroyCommandPool(g.device, pool, nullptr);
+        return false;
+    }
+    g.st.last_npu_us = static_cast<double>(npu_us);
+    g.st.frames++;
+    g.npu_us_sum += static_cast<int64_t>(npu_us);
+    g.st.avg_npu_us = static_cast<double>(g.npu_us_sum) / static_cast<double>(g.st.frames);
+
+    // 3. Post pass + RCAS.
+    if (!begin_cmd(pool, &cmd)) return false;
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g.post.pipeline);
+    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g.post.layout, 0, 1, &g.post.set, 0, nullptr);
+    PostPush pp{1.0f, 0.0f, 0.0f, 0.0f, g.dims.out_w, g.dims.out_h, g.dims.lr_w, g.dims.lr_h, 1.0f, 0.0f, 0.0f, 0.0f};
+    vkCmdPushConstants(cmd, g.post.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pp), &pp);
+    vkCmdDispatch(cmd, (g.dims.out_w + 7) / 8, (g.dims.out_h + 7) / 8, 1);
+    {
+        VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+        mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+        mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1,
+                             &mb, 0, nullptr, 0, nullptr);
+    }
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g.rcas.pipeline);
+    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g.rcas.layout, 0, 1, &g.rcas.set, 0, nullptr);
+    RcasPush rp{1.0f, 0.35f, 0.0f};
+    vkCmdPushConstants(cmd, g.rcas.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(rp), &rp);
+    vkCmdDispatch(cmd, ((g.dims.out_w / 2) + 7) / 8, ((g.dims.out_h / 2) + 7) / 8, 1);
+    const bool ok = submit_and_wait(cmd);
+    vkFreeCommandBuffers(g.device, pool, 1, &cmd);
+    vkDestroyCommandPool(g.device, pool, nullptr);
+    if (!ok) {
+        CYP_LOGW(kTag, "selftest: post/rcas submission failed");
+        return false;
+    }
+
+    // 4. Summarise the readbacks.
+    const auto* out8 = static_cast<const uint32_t*>(g.out8.mapped);
+    uint32_t nonzero = 0, distinct = 0, last = 0;
+    for (uint32_t i = 0; i < g.dims.out_w * g.dims.out_h; i += 97) {
+        const uint32_t v = out8[i] & 0xffffffu;
+        if (v) ++nonzero;
+        if (v != last) ++distinct;
+        last = v;
+    }
+    CYP_LOGI(kTag, "selftest frame: npu %.0f us (avg %.0f), out8 nonzero %u/%u sampled, %u distinct runs",
+             g.st.last_npu_us, g.st.avg_npu_us, nonzero, (g.dims.out_w * g.dims.out_h + 96) / 97, distinct);
+    return true;
+}
+
+bool run_frame(VkCommandBuffer cmd, const Frame& frame) {
+    if (!g.is_ready) return false;
+    (void)frame;
+    (void)cmd;
+    // The real-frame path needs the MetalFX seam's images wired in (the adapter pass from the game's colour format to
+    // the R11G11B10F buffer the feature pass reads is the next step); the self-test exercises everything else.
+    return false;
+}
+
+}  // namespace cyport::gfx::metal::fsr4
