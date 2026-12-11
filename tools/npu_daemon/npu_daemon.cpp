@@ -51,15 +51,19 @@
 namespace {
 
 constexpr const char* kSocketName = "cyport_npu_upscaler";  // abstract namespace (no filesystem type to pass)
+const char* g_context_file = nullptr;  // --context: load this HTP context binary instead of composing the model
+uint32_t g_corner = 0x50;              // --corner: HTP voltage corner (0x30 SVS2, 0x40 SVS, 0x50 SVS+, 0x60 NOM)
+
 struct Arm {
     const char* model;
+    const char* graph;
     uint32_t in_w, in_h, in_c;
     uint32_t out_w, out_h, out_c;
 };
 // The network is fully convolutional: each output resolution is its own quantized build (reference step 6).
 constexpr Arm kArms[] = {
-    {"libfsr4_model.so", 960, 540, 16, 1920, 1080, 8},      // 540p -> 1080p
-    {"libfsr4_model_720.so", 640, 360, 16, 1280, 720, 8},   // 360p -> 720p
+    {"libfsr4_model.so", "fsr4_model", 960, 540, 16, 1920, 1080, 8},          // 540p -> 1080p
+    {"libfsr4_model_720.so", "fsr4_model_720", 640, 360, 16, 1280, 720, 8},   // 360p -> 720p
 };
 Arm g_arm = kArms[0];
 uint32_t kInW, kInH, kInC, kOutW, kOutH, kOutC;
@@ -164,7 +168,9 @@ bool alloc_ahb(uint32_t w, uint32_t h, AHardwareBuffer** out) {
     d.format = AHARDWAREBUFFER_FORMAT_R8G8B8A8_UNORM;  // raw bytes; the tensor is int8 NHWC
     d.usage = AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE | AHARDWAREBUFFER_USAGE_GPU_FRAMEBUFFER |
               AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN | AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN;
-    return AHardwareBuffer_allocate(&d, out) == 0 && *out;
+    const int rc = AHardwareBuffer_allocate(&d, out);
+    if (rc != 0) std::printf("AHardwareBuffer_allocate(%ux%u) failed: %d\n", w, h, rc);
+    return rc == 0 && *out;
 }
 
 Qnn_MemHandle_t register_ahb(const QNN_INTERFACE_VER_TYPE& api, Qnn_ContextHandle_t context, int fd, uint32_t w,
@@ -181,10 +187,67 @@ Qnn_MemHandle_t register_ahb(const QNN_INTERFACE_VER_TYPE& api, Qnn_ContextHandl
     return handle;
 }
 
+// A tensor the graph is executed with. For context binaries the tensor metadata (name, shape, type) is fixed by the
+// binary; QNN matches the execution tensors by name, so constructing them here is the standard context-binary path.
+Qnn_Tensor_t make_tensor(const char* name, uint32_t* dims, uint32_t rank, Qnn_DataType_t dtype,
+                         Qnn_TensorType_t type, float scale) {
+    Qnn_Tensor_t t = QNN_TENSOR_INIT;
+    t.version = QNN_TENSOR_VERSION_2;
+    t.v2.id = 0;
+    t.v2.name = name;
+    t.v2.type = type;
+    t.v2.dataFormat = QNN_TENSOR_DATA_FORMAT_DENSE;
+    t.v2.dataType = dtype;
+    // The graph validates the execution tensors' encoding against the binary's metadata (a mismatch is
+    // QNN_GRAPH_ERROR_INVALID_TENSOR), so the model's own scale/offset are reproduced here.
+    t.v2.quantizeParams.encodingDefinition = QNN_DEFINITION_DEFINED;
+    t.v2.quantizeParams.quantizationEncoding = QNN_QUANTIZATION_ENCODING_SCALE_OFFSET;
+    t.v2.quantizeParams.scaleOffsetEncoding.scale = scale;
+    t.v2.quantizeParams.scaleOffsetEncoding.offset = 0;
+    t.v2.rank = rank;
+    t.v2.dimensions = dims;
+    t.v2.memType = QNN_TENSORMEMTYPE_RAW;
+    t.v2.clientBuf.data = nullptr;
+    t.v2.clientBuf.dataSize = 0;
+    return t;
+}
+
 // ---------------------------------------------------------------------------------------------------------------
-// The QNN side: HTP device at arch V81, the quantized FSR4 model composed from its library, one graph finalized,
-// then executed per request with the client's dmabufs as memhandles and the tiny dummy output on a host buffer.
+// The QNN side: HTP device at arch V81, then either the quantized FSR4 model composed from its library or the
+// context binary the device prepared (the binary path is what the bridge uses: the composed model reports every
+// intermediate tensor as a graph output, while the binary keeps the two the pipeline needs).
 // ---------------------------------------------------------------------------------------------------------------
+// QNN matches execution tensors by id, not by name, and a context binary's ids are assigned when the binary is
+// generated. The backend reports them when a tensor is missing ("Tensor ID: 1, Name: input_i8, ..."), so the first
+// execute doubles as discovery and the tensors are rebuilt with the ids the graph expects.
+struct TensorIds {
+    uint32_t input = 0;
+    uint32_t main_out = 0;
+    uint32_t dummy = 0;
+    // The backend only requires the tensors the graph consumes/produces; the dummy output is optional.
+    bool complete() const { return input != 0 && main_out != 0; }
+};
+TensorIds g_tensor_ids;
+
+void qnn_log_callback(const char* fmt, QnnLog_Level_t level, uint64_t timestamp, va_list argp) {
+    (void)timestamp;
+    if (level > QNN_LOG_LEVEL_WARN) return;
+    char text[1024];
+    std::vsnprintf(text, sizeof(text), fmt, argp);
+    std::printf("[QNN %d] %s\n", static_cast<int>(level), text);
+    const char* tag = std::strstr(text, "Tensor ID: ");
+    const char* name = std::strstr(text, "Name: ");
+    if (!tag || !name) return;
+    const unsigned id = static_cast<unsigned>(std::strtoul(tag + 11, nullptr, 10));
+    const char* begin = name + 6;
+    const char* end = std::strchr(begin, ',');
+    if (!end) return;
+    const std::string tensor_name(begin, static_cast<size_t>(end - begin));
+    if (tensor_name == "input_i8") g_tensor_ids.input = id;
+    else if (tensor_name == "cast_332") g_tensor_ids.main_out = id;
+    else if (tensor_name == "dummy_out") g_tensor_ids.dummy = id;
+}
+
 struct Npu {
     QNN_INTERFACE_VER_TYPE api{};
     Qnn_BackendHandle_t backend = nullptr;
@@ -197,11 +260,95 @@ struct Npu {
     std::vector<uint8_t> dummy_buffer;
     std::vector<uint8_t> warm_in, warm_out;
 
+    // The context binary was prepared on this device by qnn-context-binary-generator. Its graph carries exactly the
+    // model's IO (the composed wrapper reports every intermediate tensor as an output, which is unusable for a
+    // per-frame bridge), so the execution tensors are constructed from the model's declared shapes.
+    bool init_from_context_binary() {
+        FILE* f = std::fopen(g_context_file, "rb");
+        if (!f) {
+            std::printf("cannot open context binary %s\n", g_context_file);
+            return false;
+        }
+        std::fseek(f, 0, SEEK_END);
+        const long size = std::ftell(f);
+        std::fseek(f, 0, SEEK_SET);
+        std::vector<uint8_t> binary(static_cast<size_t>(size));
+        const bool read_ok = size > 0 && std::fread(binary.data(), 1, binary.size(), f) == binary.size();
+        std::fclose(f);
+        if (!read_ok) {
+            std::printf("context binary read failed (%ld bytes)\n", size);
+            return false;
+        }
+        if (api.contextCreateFromBinary(backend, device, nullptr, binary.data(), binary.size(), &context, nullptr) !=
+                0 ||
+            !context) {
+            std::printf("contextCreateFromBinary failed (%zu bytes)\n", binary.size());
+            return false;
+        }
+        if (api.graphRetrieve(context, g_arm.graph, &graph) != 0 || !graph) {
+            std::printf("graphRetrieve(%s) failed\n", g_arm.graph);
+            return false;
+        }
+        static uint32_t in_dims[4] = {1, 1, 1, 1};
+        static uint32_t out_dims[4] = {1, 1, 1, 1};
+        static uint32_t dummy_dims[4] = {1, 1, 1, 8};
+        in_dims[0] = 1; in_dims[1] = kInH; in_dims[2] = kInW; in_dims[3] = kInC;
+        out_dims[0] = 1; out_dims[1] = kOutH; out_dims[2] = kOutW; out_dims[3] = kOutC;
+        // Encodings from the converter's model (input_i8 and the two outputs share the SFIXED_POINT_8 scale/offset
+        // convention; the values are the model's own quantization parameters).
+        input_tensor = make_tensor("input_i8", in_dims, 4, QNN_DATATYPE_SFIXED_POINT_8, QNN_TENSOR_TYPE_APP_WRITE,
+                                   2.007874012f);
+        main_out = make_tensor("cast_332", out_dims, 4, QNN_DATATYPE_SFIXED_POINT_8, QNN_TENSOR_TYPE_APP_READ,
+                               0.314979911f);
+        dummy_out = make_tensor("dummy_out", dummy_dims, 4, QNN_DATATYPE_SFIXED_POINT_8, QNN_TENSOR_TYPE_APP_READ,
+                                0.314979911f);
+        dummy_buffer.assign(4096, 0);
+        std::printf("context binary: %s (%ld bytes), graph %s, in %ux%ux%u -> out %ux%ux%u\n", g_context_file, size,
+                    g_arm.graph, kInW, kInH, kInC, kOutW, kOutH, kOutC);
+        return warm_up();
+    }
+
+    // A first execute with plain host buffers completes the graph preparation; without it the process faults in the
+    // prepare library while it waits for a client. The same execute discovers the context binary's tensor ids (QNN
+    // matches by id, not name), so it is retried until the graph accepts the tensors.
+    bool warm_up() {
+        warm_in.assign(static_cast<size_t>(kInW) * kInH * kInC, 0);
+        warm_out.assign(static_cast<size_t>(kOutW) * kOutH * kOutC, 0);
+        uint64_t warm = 1;
+        for (int attempt = 0; attempt < 4 && warm != 0; ++attempt) {
+            if (attempt > 0) {
+                input_tensor.v2.id = g_tensor_ids.input;
+                main_out.v2.id = g_tensor_ids.main_out;
+                if (g_tensor_ids.dummy) dummy_out.v2.id = g_tensor_ids.dummy;
+                std::printf("adopting tensor ids: input=%u main=%u dummy=%u\n", g_tensor_ids.input,
+                            g_tensor_ids.main_out, g_tensor_ids.dummy);
+            }
+            Qnn_Tensor_t in = input_tensor;
+            in.v1.memType = QNN_TENSORMEMTYPE_RAW;
+            in.v1.clientBuf.data = warm_in.data();
+            in.v1.clientBuf.dataSize = static_cast<uint32_t>(warm_in.size());
+            Qnn_Tensor_t out = main_out;
+            out.v1.memType = QNN_TENSORMEMTYPE_RAW;
+            out.v1.clientBuf.data = warm_out.data();
+            out.v1.clientBuf.dataSize = static_cast<uint32_t>(warm_out.size());
+            Qnn_Tensor_t dm = dummy_out;
+            dm.v1.memType = QNN_TENSORMEMTYPE_RAW;
+            dm.v1.clientBuf.data = dummy_buffer.data();
+            dm.v1.clientBuf.dataSize = static_cast<uint32_t>(dummy_buffer.size());
+            Qnn_Tensor_t outs[2] = {out, dm};
+            warm = api.graphExecute(graph, &in, 1, outs, 2, nullptr, nullptr);
+        }
+        std::printf("warm-up rc=0x%llx (ids input=%u main=%u dummy=%u)\n", static_cast<unsigned long long>(warm),
+                    input_tensor.v2.id, main_out.v2.id, dummy_out.v2.id);
+        return warm == 0;
+    }
+
     bool init() {
         kInW = g_arm.in_w; kInH = g_arm.in_h; kInC = g_arm.in_c;
         kOutW = g_arm.out_w; kOutH = g_arm.out_h; kOutC = g_arm.out_c;
-        void* htp = ::dlopen("libQairtHtp.so", RTLD_NOW | RTLD_LOCAL);
-        if (!htp) htp = ::dlopen("libQnnHtp.so", RTLD_NOW | RTLD_LOCAL);
+        // The classic backend exports QnnInterface_getProviders; libQairtHtp.so is the newer interface that does not.
+        void* htp = ::dlopen("libQnnHtp.so", RTLD_NOW | RTLD_LOCAL);
+        if (!htp) htp = ::dlopen("libQairtHtp.so", RTLD_NOW | RTLD_LOCAL);
         if (!htp) {
             std::printf("dlopen HTP backend failed\n");
             return false;
@@ -212,7 +359,9 @@ struct Npu {
         if (!get_providers || get_providers(&providers, &count) != 0 || count == 0) return false;
         api = static_cast<const QnnInterface_t*>(providers[0])->QNN_INTERFACE_VER_NAME;
 
-        if (api.backendCreate(nullptr, nullptr, &backend) != 0 || !backend) return false;
+        Qnn_LogHandle_t log_handle = nullptr;
+        if (api.logCreate(&qnn_log_callback, QNN_LOG_LEVEL_INFO, &log_handle) != 0) log_handle = nullptr;
+        if (api.backendCreate(log_handle, nullptr, &backend) != 0 || !backend) return false;
         QnnHtpDevice_CustomConfig_t htp_cfg = {};
         htp_cfg.option = QNN_HTP_DEVICE_CONFIG_OPTION_ARCH;
         htp_cfg.arch.deviceId = 0;
@@ -222,34 +371,49 @@ struct Npu {
         dev_cfg.customConfig = &htp_cfg;
         const QnnDevice_Config_t* dev_cfgs[] = {&dev_cfg, nullptr};
         if (api.deviceCreate(nullptr, dev_cfgs, &device) != 0 || !device) return false;
-        if (api.contextCreate(backend, device, nullptr, &context) != 0 || !context) return false;
+        // The context-binary path creates its own context below; the compose path needs one here.
+        if (!g_context_file && (api.contextCreate(backend, device, nullptr, &context) != 0 || !context)) return false;
 
-        // Burst-equivalent power vote: without it DCVS ramps between executes and the frame budget is noise.
+        // The power vote the reference daemon uses (probes/npu_probe: the FSR4 project's qnn_service.c): DCVS V3 with
+        // the power-config id as contextId, sleep disabled, an explicit voltage corner (0x50 SVS_PLUS is their
+        // production pick, 0x60 NOM is fastest) and the RPC latency knobs. Without a successful vote the DSP stays in
+        // a low corner and inference is 2x slower.
         QnnDevice_Infrastructure_t infra = nullptr;
         if (api.deviceGetInfrastructure(&infra) == 0 && infra &&
             infra->infraType == QNN_HTP_DEVICE_INFRASTRUCTURE_TYPE_PERF) {
             uint32_t power_id = 0;
             if (infra->perfInfra.createPowerConfigId(0, 0, &power_id) == 0) {
                 QnnHtpPerfInfrastructure_DcvsV3_t dcvs = {};
-                dcvs.powerMode = QNN_HTP_PERF_INFRASTRUCTURE_POWERMODE_PERFORMANCE_MODE;
+                dcvs.contextId = power_id;
+                dcvs.setDcvsEnable = 1;
+                dcvs.dcvsEnable = 0;
+                dcvs.setSleepDisable = 1;
+                dcvs.sleepDisable = 1;
                 dcvs.setSleepLatency = 1;
-                dcvs.sleepLatency = 100;
+                dcvs.sleepLatency = 40;
                 dcvs.setBusParams = 1;
                 dcvs.busVoltageCornerMin = dcvs.busVoltageCornerTarget = dcvs.busVoltageCornerMax =
-                    DCVS_VOLTAGE_VCORNER_MAX_VOLTAGE_CORNER;
+                    static_cast<QnnHtpPerfInfrastructure_VoltageCorner_t>(g_corner);
                 dcvs.setCoreParams = 1;
                 dcvs.coreVoltageCornerMin = dcvs.coreVoltageCornerTarget = dcvs.coreVoltageCornerMax =
-                    DCVS_VOLTAGE_VCORNER_MAX_VOLTAGE_CORNER;
+                    static_cast<QnnHtpPerfInfrastructure_VoltageCorner_t>(g_corner);
                 QnnHtpPerfInfrastructure_PowerConfig_t cfg = {};
                 cfg.option = QNN_HTP_PERF_INFRASTRUCTURE_POWER_CONFIGOPTION_DCVS_V3;
                 cfg.dcvsV3Config = dcvs;
-                QnnHtpPerfInfrastructure_PowerConfig_t rpc = {};
-                rpc.option = QNN_HTP_PERF_INFRASTRUCTURE_POWER_CONFIGOPTION_RPC_POLLING_TIME;
-                rpc.rpcPollingTimeConfig = 9999;
-                const QnnHtpPerfInfrastructure_PowerConfig_t* cfgs[] = {&cfg, &rpc, nullptr};
-                infra->perfInfra.setPowerConfig(power_id, cfgs);
+                QnnHtpPerfInfrastructure_PowerConfig_t rl = {};
+                rl.option = QNN_HTP_PERF_INFRASTRUCTURE_POWER_CONFIGOPTION_RPC_CONTROL_LATENCY;
+                rl.rpcControlLatencyConfig = 100;
+                QnnHtpPerfInfrastructure_PowerConfig_t rp = {};
+                rp.option = QNN_HTP_PERF_INFRASTRUCTURE_POWER_CONFIGOPTION_RPC_POLLING_TIME;
+                rp.rpcPollingTimeConfig = 9999;
+                const QnnHtpPerfInfrastructure_PowerConfig_t* cfgs[] = {&cfg, &rl, &rp, nullptr};
+                const uint64_t rc = infra->perfInfra.setPowerConfig(power_id, cfgs);
+                std::printf("HTP vote corner=0x%x rc=0x%llx (power id %u)\n", g_corner,
+                            static_cast<unsigned long long>(rc), power_id);
             }
         }
+
+        if (g_context_file) return init_from_context_binary();
 
         void* model = ::dlopen(g_arm.model, RTLD_NOW | RTLD_LOCAL);
         if (!model) {
@@ -268,19 +432,38 @@ struct Npu {
         }
         graph = graphs[0]->graph;
         if (api.graphFinalize(graph, nullptr, nullptr) != 0) return false;
-        if (graphs[0]->numInputTensors != 1 || graphs[0]->numOutputTensors != 2) {
-            std::printf("unexpected IO: %u inputs, %u outputs\n", graphs[0]->numInputTensors,
-                        graphs[0]->numOutputTensors);
+        // The composed graph reports the tensors the converter marked readable (this model carries a few extras), so
+        // pick the two the pipeline needs by name instead of by position.
+        if (graphs[0]->numInputTensors != 1) {
+            std::printf("unexpected IO: %u inputs\n", graphs[0]->numInputTensors);
             return false;
         }
         input_tensor = graphs[0]->inputTensors[0];
-        // The main output is the big one; the dummy slice is [1,1,1,*] on a host buffer.
-        main_out = graphs[0]->outputTensors[0];
-        dummy_out = graphs[0]->outputTensors[1];
-        if (main_out.v2.dimensions && main_out.v2.dimensions[1] < main_out.v2.dimensions[2] &&
-            main_out.v2.dimensions[2] == 1) {
-            std::swap(main_out, dummy_out);
+        std::printf("composed graph: %u outputs\n", graphs[0]->numOutputTensors);
+        for (uint32_t i = 0; i < graphs[0]->numOutputTensors && i < 140; ++i) {
+            const Qnn_Tensor_t& t = graphs[0]->outputTensors[i];
+            std::printf("  [%u] %s dims=%u\n", i, t.v2.name ? t.v2.name : "?", t.v2.rank);
         }
+        bool found_main = false, found_dummy = false;
+        for (uint32_t i = 0; i < graphs[0]->numOutputTensors; ++i) {
+            const char* name = graphs[0]->outputTensors[i].v2.name;
+            if (name && std::strcmp(name, "cast_332") == 0) {
+                main_out = graphs[0]->outputTensors[i];
+                found_main = true;
+            } else if (name && std::strcmp(name, "dummy_out") == 0) {
+                dummy_out = graphs[0]->outputTensors[i];
+                found_dummy = true;
+            }
+        }
+        if (!found_main || !found_dummy) {
+            std::printf("outputs not found among %u tensors; first names:\n", graphs[0]->numOutputTensors);
+            for (uint32_t i = 0; i < graphs[0]->numOutputTensors && i < 8; ++i) {
+                std::printf("  [%u] %s\n", i, graphs[0]->outputTensors[i].v2.name ? graphs[0]->outputTensors[i].v2.name : "?");
+            }
+            return false;
+        }
+        std::printf("tensor types: input %d (APP_WRITE=%d), main %d, dummy %d (APP_READ=%d)\n", input_tensor.v2.type,
+                    QNN_TENSOR_TYPE_APP_WRITE, main_out.v2.type, dummy_out.v2.type, QNN_TENSOR_TYPE_APP_READ);
         dummy_buffer.assign(4096, 0);
         std::printf("model: input %s, main out %s, dummy out %s\n",
                     input_tensor.v2.name ? input_tensor.v2.name : "?",
@@ -303,7 +486,29 @@ struct Npu {
         dm.v1.clientBuf.data = dummy_buffer.data();
         dm.v1.clientBuf.dataSize = static_cast<uint32_t>(dummy_buffer.size());
         Qnn_Tensor_t outs[2] = {out, dm};
-        const uint64_t warm = api.graphExecute(graph, &in, 1, outs, 2, nullptr, nullptr);
+        uint64_t warm = api.graphExecute(graph, &in, 1, outs, 2, nullptr, nullptr);
+        if (warm != 0 && g_tensor_ids.complete()) {
+            // Adopt the ids the graph reported and retry: the tensors are matched by id.
+            input_tensor.v2.id = g_tensor_ids.input;
+            main_out.v2.id = g_tensor_ids.main_out;
+            dummy_out.v2.id = g_tensor_ids.dummy;
+            std::printf("adopting tensor ids: input=%u main=%u dummy=%u\n", g_tensor_ids.input, g_tensor_ids.main_out,
+                        g_tensor_ids.dummy);
+            in = input_tensor;
+            in.v1.memType = QNN_TENSORMEMTYPE_RAW;
+            in.v1.clientBuf.data = warm_in.data();
+            in.v1.clientBuf.dataSize = static_cast<uint32_t>(warm_in.size());
+            out = main_out;
+            out.v1.memType = QNN_TENSORMEMTYPE_RAW;
+            out.v1.clientBuf.data = warm_out.data();
+            out.v1.clientBuf.dataSize = static_cast<uint32_t>(warm_out.size());
+            dm = dummy_out;
+            dm.v1.memType = QNN_TENSORMEMTYPE_RAW;
+            dm.v1.clientBuf.data = dummy_buffer.data();
+            dm.v1.clientBuf.dataSize = static_cast<uint32_t>(dummy_buffer.size());
+            Qnn_Tensor_t retry_outs[2] = {out, dm};
+            warm = api.graphExecute(graph, &in, 1, retry_outs, 2, nullptr, nullptr);
+        }
         std::printf("warm-up rc=0x%llx\n", static_cast<unsigned long long>(warm));
         return warm == 0;
     }
@@ -416,7 +621,12 @@ int client(int frames) {
     }
     AHardwareBuffer* in_buf = nullptr;
     AHardwareBuffer* out_buf = nullptr;
-    if (!alloc_ahb(kInW, kInH, &in_buf) || !alloc_ahb(kOutW, kOutH, &out_buf)) return 3;
+    // The AHB is raw memory for an int8 tensor: RGBA8 geometry is chosen so width*height*4 equals the tensor bytes
+    // (in: lr_w*lr_h*16, out: out_w*out_h*8). The tensor shape is only what QNN is told at registration.
+    if (!alloc_ahb(kInW, kInH * 4, &in_buf) || !alloc_ahb(kOutW, kOutH * 2, &out_buf)) {
+        std::printf("AHardwareBuffer allocation failed\n");
+        return 3;
+    }
     const int in_fd = fd_of(in_buf);
     const int out_fd = fd_of(out_buf);
     if (in_fd < 0 || out_fd < 0) return 4;
@@ -461,17 +671,70 @@ int main(int argc, char** argv) {
     _exit(rc);
 }
 
+int bench(int frames) {
+    Npu npu;
+    if (!npu.init()) return 1;
+    std::vector<uint8_t> in(static_cast<size_t>(kInW) * kInH * kInC, 0);
+    std::vector<uint8_t> out(static_cast<size_t>(kOutW) * kOutH * kOutC, 0);
+    std::vector<uint8_t> dummy(4096, 0);
+    Qnn_Tensor_t tin = npu.input_tensor;
+    tin.v1.memType = QNN_TENSORMEMTYPE_RAW;
+    tin.v1.clientBuf.data = in.data();
+    tin.v1.clientBuf.dataSize = static_cast<uint32_t>(in.size());
+    Qnn_Tensor_t tout = npu.main_out;
+    tout.v1.memType = QNN_TENSORMEMTYPE_RAW;
+    tout.v1.clientBuf.data = out.data();
+    tout.v1.clientBuf.dataSize = static_cast<uint32_t>(out.size());
+    Qnn_Tensor_t tdm = npu.dummy_out;
+    tdm.v1.memType = QNN_TENSORMEMTYPE_RAW;
+    tdm.v1.clientBuf.data = dummy.data();
+    tdm.v1.clientBuf.dataSize = static_cast<uint32_t>(dummy.size());
+    Qnn_Tensor_t outs[2] = {tout, tdm};
+    double total = 0, worst = 0;
+    int ok = 0;
+    for (int i = 0; i < frames; ++i) {
+        const double t0 = now_us();
+        const uint64_t rc = npu.api.graphExecute(npu.graph, &tin, 1, outs, 2, nullptr, nullptr);
+        const double dt = now_us() - t0;
+        if (rc != 0) {
+            std::printf("execute failed rc=0x%llx\n", static_cast<unsigned long long>(rc));
+            break;
+        }
+        ++ok;
+        total += dt;
+        if (dt > worst) worst = dt;
+    }
+    std::printf("npu-only: %d/%d frames, avg %.0f us, worst %.0f us\n", ok, frames, ok ? total / ok : 0.0, worst);
+    return ok == frames ? 0 : 2;
+}
+
 int run(int argc, char** argv) {
     for (int i = 1; i + 1 < argc; ++i) {
+        if (std::strcmp(argv[i], "--corner") == 0) {
+            g_corner = static_cast<uint32_t>(std::strtoul(argv[i + 1], nullptr, 0));
+        }
+        if (std::strcmp(argv[i], "--context") == 0) {
+            g_context_file = argv[i + 1];
+        }
         if (std::strcmp(argv[i], "--arm") == 0) {
             g_arm = std::strcmp(argv[i + 1], "720") == 0 ? kArms[1] : kArms[0];
         }
     }
+    kInW = g_arm.in_w;
+    kInH = g_arm.in_h;
+    kInC = g_arm.in_c;
+    kOutW = g_arm.out_w;
+    kOutH = g_arm.out_h;
+    kOutC = g_arm.out_c;
     if (argc >= 2 && std::strcmp(argv[1], "--client") == 0) {
         const int frames = argc >= 3 ? std::atoi(argv[2]) : 100;
         return client(frames);
     }
+    if (argc >= 2 && std::strcmp(argv[1], "--bench") == 0) {
+        return bench(argc >= 3 ? std::atoi(argv[2]) : 50);
+    }
     if (argc >= 2 && std::strcmp(argv[1], "--serve") == 0) return serve(0);
-    std::printf("usage: %s --serve|--client [frames] [--arm 720|1080]\n", argv[0]);
+    std::printf("usage: %s --serve|--client [frames]|--bench [frames] [--arm 720|1080] [--context fsr4_ctx.bin]\n",
+                argv[0]);
     return 64;
 }

@@ -406,3 +406,39 @@ feature shader reads SSBOs, so a small conversion compute pass (or sampling vari
 Not started: the seam wiring and the adapter pass. The self-test call is in place, so the evening run answers the
 questions the design depends on (AHB import on Turnip, bridge fds from the app domain, model latency with registered
 buffers) before any of this is written.
+
+## Milestone 2 DONE: the model runs on the HTP at 4.7 ms (720p arm) / 10.5 ms (1080p arm)
+
+Measured on the phone (POCO F8 Ultra, SM8850, HTP v81), 100-frame bridge runs, zero-copy AHB dmabufs:
+
+| arm | inference only | bridge round trip |
+|---|---|---|
+| 720p (360x640 int8 -> 720x1280 int8) | 4.9 ms | **4.7 ms avg**, worst 7.1 ms |
+| 1080p (540x960 int8 -> 1080x1920 int8) | 11.1 ms | **10.5 ms avg**, worst 12.3 ms |
+
+At 60 fps the 720p arm takes 28% of the frame budget, at 30 fps 14%; the 1080p arm 63% / 32%. The bridge itself adds
+essentially nothing, so the NPU is no longer the bottleneck.
+
+The three things that got us there, in order of impact:
+
+1. **The HTP power vote.** `QnnHtpPerfInfrastructure` DCVS V3 with `contextId = powerConfigId`, `dcvsEnable = 0`,
+   `setSleepDisable = 1`, `sleepLatency = 40`, the voltage corner in min/target/max (0x50 SVS_PLUS or 0x60 NOM), plus
+   RPC control latency 100 and polling 9999. This is the vote the reference project's `qnn_service.c` uses; our earlier
+   attempts (contextId 0, dcvsEnable 1, MAX corner, no sleepDisable) were rejected with
+   QNN_DSP_PERF_INFRASTRUCTURE_ERROR_INVALID_INPUT and left the DSP in a low corner: **13.0 ms -> 4.9 ms** on the 720p
+   arm. Corner 0x50 gives 5.8 ms, 0x60 4.9 ms (the reference measured 10.4 / 8.6 ms on v73, so v81 is ~2x faster).
+2. **A context binary with a graph config.** The composed model library reports all 133 intermediate tensors as graph
+   outputs (a wrapper-API artifact) - unusable for a per-frame bridge and 81 ms to execute. `qnn-context-binary-generator`
+   with `{"graphs":[{"graph_names":["fsr4_model"],"vtcm_mb":8,"O":3}]}` produces a binary whose graph carries exactly
+   the two outputs; the O3 optimisation level and VTCM reservation cut 81 ms to 34 ms on the 1080p arm.
+   Note: the `devices`/`context` sections of the HTP extensions config make this backend version fail graph finalize;
+   the `graphs` section alone works.
+3. **The classic QAIRT 2.53 runtime set.** The Community Edition 2.53.40 ships no DSP skel (`libQnnHtpV81Skel.so`) and
+   its classic backend fails device creation; the 2.53.0 staging from the earlier probes has the full set and works.
+
+The context binary's tensors are matched by **id**, not name (input_i8 = 1, cast_332 = 343, dummy_out = 345 for the
+1080p arm). The daemon discovers them from the backend's own "Expected Tensor ID" diagnostics and retries, so a
+regenerated binary needs no hardcoded ids.
+
+Next: the port-side integration (the self-test in `runtime/graphics/metal/fsr4_pipeline.cpp` is ready behind the
+`cyport_fsr4_selftest` marker) and the MetalFX seam wiring.
