@@ -256,3 +256,41 @@ With the full SDK the reference chain applies directly:
 Tried and ruled out tonight: encodings via `--quantization_overrides` (hand-built from the QDQ nodes, keyed by every
 edge spelling - the converter still leaves every op in float); DLC record editing through the pybind container
 (`open_container` exposes only raw records, not tensor encodings); a public QAIRT zip (not the full SDK).
+
+## Milestone 2 progress (2026-12-11, morning): the FSR4 A8 DLC is built
+
+The user's link to the QAIRT Community Edition zip (no account needed) closed the blocker: the full SDK 2.53.40
+ships `qairt-quantizer`, `qairt-dlc-info` and `qairt-dlc-prepare`, which our partial 2.53 staging lacked. It lives
+at `work/qairt-full/2.53.40.261203` (gitignored), and the host tooling needs the same libpython/libc++/libc++abi/
+libunwind shims as before (now kept in `work/qairt-libs`, out of /tmp this time).
+
+The chain that now works end to end on the Linux host:
+
+1. `build_weights.py` (reference extractor, mirror of the MIT FSR4 snapshot) -> npz + graph_spec, all gates pass.
+2. `build_onnx.py --fp16` -> `fsr4_f16.onnx` (float16 graph; the QDQ variant trips a numpy-array bug in the
+   converter's pybind IR in this SDK build too).
+3. `add_dummy_output.py` -> `fsr4_f16_dum.onnx` (the second tiny output the HTP graph planner needs; singles-output
+   DLCs of this network misplan).
+4. `qairt-converter -i fsr4_f16_dum.onnx --output_path fsr4_f16.dlc --source_model_input_layout input_i8 NCHW
+   --desired_input_layout input_i8 NHWC --source_model_output_layout cast_332 NCHW --desired_model_output... NHWC`
+   -> **fsr4_f16.dlc**, 608,488 bytes, 15.97 GMACs, 113,600 params.
+5. `make_calib.py` -> 8 synthetic 16x540x960 float32 frames (gradients, hard edges, checkerboard, 0-2 px pan).
+6. `qairt-quantizer --input_dlc fsr4_f16.dlc --output_dlc fsr4_a8.dlc --act_bitwidth 8 --weights_bitwidth 8
+   --bias_bitwidth 32 --act_quantizer_calibration min-max --act_quantizer_schema symmetric
+   --param_quantizer_calibration min-max --param_quantizer_schema symmetric --input_list calib/calib_list.txt`
+   -> **fsr4_a8.dlc**, 247,184 bytes. `qairt-dlc-info` confirms it: graph name `fsr4_f16`, Conv_0 input_i8
+   sFxp_8 [1,540,960,16] NHWC, weights sFxp_8, bias sFxp_32, per-tensor encodings present.
+
+The remaining step is the HTP v81 context binary, which must run on the phone (the Community Edition has no x86_64
+HTP backend, so offline host preparation cannot work):
+
+    tools/npu_context_prepare.sh [serial]
+
+pushes `qairt-dlc-prepare` + the aarch64 HTP libraries + `fsr4_a8.dlc` + `wrapper.json`
+(`{"graphs":[{"graph_names":["fsr4_f16"],"O":3,"vtcm_mb":8}]}`) and runs
+
+    qairt-dlc-prepare --input_dlc fsr4_a8.dlc --backend libQairtHtp.so --config_file wrapper.json \
+        --binary_file bin_cfnhwc.bin --output_dir v
+
+which produces the context binary the daemon will load. Then `qnn-net-run` measures it on device, and the daemon's
+`contextCreateFromBinary` path takes over.

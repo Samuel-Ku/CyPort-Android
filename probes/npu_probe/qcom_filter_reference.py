@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """Compare CyPort's five bilinear history taps with an offline QCOM-style phase table.
 
-Pure CPU. No Vulkan driver or game files. The error is the worst possible over
-independent source texels in [0, 1], on the *tested subpixel grid*, for a float16
-weight table and nearest phase-center selection. It is not screen-space PSNR,
-a driver's internal precision, or a performance measurement.
+Pure CPU. No Vulkan driver or game files. The pre-clamp bound is exact over
+independent source texels in [0, 1] at each *tested subpixel position*, for a
+float16 weight table and nearest phase-center selection. Also report a concrete
+post-clamp counterexample. This is not screen-space PSNR, a driver's internal
+precision, or a performance measurement.
 """
 
 import argparse
@@ -55,6 +56,7 @@ def phase_table(phases):
 def phase_error(phases, samples):
     table = phase_table(phases)
     worst = (0., 0., 0., 0., 0.)
+    pre_clamp_bound = 0.
     for j in range(samples + 1):
         fy = j / samples
         qj = min(phases - 1, int(fy * phases))
@@ -66,10 +68,11 @@ def phase_error(phases, samples):
             for sign in (1, -1):
                 # Pick texels independently to attain the linear error for this sign, then apply the same clamp as GLSL.
                 values = [float(sign * d > 0) for d in delta]
+                pre_clamp_bound = max(pre_clamp_bound, sum(sign * d for d in delta if sign * d > 0))
                 a = max(0., sum(x * v for x, v in zip(approx, values)))
                 e = reference(values, fx, fy)
                 worst = max(worst, (abs(a - e), fx, fy, e, a))
-    return worst
+    return pre_clamp_bound, worst
 
 
 def check_exact():
@@ -99,10 +102,12 @@ def main():
     if not 16 <= args.samples <= 512:
         p.error('--samples must be 16..512')
     check_exact()
-    print('center phases | FP16 table bytes | largest witness error [0,1] | phase x,y | exact, table')
+    print('center phases | table bytes | linear bound | witness error | phase x,y | exact, table')
     for phases in (8, 16, 32):
-        error, x, y, e, a = phase_error(phases, args.samples)
-        print(f'{phases:2d}x{phases:<2d} | {phases**2 * 16 * 2:6d} | {error:.8f} | {x:.6f},{y:.6f} | {e:.8f},{a:.8f}')
+        bound, (error, x, y, e, a) = phase_error(phases, args.samples)
+        assert error <= bound + 1e-12
+        print(f'{phases:2d}x{phases:<2d} | {phases**2 * 16 * 2:6d} | {bound:.8f} | {error:.8f} | '
+              f'{x:.6f},{y:.6f} | {e:.8f},{a:.8f}')
 
 
 if __name__ == '__main__':
