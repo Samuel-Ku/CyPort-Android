@@ -1,0 +1,129 @@
+// FSR4 post pass, Vulkan port of the reference implementation's post_real.comp (MIT pipeline, AMD's algorithm).
+//
+// One invocation per output pixel. Reads the HTP model's int8 output (8 channels, two packed words per pixel),
+// decodes the 4 scalar parameters and the 4-channel recurrent state, blends the Gaussian-upsampled current frame with
+// the reprojected history, and writes: the next history (mu-law), the final colour (linear), an RGBA8 mirror, and the
+// new recurrent state.
+//
+// Layouts match the daemon's model IO: output is int8 NHWC [1,1080,1920,8], so channel ch of pixel p is byte
+// (ch & 3) of word (p*2 + ch/4), and the values are signed int8 scaled by S_OUT.
+//
+// Bindings follow the port's compute-shader convention (single descriptor set, binding = slot).
+
+#version 450
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(binding = 0) readonly buffer Npu { uint npu[]; };     // the model output, 2 words/texel
+layout(binding = 1) readonly buffer Feats { uint feats[]; }; // feature dist (ch2) for the blend floor
+layout(binding = 2) readonly buffer Repj { uint rpj[]; };     // rectified history, fp16 RGBA (mu-law)
+layout(binding = 3) writeonly buffer OutC { uint outf[]; };   // final colour, fp16 RGBA
+layout(binding = 4) writeonly buffer Hist { uint hist[]; };   // next history, fp16 RGBA (mu-law)
+layout(binding = 5) writeonly buffer Out8 { uint out8w[]; };  // RGBA8 mirror of the final colour
+layout(binding = 6) readonly buffer Mulr { uint mlr[]; };     // mu-law'd LR, fp16 RGBA
+layout(binding = 7, rgba8) writeonly uniform image2D u_recimg;  // recurrent state (8-bit, as the SDK's resource)
+
+layout(push_constant) uniform Push {
+    vec4 params;  // x = exposure, y = jitter.x, z = jitter.y, w = blend floor
+    vec4 dims;    // x = OS_W, y = OS_H, z = LR_W, w = LR_H
+    float rcas;   // > 0.5: RCAS follows, so write mu-law history and skip the linear convert
+    float bftau;  // chroma-distance scale for the floor decay (0 = flat floor)
+    vec2 pad;
+} pc;
+
+const float S_OUT = 0.303211569786;
+
+vec3 removeMuLaw(vec3 rgb) {
+    return max((exp(8.51788 * rgb) - 1.0) / 150.0, vec3(0.0));
+}
+
+int s8ch(uvec2 tid, uint ch) {
+    const uint word = npu[(tid.y * uint(pc.dims.x) + tid.x) * 2u + (ch >> 2u)];
+    const uint b = (word >> ((ch & 3u) * 8u)) & 0xffu;
+    return (b & 0x80u) != 0u ? int(b) - 256 : int(b);
+}
+
+vec3 loadRGB(uint w0, uint w1) {
+    return vec3(unpackHalf2x16(w0), unpackHalf2x16(w1).x);
+}
+
+vec3 loadRepj(uvec2 p) {
+    const uint base = (p.y * uint(pc.dims.x) + p.x) * 2u;
+    return loadRGB(rpj[base], rpj[base + 1u]);
+}
+
+vec3 loadMulr(ivec2 p) {
+    p = clamp(p, ivec2(0), ivec2(int(pc.dims.z) - 1, int(pc.dims.w) - 1));
+    const uint base = (uint(p.y) * uint(pc.dims.z) + uint(p.x)) * 2u;
+    return loadRGB(mlr[base], mlr[base + 1u]);
+}
+
+void main() {
+    const uvec2 tid = gl_GlobalInvocationID.xy;
+    if (tid.x >= uint(pc.dims.x) || tid.y >= uint(pc.dims.y)) return;
+
+    const float exposure = pc.params.x;
+    const vec2 jitter = pc.params.yz;
+
+    const float p0 = float(s8ch(tid, 0u)) * S_OUT;
+    const float p1 = float(s8ch(tid, 1u)) * S_OUT;
+    const float p2 = float(s8ch(tid, 2u)) * S_OUT;
+    const float p3 = float(s8ch(tid, 3u)) * S_OUT;
+    vec4 rv = vec4(float(s8ch(tid, 4u)), float(s8ch(tid, 5u)), float(s8ch(tid, 6u)), float(s8ch(tid, 7u))) * S_OUT;
+
+    vec4 rec = vec4(1.0) / (vec4(1.0) + exp2(-rv * 1.4426950409));
+    // The SDK's recurrent resource is 8-bit; quantize the sigmoid so the model's feedback matches its training.
+    rec = floor(rec * 255.0 + 0.5) / 255.0;
+    imageStore(u_recimg, ivec2(tid), rec);
+
+    const float correlation = (exp2(p0 * 1.4426950409) - exp2(-p0 * 1.4426950409)) /
+                              (exp2(p0 * 1.4426950409) + exp2(-p0 * 1.4426950409));
+    const float sfx = 2.0 / (1.0 + exp2(-p1 * 1.4426950409));
+    const float sfy = 2.0 / (1.0 + exp2(-p2 * 1.4426950409));
+
+    const vec2 lr_f = vec2(-0.25) + vec2(tid) * 0.5 + jitter;
+    const ivec2 lr_i = ivec2(roundEven(lr_f));
+
+    vec3 up = vec3(0.0);
+    float tw = 0.0;
+    for (int dy = 0; dy < 3; ++dy) {
+        const mediump float yd = (float(lr_i.y + dy - 1) - lr_f.y) * 2.0;
+        for (int dx = 0; dx < 3; ++dx) {
+            const mediump float xd = (float(lr_i.x + dx - 1) - lr_f.x) * 2.0;
+            const mediump float gw = exp2((-0.5 / (0.47 * 0.47)) * 1.4426950409 *
+                                          (xd * xd * sfx * sfx + 2.0 * correlation * (xd * yd) * sfx * sfy +
+                                           yd * yd * sfy * sfy));
+            tw += gw;
+            up += loadMulr(lr_i + ivec2(dx - 1, dy - 1)) * gw;
+        }
+    }
+    up /= tw;
+
+    float blend = 1.0 / (1.0 + exp2(-p3 * 1.4426950409));
+    // Blend floor: black-guard on invalid-MV disocclusion, then decay by the chroma distance the net itself uses.
+    const vec3 rp = loadRepj(tid);
+    float bfloor = pc.params.w;
+    if (max(max(rp.r, rp.g), rp.b) <= 0.0) {
+        bfloor = 0.0;
+    } else if (pc.bftau > 0.0) {
+        const float dist = unpackHalf2x16(feats[(tid.y * uint(pc.dims.x) + tid.x) * 4u + 1u]).x;
+        bfloor *= clamp(1.0 - dist / pc.bftau, 0.0, 1.0);
+    }
+    blend = max(blend, bfloor);
+    const vec3 model_color = up * (1.0 - blend) + rp * blend;
+
+    const uint obase = (tid.y * uint(pc.dims.x) + tid.x) * 2u;
+    hist[obase] = packHalf2x16(model_color.xy);
+    hist[obase + 1u] = packHalf2x16(vec2(model_color.z, 1.0));
+
+    if (pc.rcas > 0.5) return;  // RCAS reads the history SSBO directly
+
+    const vec3 fc = clamp(removeMuLaw(model_color) / exposure, vec3(0.0), vec3(64000.0));
+    outf[obase] = packHalf2x16(vec2(fc.x, fc.y));
+    outf[obase + 1u] = packHalf2x16(vec2(fc.z, 1.0));
+
+    vec3 s = fc * 255.0 + vec3(0.5);
+    uvec3 q = uvec3(clamp(floor(s), vec3(0.0), vec3(255.0)));
+    out8w[tid.y * uint(pc.dims.x) + tid.x] =
+        (q.r & 0xffu) | ((q.g & 0xffu) << 8u) | ((q.b & 0xffu) << 16u) | 0xff000000u;
+}
