@@ -442,3 +442,30 @@ regenerated binary needs no hardcoded ids.
 
 Next: the port-side integration (the self-test in `runtime/graphics/metal/fsr4_pipeline.cpp` is ready behind the
 `cyport_fsr4_selftest` marker) and the MetalFX seam wiring.
+
+## The app cannot reach the daemon over a unix socket (SELinux), so the bridge is TCP
+
+The port-side pipeline initialises on the device: the log shows `FSR4: pipeline ready: arm 1080p, 960x540 ->
+1920x1080, NPU buffers in 7.9 MB out 15.8 MB` - the shaders compile, the state buffers exist and the
+AHardwareBuffer-to-VkBuffer import works on Turnip. The first self-test then failed at the bridge:
+
+    FSR4: bridge: connect(@cyport_npu_upscaler) failed errno=13 (Permission denied)
+
+SELinux forbids an app (untrusted_app) a unix socket into the shell domain, and dmesg is restricted so the AVC denial
+is not even visible. That is why the reference implementation ships a TCP transport with copied tensors instead of
+shared dmabufs. The bridge is now:
+
+- `npu_daemon --tcp 47555`: listens on 127.0.0.1, per frame receives a 12-byte header + the int8 input tensor
+  (8.3 MB for the 1080p arm), executes, replies with a header + the int8 output (16.6 MB).
+- The port's `fsr4_pipeline` keeps both tensors in host-visible storage buffers (the feature pass writes the input,
+  the post pass reads the output) and copies them over loopback. The app declares the INTERNET permission.
+- The abstract-socket/SCM_RIGHTS path stays in the daemon for shell-only experiments.
+
+The cost of the copies (readback + loopback + upload) is the next thing to measure on the device; the reference
+project pays the same and still runs 30+ fps. A cheaper future path would be a SELinux-compatible shared buffer, but
+that needs policy changes only a rooted device allows.
+
+State: the phone dropped off the network before the TCP end-to-end test ran. Next session: start
+`npu_daemon --tcp 47555 --corner 0x60 --context /data/local/tmp/fsr4old/ctx_1080/fsr4_ctx.bin.bin`, launch the
+game with the `cyport_fsr4_selftest` marker, and read the FSR4 log lines (the self-test logs the NPU latency and a
+readback summary).

@@ -1,10 +1,9 @@
 #include "fsr4_pipeline.hpp"
 
-#include <android/hardware_buffer.h>
-#include <dlfcn.h>
+#include <arpa/inet.h>
 #include <errno.h>
+#include <netinet/in.h>
 #include <sys/socket.h>
-#include <sys/un.h>
 #include <unistd.h>
 
 #include <chrono>
@@ -32,7 +31,7 @@ const uint32_t kFsr4RcasSpv[] = {
 
 
 constexpr const char* kTag = "FSR4";
-constexpr const char* kSocketName = "cyport_npu_upscaler";  // the daemon's abstract socket
+constexpr uint16_t kBridgePort = 47555;  // the daemon's loopback TCP port (--tcp 47555)
 constexpr uint32_t kMagic = 0x4E505502;
 constexpr uint32_t kMaxFds = 2;
 
@@ -90,14 +89,6 @@ struct Buffer {
     void* mapped = nullptr;
 };
 
-struct AhbBuffer {
-    AHardwareBuffer* ahb = nullptr;
-    int fd = -1;
-    VkBuffer buffer = VK_NULL_HANDLE;
-    VkDeviceMemory memory = VK_NULL_HANDLE;
-    VkDeviceSize size = 0;
-};
-
 struct Pipeline {
     VkShaderModule shader = VK_NULL_HANDLE;
     VkDescriptorSetLayout set_layout = VK_NULL_HANDLE;
@@ -136,9 +127,10 @@ struct State {
     VkDeviceMemory rec_memory = VK_NULL_HANDLE;
     VkImageView rec_view = VK_NULL_HANDLE;
 
-    // The cross-engine tensors.
-    AhbBuffer npu_in;   // int8 NHWC lr_w x lr_h x 16
-    AhbBuffer npu_out;  // int8 NHWC out_w x out_h x 8
+    // The cross-engine tensors: host-visible, written by the feature pass and read by the post pass. The bridge
+    // copies them over loopback TCP to the shell-domain daemon (see the header for why not dmabufs).
+    Buffer npu_in;   // int8 NHWC lr_w x lr_h x 16
+    Buffer npu_out;  // int8 NHWC out_w x out_h x 8
 
     Pipeline feature, post, rcas;
 
@@ -294,68 +286,6 @@ bool make_storage_image(uint32_t w, uint32_t h, VkImage& image, VkDeviceMemory& 
     return vkCreateImageView(g.device, &vi, nullptr, &view) == VK_SUCCESS;
 }
 
-// ---- AHardwareBuffer tensors ------------------------------------------------------------------------------------
-
-using GetNativeHandleFn = const void* (*)(AHardwareBuffer*);
-const void* ahb_native_handle(AHardwareBuffer* ahb) {
-    static GetNativeHandleFn fn = nullptr;
-    if (!fn) {
-        void* lib = ::dlopen("libandroid.so", RTLD_NOW | RTLD_LOCAL);
-        fn = lib ? reinterpret_cast<GetNativeHandleFn>(::dlsym(lib, "AHardwareBuffer_getNativeHandle")) : nullptr;
-    }
-    return fn ? fn(ahb) : nullptr;
-}
-
-// The AHB geometry is chosen so that width*height*4 equals the tensor's byte size; the tensor shape itself is only
-// what QNN is told when it registers the dmabuf.
-bool create_ahb_buffer(uint32_t ahb_w, uint32_t ahb_h, VkDeviceSize tensor_bytes, AhbBuffer& out) {
-    AHardwareBuffer_Desc desc = {};
-    desc.width = ahb_w;
-    desc.height = ahb_h;
-    desc.layers = 1;
-    desc.format = AHARDWAREBUFFER_FORMAT_R8G8B8A8_UNORM;
-    desc.usage = AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE | AHARDWAREBUFFER_USAGE_GPU_FRAMEBUFFER |
-                 AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN | AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN;
-    if (AHardwareBuffer_allocate(&desc, &out.ahb) != 0 || !out.ahb) return false;
-    out.size = tensor_bytes;
-    const void* handle = ahb_native_handle(out.ahb);
-    if (!handle) return false;
-    // struct native_handle: version, numFds, numInts, data[] - the first int is the dmabuf fd.
-    const int* ints = static_cast<const int*>(handle);
-    out.fd = ints[3];
-
-    VkExternalMemoryBufferCreateInfo ext{VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO};
-    ext.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_ANDROID_HARDWARE_BUFFER_BIT_ANDROID;
-    VkBufferCreateInfo ci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
-    ci.pNext = &ext;
-    ci.size = tensor_bytes;
-    ci.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
-    ci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
-    if (vkCreateBuffer(g.device, &ci, nullptr, &out.buffer) != VK_SUCCESS) return false;
-    VkMemoryRequirements req{};
-    vkGetBufferMemoryRequirements(g.device, out.buffer, &req);
-    const uint32_t type = find_memory_type(g.physical, req.memoryTypeBits, 0);
-    if (type == UINT32_MAX) return false;
-    VkImportAndroidHardwareBufferInfoANDROID import{VK_STRUCTURE_TYPE_IMPORT_ANDROID_HARDWARE_BUFFER_INFO_ANDROID};
-    import.buffer = out.ahb;
-    VkMemoryDedicatedAllocateInfo dedicated{VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO};
-    dedicated.pNext = &import;
-    dedicated.buffer = out.buffer;
-    VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
-    ai.pNext = &dedicated;
-    ai.allocationSize = req.size;
-    ai.memoryTypeIndex = type;
-    if (vkAllocateMemory(g.device, &ai, nullptr, &out.memory) != VK_SUCCESS) return false;
-    return vkBindBufferMemory(g.device, out.buffer, out.memory, 0) == VK_SUCCESS;
-}
-
-void destroy_ahb_buffer(AhbBuffer& b) {
-    if (b.buffer != VK_NULL_HANDLE) vkDestroyBuffer(g.device, b.buffer, nullptr);
-    if (b.memory != VK_NULL_HANDLE) vkFreeMemory(g.device, b.memory, nullptr);
-    if (b.ahb) AHardwareBuffer_release(b.ahb);
-    b = AhbBuffer{};
-}
-
 // ---- pipelines --------------------------------------------------------------------------------------------------
 
 bool create_pipeline(const uint32_t* spv, size_t spv_bytes, const std::vector<VkDescriptorType>& types,
@@ -394,17 +324,6 @@ bool create_pipeline(const uint32_t* spv, size_t spv_bytes, const std::vector<Vk
     return vkCreateComputePipelines(g.device, VK_NULL_HANDLE, 1, &cp, nullptr, &out.pipeline) == VK_SUCCESS;
 }
 
-void bind_storage_ahb(VkDescriptorSet set, uint32_t binding, const AhbBuffer& b) {
-    VkDescriptorBufferInfo info{b.buffer, 0, b.size};
-    VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
-    w.dstSet = set;
-    w.dstBinding = binding;
-    w.descriptorCount = 1;
-    w.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-    w.pBufferInfo = &info;
-    vkUpdateDescriptorSets(g.device, 1, &w, 0, nullptr);
-}
-
 void bind_storage(VkDescriptorSet set, uint32_t binding, const Buffer& b) {
     VkDescriptorBufferInfo info{b.buffer, 0, b.size};
     VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
@@ -420,14 +339,18 @@ void bind_storage(VkDescriptorSet set, uint32_t binding, const Buffer& b) {
 
 bool bridge_connect() {
     if (g.sock >= 0) return true;
-    const int s = ::socket(AF_UNIX, SOCK_STREAM, 0);
-    if (s < 0) return false;
-    sockaddr_un addr{};
-    addr.sun_family = AF_UNIX;
-    addr.sun_path[0] = '\0';
-    std::snprintf(addr.sun_path + 1, sizeof(addr.sun_path) - 1, "%s", kSocketName);
-    const socklen_t len = static_cast<socklen_t>(offsetof(sockaddr_un, sun_path) + 1 + std::strlen(kSocketName));
-    if (::connect(s, reinterpret_cast<sockaddr*>(&addr), len) != 0) {
+    const int s = ::socket(AF_INET, SOCK_STREAM, 0);
+    if (s < 0) {
+        CYP_LOGW(kTag, "bridge: socket() failed errno=%d (%s)", errno, std::strerror(errno));
+        return false;
+    }
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(static_cast<uint16_t>(kBridgePort));
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    if (::connect(s, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
+        CYP_LOGW(kTag, "bridge: connect(127.0.0.1:%d) failed errno=%d (%s)", kBridgePort, errno,
+                 std::strerror(errno));
         ::close(s);
         return false;
     }
@@ -435,34 +358,47 @@ bool bridge_connect() {
     return true;
 }
 
-bool bridge_send(int in_fd, int out_fd, uint64_t* latency_us) {
+bool send_all(int fd, const void* data, size_t size) {
+    const auto* p = static_cast<const uint8_t*>(data);
+    size_t sent = 0;
+    while (sent < size) {
+        const ssize_t n = ::send(fd, p + sent, size - sent, MSG_NOSIGNAL);
+        if (n <= 0) return false;
+        sent += static_cast<size_t>(n);
+    }
+    return true;
+}
+
+bool recv_all(int fd, void* data, size_t size) {
+    auto* p = static_cast<uint8_t*>(data);
+    size_t got = 0;
+    while (got < size) {
+        const ssize_t n = ::recv(fd, p + got, size - got, 0);
+        if (n <= 0) return false;
+        got += static_cast<size_t>(n);
+    }
+    return true;
+}
+
+// One frame: header, the input tensor, the daemon's reply, the output tensor. The buffers are host-visible, so the
+// copies are memcpy over loopback (the port measures the cost; the reference implementation pays the same).
+bool bridge_send(const void* input, void* output, uint64_t* latency_us) {
     if (!bridge_connect()) return false;
     Request req{kMagic, ++g.frame_id, g.dims.lr_w, g.dims.lr_h};
-    iovec iov{&req, sizeof(req)};
-    char cmsg[CMSG_SPACE(sizeof(int) * kMaxFds)] = {};
-    msghdr msg{};
-    msg.msg_iov = &iov;
-    msg.msg_iovlen = 1;
-    msg.msg_control = cmsg;
-    msg.msg_controllen = CMSG_SPACE(sizeof(int) * kMaxFds);
-    cmsghdr* c = CMSG_FIRSTHDR(&msg);
-    c->cmsg_level = SOL_SOCKET;
-    c->cmsg_type = SCM_RIGHTS;
-    c->cmsg_len = CMSG_LEN(sizeof(int) * kMaxFds);
-    const int fds[kMaxFds] = {in_fd, out_fd};
-    std::memcpy(CMSG_DATA(c), fds, sizeof(fds));
-    if (::sendmsg(g.sock, &msg, 0) != static_cast<ssize_t>(sizeof(req))) {
+    if (!send_all(g.sock, &req, sizeof(req)) || !send_all(g.sock, input, g.npu_in.size)) {
+        CYP_LOGW(kTag, "bridge: send failed errno=%d (%s)", errno, std::strerror(errno));
         ::close(g.sock);
         g.sock = -1;
         return false;
     }
     Reply reply{};
-    iovec riov{&reply, sizeof(reply)};
-    msghdr rmsg{};
-    rmsg.msg_iov = &riov;
-    rmsg.msg_iovlen = 1;
-    if (::recvmsg(g.sock, &rmsg, 0) != static_cast<ssize_t>(sizeof(reply)) || reply.magic != kMagic ||
-        reply.status != 0) {
+    if (!recv_all(g.sock, &reply, sizeof(reply)) || reply.magic != kMagic || reply.status != 0) {
+        CYP_LOGW(kTag, "bridge: reply invalid (status %d)", reply.status);
+        ::close(g.sock);
+        g.sock = -1;
+        return false;
+    }
+    if (!recv_all(g.sock, output, g.npu_out.size)) {
         ::close(g.sock);
         g.sock = -1;
         return false;
@@ -559,10 +495,9 @@ bool init(const Init& cfg) {
         return false;
     }
 
-    // AHB geometry: bytes(w*h*4) == tensor bytes. Input is int8 NHWC lr_w x lr_h x 16, output out_w x out_h x 8.
-    if (!create_ahb_buffer(lr_w, lr_h * 4, static_cast<VkDeviceSize>(lr_w) * lr_h * 16, g.npu_in) ||
-        !create_ahb_buffer(out_w, out_h * 2, static_cast<VkDeviceSize>(out_w) * out_h * 8, g.npu_out)) {
-        CYP_LOGW(kTag, "AHardwareBuffer import failed (external memory or the AHB itself)");
+    if (!make_buffer(static_cast<VkDeviceSize>(lr_w) * lr_h * 16, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, g.npu_in) ||
+        !make_buffer(static_cast<VkDeviceSize>(out_w) * out_h * 8, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, g.npu_out)) {
+        CYP_LOGW(kTag, "NPU tensor buffers could not be allocated");
         return false;
     }
 
@@ -629,7 +564,7 @@ bool init(const Init& cfg) {
     if (vkCreateSampler(g.device, &sci, nullptr, &g.sampler) != VK_SUCCESS) return false;
 
     // Feature: outq, weights, rpj, hist, mvec, rawlr, disto, rec sampler.
-    bind_storage_ahb(g.feature.set, 0, g.npu_in);
+    bind_storage(g.feature.set, 0, g.npu_in);
     bind_storage(g.feature.set, 1, g.weights);
     bind_storage(g.feature.set, 2, g.rpj);
     bind_storage(g.feature.set, 3, g.hist);
@@ -665,7 +600,7 @@ bool init(const Init& cfg) {
         vkUpdateDescriptorSets(g.device, 1, &w, 0, nullptr);
     }
     // Post: npu output, dist, rpj, outf, hist, out8, mulr, rec storage image.
-    bind_storage_ahb(g.post.set, 0, g.npu_out);
+    bind_storage(g.post.set, 0, g.npu_out);
     bind_storage(g.post.set, 1, g.disto);
     bind_storage(g.post.set, 2, g.rpj);
     bind_storage(g.post.set, 3, g.outf);
@@ -699,8 +634,8 @@ void shutdown() {
     if (!g.is_ready) return;
     if (g.sock >= 0) ::close(g.sock);
     g.sock = -1;
-    destroy_ahb_buffer(g.npu_in);
-    destroy_ahb_buffer(g.npu_out);
+    destroy_buffer(g.npu_in);
+    destroy_buffer(g.npu_out);
     destroy_buffer(g.weights);
     if (g.lr_color_view) vkDestroyImageView(g.device, g.lr_color_view, nullptr);
     if (g.lr_color) vkDestroyImage(g.device, g.lr_color, nullptr);
@@ -767,13 +702,8 @@ bool run_selftest() {
 
     // 2. The NPU.
     uint64_t npu_us = 0;
-    if (!g.st.frames && !bridge_send(g.npu_in.fd, g.npu_out.fd, &npu_us)) {
-        CYP_LOGW(kTag, "selftest: the daemon is not reachable (start npu_daemon --serve first)");
-        vkDestroyCommandPool(g.device, pool, nullptr);
-        return false;
-    }
-    if (g.st.frames && !bridge_send(g.npu_in.fd, g.npu_out.fd, &npu_us)) {
-        CYP_LOGW(kTag, "selftest: bridge send failed");
+    if (!bridge_send(g.npu_in.mapped, g.npu_out.mapped, &npu_us)) {
+        CYP_LOGW(kTag, "selftest: the daemon is not reachable (start npu_daemon --tcp 47555 ...)");
         ++g.st.bridge_failures;
         vkDestroyCommandPool(g.device, pool, nullptr);
         return false;

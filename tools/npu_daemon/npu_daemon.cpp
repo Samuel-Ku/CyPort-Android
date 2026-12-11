@@ -25,6 +25,8 @@
 #include <dlfcn.h>
 #include <errno.h>
 #include <cstddef>
+#include <arpa/inet.h>
+#include <netinet/in.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <unistd.h>
@@ -103,6 +105,28 @@ struct Reply {
     uint64_t latency_us;
     int32_t status;
 };
+
+bool recv_all(int fd, void* data, size_t size) {
+    auto* p = static_cast<uint8_t*>(data);
+    size_t got = 0;
+    while (got < size) {
+        const ssize_t n = ::recv(fd, p + got, size - got, 0);
+        if (n <= 0) return false;
+        got += static_cast<size_t>(n);
+    }
+    return true;
+}
+
+bool send_all(int fd, const void* data, size_t size) {
+    const auto* p = static_cast<const uint8_t*>(data);
+    size_t sent = 0;
+    while (sent < size) {
+        const ssize_t n = ::send(fd, p + sent, size - sent, MSG_NOSIGNAL);
+        if (n <= 0) return false;
+        sent += static_cast<size_t>(n);
+    }
+    return true;
+}
 
 double now_us() {
     using clock = std::chrono::steady_clock;
@@ -607,6 +631,74 @@ int serve(int /*unused*/) {
     }
 }
 
+// TCP bridge: the game process cannot open a unix socket into the shell domain (SELinux EACCES), but a loopback TCP
+// connection is allowed for apps. The tensors are copied instead of shared; the port measures the cost.
+int serve_tcp(int port) {
+    Npu npu;
+    if (!npu.init()) {
+        std::printf("NPU init failed\n");
+        return 1;
+    }
+    const int server = ::socket(AF_INET, SOCK_STREAM, 0);
+    if (server < 0) return 2;
+    const int one = 1;
+    ::setsockopt(server, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(static_cast<uint16_t>(port));
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    if (::bind(server, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
+        std::printf("tcp bind failed: errno=%d (%s)\n", errno, std::strerror(errno));
+        return 3;
+    }
+    if (::listen(server, 1) != 0) return 4;
+    std::printf("serving on 127.0.0.1:%d (FSR4 %ux%u int8 -> %ux%u int8)\n", port, kInW, kInH, kOutW, kOutH);
+    std::vector<uint8_t> in(static_cast<size_t>(kInW) * kInH * kInC);
+    std::vector<uint8_t> out(static_cast<size_t>(kOutW) * kOutH * kOutC);
+    for (;;) {
+        const int client_fd = ::accept(server, nullptr, nullptr);
+        if (client_fd < 0) continue;
+        int frames = 0;
+        double total = 0, worst = 0;
+        for (;;) {
+            Request req{};
+            if (!recv_all(client_fd, &req, sizeof(req))) break;
+            if (req.magic != kMagic) break;
+            if (!recv_all(client_fd, in.data(), in.size())) break;
+            Qnn_Tensor_t tin = npu.input_tensor;
+            tin.v1.memType = QNN_TENSORMEMTYPE_RAW;
+            tin.v1.clientBuf.data = in.data();
+            tin.v1.clientBuf.dataSize = static_cast<uint32_t>(in.size());
+            Qnn_Tensor_t tout = npu.main_out;
+            tout.v1.memType = QNN_TENSORMEMTYPE_RAW;
+            tout.v1.clientBuf.data = out.data();
+            tout.v1.clientBuf.dataSize = static_cast<uint32_t>(out.size());
+            Qnn_Tensor_t tdm = npu.dummy_out;
+            tdm.v1.memType = QNN_TENSORMEMTYPE_RAW;
+            tdm.v1.clientBuf.data = npu.dummy_buffer.data();
+            tdm.v1.clientBuf.dataSize = static_cast<uint32_t>(npu.dummy_buffer.size());
+            Qnn_Tensor_t outs[2] = {tout, tdm};
+            Reply reply{};
+            reply.magic = kMagic;
+            reply.frame_id = req.frame_id;
+            const double t0 = now_us();
+            const uint64_t rc = npu.api.graphExecute(npu.graph, &tin, 1, outs, 2, nullptr, nullptr);
+            const double dt = now_us() - t0;
+            reply.status = rc == 0 ? 0 : 11;
+            reply.latency_us = static_cast<uint64_t>(dt);
+            if (!send_all(client_fd, &reply, sizeof(reply))) break;
+            if (reply.status != 0) break;
+            if (!send_all(client_fd, out.data(), out.size())) break;
+            ++frames;
+            total += dt;
+            if (dt > worst) worst = dt;
+        }
+        if (frames > 0) std::printf("tcp client done: %d frames, npu avg %.0f us, worst %.0f us\n", frames,
+                                    total / frames, worst);
+        ::close(client_fd);
+    }
+}
+
 int client(int frames) {
     const int sock = ::socket(AF_UNIX, SOCK_STREAM, 0);
     if (sock < 0) return 1;
@@ -734,6 +826,9 @@ int run(int argc, char** argv) {
         return bench(argc >= 3 ? std::atoi(argv[2]) : 50);
     }
     if (argc >= 2 && std::strcmp(argv[1], "--serve") == 0) return serve(0);
+    for (int i = 1; i + 1 < argc; ++i) {
+        if (std::strcmp(argv[i], "--tcp") == 0) return serve_tcp(std::atoi(argv[i + 1]));
+    }
     std::printf("usage: %s --serve|--client [frames]|--bench [frames] [--arm 720|1080] [--context fsr4_ctx.bin]\n",
                 argv[0]);
     return 64;
