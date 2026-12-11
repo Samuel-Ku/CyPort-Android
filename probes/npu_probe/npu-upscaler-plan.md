@@ -318,3 +318,25 @@ This model library is the daemon's existing load path (`QnnModel_composeGraphs` 
 `contextCreateFromBinary`/QnnSystem metadata work is required to run it. `tools/npu_fsr4_test.sh` pushes it with
 `qnn-net-run` to the phone and measures inference on the HTP; the context-binary route (tools/npu_context_prepare.sh)
 stays as the faster-loading alternative.
+
+## Evening runbook (phone available again)
+
+1. `tools/npu_fsr4_test.sh --build [serial] 20`
+   - builds the daemon against the FSR4 model (NHWC int8 540x960x16 in, 1080x1920x8 out, dummy second output on a
+     host buffer), pushes model + QNN runtime + qnn-net-run + daemon, generates a synthetic int8 input;
+   - step 1 prints `qnn-net-run` inference latency on the HTP (this is the whole-model number the whitepaper quotes
+     as 8.6 ms on v73; v81 should be faster);
+   - step 2 starts the daemon and runs its client, printing the socket + dmabuf round trip (bridge overhead on top
+     of the inference).
+2. If step 2 passes, the port-side work starts: the Vulkan feature pass (port of `features_fused.comp`, downloaded to
+   `work/fsr4-model/shaders/`) builds the int8 input tensor into an AHB, the daemon consumes it and returns the int8
+   output AHB, and the post pass (port of `post_real.comp` + `rcas.comp`) turns it into the final frame.
+3. Optional faster load: `tools/npu_context_prepare.sh` builds the HTP context binary from the A8 DLC; the daemon
+   would then use `contextCreateFromBinary` instead of compose+finalize.
+
+Model facts to code against (from `work/artifacts/fsr4_model.cpp`):
+  input  `input_i8`  {1,540,960,16}  QNN_DATATYPE_SFIXED_POINT_8  (NHWC)
+  output `cast_332`  {1,1080,1920,8} QNN_DATATYPE_SFIXED_POINT_8  (NHWC)
+  output `dummy_out` {1,1,1,8}       QNN_DATATYPE_SFIXED_POINT_8
+The int8 output matches `post_real.comp`'s `s8ch()`/`S_OUT = 0.303211569786` decode exactly - the post shader already
+expects this packing.

@@ -1,20 +1,24 @@
 // NPU upscale daemon: the shell-domain half of the HTP frame bridge.
 //
 // Why a daemon at all: on this firmware the game's app process cannot open the vendor DSP (SELinux, untrusted_app),
-// but the shell domain can, and the Hexagon executes a 720p learned upscale in ~1.4 ms there (measured). So the
-// upscaler lives in a process started over adb, and the game only exchanges buffers with it.
+// but the shell domain can. The upscaler therefore lives in a process started over adb, and the game only exchanges
+// buffers with it over a Unix socket (abstract namespace: SELinux refuses a filesystem socket in /data/local/tmp).
 //
-// This is milestone 0 of probes/npu_probe/npu-upscaler-plan.md: the socket, the SCM_RIGHTS handoff of AHardwareBuffer
-// dmabuf fds, QNN registration and execution, and a latency report - with the small test graph that is already on the
-// phone. The model worth running (FSR4 W8A8 for HTP v81) comes later and only changes the graph.
+// What it runs now: the FSR4 v07 i8_quality network, recovered from the MIT snapshot of the FidelityFX SDK and
+// quantized to W8A8 (work/artifacts/fsr4_model.cpp -> libfsr4_model.so, see probes/npu_probe/npu-upscaler-plan.md).
+// IO, NHWC and int8 on both sides:
+//   input  input_i8  [1,540,960,16]  int8    (the fused feature+pre0 tensor, built by the GPU feature pass)
+//   output cast_332  [1,1080,1920,8] int8    (the model's color + recurrent channels, decoded by the post pass)
+//   output dummy_out [1,1,1,8]       int8    (present only to keep the HTP graph planner sane)
 //
 // Build (standalone executable, no APK):
-//   $NDK/.../aarch64-linux-android34-clang++ -std=c++17 -O2 -fPIE -pie \
-//       tools/npu_daemon/npu_daemon.cpp -o npu_daemon \
-//       -I work/qairt/include -landroid -llog -ldl -static-libstdc++
-// Run on the phone, from the directory holding the QNN libraries:
-//   adb shell "cd /data/local/tmp/qnn && LD_LIBRARY_PATH=. ADSP_LIBRARY_PATH=. ./npu_daemon --serve &"
-//   adb shell "cd /data/local/tmp/qnn && LD_LIBRARY_PATH=. ADSP_LIBRARY_PATH=. ./npu_daemon --client 200"
+//   $NDK/aarch64-linux-android34-clang++ -std=c++17 -O2 -fPIE -pie tools/npu_daemon/npu_daemon.cpp \
+//       -o npu_daemon -I work/qairt-full/2.53.40.261203/include/QNN -landroid -llog -ldl -static-libstdc++
+// Run on the phone, from the directory holding libfsr4_model.so and the QNN libraries:
+//   adb shell "cd /data/local/tmp/fsr4 && LD_LIBRARY_PATH=$PWD ADSP_LIBRARY_PATH=$PWD ./npu_daemon --serve &"
+//   adb shell "cd /data/local/tmp/fsr4 && LD_LIBRARY_PATH=$PWD ADSP_LIBRARY_PATH=$PWD ./npu_daemon --client 200"
+//
+// The daemon is milestone 0/2 of probes/npu_probe/npu-upscaler-plan.md.
 
 #include <android/hardware_buffer.h>
 #include <android/log.h>
@@ -46,12 +50,12 @@
 
 namespace {
 
-constexpr const char* kSocketName = "cyport_npu_upscaler";  // abstract namespace: no filesystem type to pass
-constexpr uint32_t kWidth = 512;       // test graph input: RGBA8888 512x512
-constexpr uint32_t kHeight = 512;
-constexpr uint32_t kInChannels = 4;
-constexpr uint32_t kOutChannels = 8;   // output bytes == RGBA8888 1024x512
-constexpr uint32_t kMagic = 0x4E505501;
+constexpr const char* kSocketName = "cyport_npu_upscaler";  // abstract namespace (no filesystem type to pass)
+constexpr const char* kModelLib = "libfsr4_model.so";
+constexpr uint32_t kInW = 960, kInH = 540, kInC = 16;    // NHWC int8 feature tensor
+constexpr uint32_t kOutW = 1920, kOutH = 1080, kOutC = 8;  // NHWC int8 model output
+constexpr uint32_t kMaxOutputs = 4;
+constexpr uint32_t kMagic = 0x4E505502;
 constexpr int kMaxFds = 2;
 
 using GetProvidersFn = uint64_t (*)(const void*** providerList, uint32_t* numProviders);
@@ -72,8 +76,6 @@ struct GraphInfo {
 };
 using ComposeFn = int (*)(Qnn_BackendHandle_t, QNN_INTERFACE_VER_TYPE, Qnn_ContextHandle_t, const void*, uint32_t,
                           GraphInfo***, uint32_t*, bool, QnnLog_Callback_t, QnnLog_Level_t);
-
-constexpr const char* kTag = "NPU_DAEMON";
 
 struct Request {
     uint32_t magic;
@@ -123,7 +125,7 @@ bool recv_with_fds(int sock, void* data, size_t len, int* fds, int* nfds) {
     *nfds = 0;
     for (cmsghdr* c = CMSG_FIRSTHDR(&msg); c; c = CMSG_NXTHDR(&msg, c)) {
         if (c->cmsg_level == SOL_SOCKET && c->cmsg_type == SCM_RIGHTS) {
-            const int count = (c->cmsg_len - CMSG_LEN(0)) / sizeof(int);
+            const int count = static_cast<int>((c->cmsg_len - CMSG_LEN(0)) / sizeof(int));
             for (int i = 0; i < count && i < kMaxFds; ++i) {
                 std::memcpy(&fds[i], CMSG_DATA(c) + i * sizeof(int), sizeof(int));
             }
@@ -150,20 +152,20 @@ bool alloc_ahb(uint32_t w, uint32_t h, AHardwareBuffer** out) {
     d.width = w;
     d.height = h;
     d.layers = 1;
-    d.format = AHARDWAREBUFFER_FORMAT_R8G8B8A8_UNORM;
+    d.format = AHARDWAREBUFFER_FORMAT_R8G8B8A8_UNORM;  // raw bytes; the tensor is int8 NHWC
     d.usage = AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE | AHARDWAREBUFFER_USAGE_GPU_FRAMEBUFFER |
               AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN | AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN;
     return AHardwareBuffer_allocate(&d, out) == 0 && *out;
 }
 
 Qnn_MemHandle_t register_ahb(const QNN_INTERFACE_VER_TYPE& api, Qnn_ContextHandle_t context, int fd, uint32_t w,
-                             uint32_t h, uint32_t c) {
+                             uint32_t h, uint32_t c, Qnn_DataType_t dtype) {
     Qnn_MemHandle_t handle = nullptr;
-    uint32_t dims[4] = {1, h, w, c};
+    uint32_t dims[4] = {1, h, w, c};  // NHWC
     Qnn_MemDescriptor_t desc = QNN_MEM_DESCRIPTOR_INIT;
     desc.memShape.numDim = 4;
     desc.memShape.dimSize = dims;
-    desc.dataType = QNN_DATATYPE_UINT_8;
+    desc.dataType = dtype;
     desc.memType = QNN_MEM_TYPE_DMA_BUF;
     desc.dmaBufInfo.fd = fd;
     if (api.memRegister(context, &desc, 1, &handle) != 0) return nullptr;
@@ -171,8 +173,8 @@ Qnn_MemHandle_t register_ahb(const QNN_INTERFACE_VER_TYPE& api, Qnn_ContextHandl
 }
 
 // ---------------------------------------------------------------------------------------------------------------
-// The QNN side, identical in shape to zero_copy_exec_probe.cpp: HTP device at arch V81, model composed from
-// libqnn_mem.so, graph finalized once, then executed per request.
+// The QNN side: HTP device at arch V81, the quantized FSR4 model composed from its library, one graph finalized,
+// then executed per request with the client's dmabufs as memhandles and the tiny dummy output on a host buffer.
 // ---------------------------------------------------------------------------------------------------------------
 struct Npu {
     QNN_INTERFACE_VER_TYPE api{};
@@ -181,12 +183,16 @@ struct Npu {
     Qnn_ContextHandle_t context = nullptr;
     Qnn_GraphHandle_t graph = nullptr;
     Qnn_Tensor_t input_tensor{};
-    Qnn_Tensor_t output_tensor{};
+    Qnn_Tensor_t main_out{};
+    Qnn_Tensor_t dummy_out{};
+    std::vector<uint8_t> dummy_buffer;
+    std::vector<uint8_t> warm_in, warm_out;
 
     bool init() {
-        void* htp = ::dlopen("libQnnHtp.so", RTLD_NOW | RTLD_LOCAL);
+        void* htp = ::dlopen("libQairtHtp.so", RTLD_NOW | RTLD_LOCAL);
+        if (!htp) htp = ::dlopen("libQnnHtp.so", RTLD_NOW | RTLD_LOCAL);
         if (!htp) {
-            std::printf("dlopen libQnnHtp.so failed\n");
+            std::printf("dlopen HTP backend failed\n");
             return false;
         }
         auto get_providers = reinterpret_cast<GetProvidersFn>(::dlsym(htp, "QnnInterface_getProviders"));
@@ -195,7 +201,6 @@ struct Npu {
         if (!get_providers || get_providers(&providers, &count) != 0 || count == 0) return false;
         api = static_cast<const QnnInterface_t*>(providers[0])->QNN_INTERFACE_VER_NAME;
 
-        std::printf("step: backendCreate\n");
         if (api.backendCreate(nullptr, nullptr, &backend) != 0 || !backend) return false;
         QnnHtpDevice_CustomConfig_t htp_cfg = {};
         htp_cfg.option = QNN_HTP_DEVICE_CONFIG_OPTION_ARCH;
@@ -205,9 +210,7 @@ struct Npu {
         dev_cfg.option = QNN_DEVICE_CONFIG_OPTION_CUSTOM;
         dev_cfg.customConfig = &htp_cfg;
         const QnnDevice_Config_t* dev_cfgs[] = {&dev_cfg, nullptr};
-        std::printf("step: deviceCreate\n");
         if (api.deviceCreate(nullptr, dev_cfgs, &device) != 0 || !device) return false;
-        std::printf("step: contextCreate\n");
         if (api.contextCreate(backend, device, nullptr, &context) != 0 || !context) return false;
 
         // Burst-equivalent power vote: without it DCVS ramps between executes and the frame budget is noise.
@@ -237,9 +240,10 @@ struct Npu {
             }
         }
 
-        void* model = ::dlopen("libqnn_mem.so", RTLD_NOW | RTLD_LOCAL);
+        void* model = ::dlopen(kModelLib, RTLD_NOW | RTLD_LOCAL);
         if (!model) {
-            std::printf("dlopen libqnn_mem.so failed (the model library must sit next to the daemon)\n");
+            std::printf("dlopen %s failed (%s) - it must sit next to the daemon\n", kModelLib,
+                        ::dlerror() ? ::dlerror() : "?");
             return false;
         }
         auto compose = reinterpret_cast<ComposeFn>(::dlsym(model, "QnnModel_composeGraphs"));
@@ -252,74 +256,74 @@ struct Npu {
             return false;
         }
         graph = graphs[0]->graph;
-        std::printf("step: composed, finalizing\n");
         if (api.graphFinalize(graph, nullptr, nullptr) != 0) return false;
-        std::printf("step: finalized\n");
-        std::printf("step: graph inputs=%u outputs=%u\n", graphs[0]->numInputTensors, graphs[0]->numOutputTensors);
+        if (graphs[0]->numInputTensors != 1 || graphs[0]->numOutputTensors != 2) {
+            std::printf("unexpected IO: %u inputs, %u outputs\n", graphs[0]->numInputTensors,
+                        graphs[0]->numOutputTensors);
+            return false;
+        }
         input_tensor = graphs[0]->inputTensors[0];
-        output_tensor = graphs[0]->outputTensors[0];
-        std::printf("step: tensors read\n");
+        // The main output is the big one; the dummy slice is [1,1,1,*] on a host buffer.
+        main_out = graphs[0]->outputTensors[0];
+        dummy_out = graphs[0]->outputTensors[1];
+        if (main_out.v2.dimensions && main_out.v2.dimensions[1] < main_out.v2.dimensions[2] &&
+            main_out.v2.dimensions[2] == 1) {
+            std::swap(main_out, dummy_out);
+        }
+        dummy_buffer.assign(4096, 0);
+        std::printf("model: input %s, main out %s, dummy out %s\n",
+                    input_tensor.v2.name ? input_tensor.v2.name : "?",
+                    main_out.v2.name ? main_out.v2.name : "?", dummy_out.v2.name ? dummy_out.v2.name : "?");
 
-        // QNN prepares the finalized graph asynchronously (libQnnHtpPrepare threads). A first execute with plain
-        // client buffers completes that preparation and is what zero_copy_exec_probe does; without it the process
-        // faults in the prepare library while it waits for a client.
-        std::vector<uint8_t> warm_in(kWidth * kHeight * kInChannels, 0);
-        std::vector<uint8_t> warm_out(kWidth * 2 * kHeight * 4, 0);
+        // QNN prepares the finalized graph asynchronously; a first execute with plain host buffers completes that
+        // preparation (without it the process faults in libQairtHtpPrepare while it waits for a client).
+        warm_in.assign(static_cast<size_t>(kInW) * kInH * kInC, 0);
+        warm_out.assign(static_cast<size_t>(kOutW) * kOutH * kOutC, 0);
         Qnn_Tensor_t in = input_tensor;
         in.v1.memType = QNN_TENSORMEMTYPE_RAW;
         in.v1.clientBuf.data = warm_in.data();
         in.v1.clientBuf.dataSize = static_cast<uint32_t>(warm_in.size());
-        Qnn_Tensor_t out = output_tensor;
+        Qnn_Tensor_t out = main_out;
         out.v1.memType = QNN_TENSORMEMTYPE_RAW;
         out.v1.clientBuf.data = warm_out.data();
         out.v1.clientBuf.dataSize = static_cast<uint32_t>(warm_out.size());
-        const uint64_t warm = api.graphExecute(graph, &in, 1, &out, 1, nullptr, nullptr);
-        std::printf("step: warm-up rc=0x%llx\n", static_cast<unsigned long long>(warm));
+        Qnn_Tensor_t dm = dummy_out;
+        dm.v1.memType = QNN_TENSORMEMTYPE_RAW;
+        dm.v1.clientBuf.data = dummy_buffer.data();
+        dm.v1.clientBuf.dataSize = static_cast<uint32_t>(dummy_buffer.size());
+        Qnn_Tensor_t outs[2] = {out, dm};
+        const uint64_t warm = api.graphExecute(graph, &in, 1, outs, 2, nullptr, nullptr);
+        std::printf("warm-up rc=0x%llx\n", static_cast<unsigned long long>(warm));
         return warm == 0;
     }
 
-    // Registers the client's two dmabufs once and reuses the handles; a per-frame memRegister would add host cost.
+    // Executes with the client's input and output dmabufs (registered once) and the dummy output on host memory.
     bool execute(Qnn_MemHandle_t in_handle, Qnn_MemHandle_t out_handle) {
         Qnn_Tensor_t in = input_tensor;
         in.v1.memType = QNN_TENSORMEMTYPE_MEMHANDLE;
         in.v1.memHandle = in_handle;
-        Qnn_Tensor_t out = output_tensor;
+        Qnn_Tensor_t out = main_out;
         out.v1.memType = QNN_TENSORMEMTYPE_MEMHANDLE;
         out.v1.memHandle = out_handle;
-        return api.graphExecute(graph, &in, 1, &out, 1, nullptr, nullptr) == 0;
+        Qnn_Tensor_t dm = dummy_out;
+        dm.v1.memType = QNN_TENSORMEMTYPE_RAW;
+        dm.v1.clientBuf.data = dummy_buffer.data();
+        dm.v1.clientBuf.dataSize = static_cast<uint32_t>(dummy_buffer.size());
+        Qnn_Tensor_t outs[2] = {out, dm};
+        return api.graphExecute(graph, &in, 1, outs, 2, nullptr, nullptr) == 0;
     }
 };
 
-std::vector<uint8_t> read_file(const char* path, bool* ok) {
-    std::vector<uint8_t> data;
-    FILE* f = std::fopen(path, "rb");
-    *ok = f != nullptr;
-    if (!f) return data;
-    std::fseek(f, 0, SEEK_END);
-    const long size = std::ftell(f);
-    std::fseek(f, 0, SEEK_SET);
-    if (size > 0) {
-        data.resize(static_cast<size_t>(size));
-        *ok = std::fread(data.data(), 1, data.size(), f) == data.size();
-    }
-    std::fclose(f);
-    return data;
-}
-
-int serve(int iterations_hint) {
+int serve(int /*unused*/) {
     Npu npu;
     if (!npu.init()) {
         std::printf("NPU init failed\n");
         return 1;
     }
-    std::printf("step: init done\n");
-    std::fflush(stdout);
     const int server = ::socket(AF_UNIX, SOCK_STREAM, 0);
-    std::printf("step: socket %d\n", server);
     if (server < 0) return 2;
     sockaddr_un addr{};
     addr.sun_family = AF_UNIX;
-    // Abstract socket: sun_path[0] = 0 and the name right after it. No inode, so no SELinux directory check.
     addr.sun_path[0] = '\0';
     std::snprintf(addr.sun_path + 1, sizeof(addr.sun_path) - 1, "%s", kSocketName);
     const socklen_t addr_len = static_cast<socklen_t>(offsetof(sockaddr_un, sun_path) + 1 + std::strlen(kSocketName));
@@ -327,15 +331,12 @@ int serve(int iterations_hint) {
         std::printf("bind failed: errno=%d (%s)\n", errno, std::strerror(errno));
         return 3;
     }
-    std::printf("step: bound\n");
     if (::listen(server, 1) != 0) return 4;
-    std::printf("step: listening\n");
-    std::printf("serving @%s (graph %ux%u -> %ux%u)\n", kSocketName, kWidth, kHeight, kWidth * 2, kHeight);
+    std::printf("serving @%s (FSR4 %ux%u int8 -> %ux%u int8)\n", kSocketName, kInW, kInH, kOutW, kOutH);
 
     for (;;) {
         const int client = ::accept(server, nullptr, nullptr);
         if (client < 0) continue;
-        std::printf("client connected\n");
         int in_fd_cached = -1, out_fd_cached = -1;
         Qnn_MemHandle_t in_handle = nullptr, out_handle = nullptr;
         int frames = 0;
@@ -348,14 +349,16 @@ int serve(int iterations_hint) {
             if (req.magic != kMagic || nfds != 2) break;
             if (fds[0] != in_fd_cached) {
                 if (in_handle) npu.api.memDeRegister(&in_handle, 1);
-                in_handle = register_ahb(npu.api, npu.context, fds[0], kWidth, kHeight, kInChannels);
+                in_handle = register_ahb(npu.api, npu.context, fds[0], kInW, kInH, kInC,
+                                         QNN_DATATYPE_SFIXED_POINT_8);
                 in_fd_cached = fds[0];
             } else {
-                ::close(fds[0]);  // same buffer as last time: keep the cached handle, drop the duplicate fd
+                ::close(fds[0]);
             }
             if (fds[1] != out_fd_cached) {
                 if (out_handle) npu.api.memDeRegister(&out_handle, 1);
-                out_handle = register_ahb(npu.api, npu.context, fds[1], kWidth * 2, kHeight, 4);
+                out_handle = register_ahb(npu.api, npu.context, fds[1], kOutW, kOutH, kOutC,
+                                          QNN_DATATYPE_SFIXED_POINT_8);
                 out_fd_cached = fds[1];
             } else {
                 ::close(fds[1]);
@@ -385,7 +388,6 @@ int serve(int iterations_hint) {
         if (in_handle) npu.api.memDeRegister(&in_handle, 1);
         if (out_handle) npu.api.memDeRegister(&out_handle, 1);
         ::close(client);
-        // The listening socket stays bound in the abstract namespace; accept() again for the next client.
     }
 }
 
@@ -403,7 +405,7 @@ int client(int frames) {
     }
     AHardwareBuffer* in_buf = nullptr;
     AHardwareBuffer* out_buf = nullptr;
-    if (!alloc_ahb(kWidth, kHeight, &in_buf) || !alloc_ahb(kWidth * 2, kHeight, &out_buf)) return 3;
+    if (!alloc_ahb(kInW, kInH, &in_buf) || !alloc_ahb(kOutW, kOutH, &out_buf)) return 3;
     const int in_fd = fd_of(in_buf);
     const int out_fd = fd_of(out_buf);
     if (in_fd < 0 || out_fd < 0) return 4;
@@ -412,7 +414,7 @@ int client(int frames) {
     double total_us = 0, max_us = 0;
     int ok = 0;
     for (int i = 0; i < frames; ++i) {
-        Request req{kMagic, static_cast<uint32_t>(i), kWidth, kHeight};
+        Request req{kMagic, static_cast<uint32_t>(i), kInW, kInH};
         const int fds[kMaxFds] = {in_fd, out_fd};
         if (!send_with_fds(sock, &req, sizeof(req), fds, 2)) break;
         Reply reply{};
@@ -441,7 +443,7 @@ int run(int argc, char** argv);
 
 int main(int argc, char** argv) {
     setvbuf(stdout, nullptr, _IONBF, 0);
-    // QNN's teardown faults in libQnnHtpPrepare when the process exits after a graph has been prepared; the daemon
+    // QNN's teardown faults in the prepare library when the process exits after a graph was prepared; the daemon
     // never needs an orderly stdlib teardown, so exit paths leave through _exit instead of returning.
     const int rc = run(argc, argv);
     std::fflush(stdout);
@@ -454,17 +456,6 @@ int run(int argc, char** argv) {
         return client(frames);
     }
     if (argc >= 2 && std::strcmp(argv[1], "--serve") == 0) return serve(0);
-    if (argc >= 2 && std::strcmp(argv[1], "--npu-only") == 0) {
-        Npu npu;
-        if (!npu.init()) return 1;
-        std::printf("npu-only: init ok, sleeping 10 s\n");
-        std::fflush(stdout);
-        for (int i = 0; i < 10; ++i) {
-            std::this_thread::sleep_for(std::chrono::seconds(1));
-            std::printf("npu-only: %d s alive\n", i + 1);
-        }
-        return 0;
-    }
     std::printf("usage: %s --serve | --client [frames]\n", argv[0]);
     return 64;
 }
