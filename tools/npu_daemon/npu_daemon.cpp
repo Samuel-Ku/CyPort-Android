@@ -51,9 +51,18 @@
 namespace {
 
 constexpr const char* kSocketName = "cyport_npu_upscaler";  // abstract namespace (no filesystem type to pass)
-constexpr const char* kModelLib = "libfsr4_model.so";
-constexpr uint32_t kInW = 960, kInH = 540, kInC = 16;    // NHWC int8 feature tensor
-constexpr uint32_t kOutW = 1920, kOutH = 1080, kOutC = 8;  // NHWC int8 model output
+struct Arm {
+    const char* model;
+    uint32_t in_w, in_h, in_c;
+    uint32_t out_w, out_h, out_c;
+};
+// The network is fully convolutional: each output resolution is its own quantized build (reference step 6).
+constexpr Arm kArms[] = {
+    {"libfsr4_model.so", 960, 540, 16, 1920, 1080, 8},      // 540p -> 1080p
+    {"libfsr4_model_720.so", 640, 360, 16, 1280, 720, 8},   // 360p -> 720p
+};
+Arm g_arm = kArms[0];
+uint32_t kInW, kInH, kInC, kOutW, kOutH, kOutC;
 constexpr uint32_t kMaxOutputs = 4;
 constexpr uint32_t kMagic = 0x4E505502;
 constexpr int kMaxFds = 2;
@@ -189,6 +198,8 @@ struct Npu {
     std::vector<uint8_t> warm_in, warm_out;
 
     bool init() {
+        kInW = g_arm.in_w; kInH = g_arm.in_h; kInC = g_arm.in_c;
+        kOutW = g_arm.out_w; kOutH = g_arm.out_h; kOutC = g_arm.out_c;
         void* htp = ::dlopen("libQairtHtp.so", RTLD_NOW | RTLD_LOCAL);
         if (!htp) htp = ::dlopen("libQnnHtp.so", RTLD_NOW | RTLD_LOCAL);
         if (!htp) {
@@ -240,9 +251,9 @@ struct Npu {
             }
         }
 
-        void* model = ::dlopen(kModelLib, RTLD_NOW | RTLD_LOCAL);
+        void* model = ::dlopen(g_arm.model, RTLD_NOW | RTLD_LOCAL);
         if (!model) {
-            std::printf("dlopen %s failed (%s) - it must sit next to the daemon\n", kModelLib,
+            std::printf("dlopen %s failed (%s) - it must sit next to the daemon\n", g_arm.model,
                         ::dlerror() ? ::dlerror() : "?");
             return false;
         }
@@ -451,11 +462,16 @@ int main(int argc, char** argv) {
 }
 
 int run(int argc, char** argv) {
+    for (int i = 1; i + 1 < argc; ++i) {
+        if (std::strcmp(argv[i], "--arm") == 0) {
+            g_arm = std::strcmp(argv[i + 1], "720") == 0 ? kArms[1] : kArms[0];
+        }
+    }
     if (argc >= 2 && std::strcmp(argv[1], "--client") == 0) {
         const int frames = argc >= 3 ? std::atoi(argv[2]) : 100;
         return client(frames);
     }
     if (argc >= 2 && std::strcmp(argv[1], "--serve") == 0) return serve(0);
-    std::printf("usage: %s --serve | --client [frames]\n", argv[0]);
+    std::printf("usage: %s --serve|--client [frames] [--arm 720|1080]\n", argv[0]);
     return 64;
 }
