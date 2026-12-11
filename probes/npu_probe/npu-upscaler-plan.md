@@ -294,3 +294,27 @@ pushes `qairt-dlc-prepare` + the aarch64 HTP libraries + `fsr4_a8.dlc` + `wrappe
 
 which produces the context binary the daemon will load. Then `qnn-net-run` measures it on device, and the daemon's
 `contextCreateFromBinary` path takes over.
+
+## Milestone 2 progress (2026-12-11, morning, part 2): a quantized model LIBRARY exists
+
+The QAIRT Community Edition ships the legacy `qnn-onnx-converter`, which (unlike `qairt-converter`) can emit a C++
+wrapper-API model with in-line quantization. That sidesteps both the context-binary path and the QDQ converter bug:
+
+    qnn-onnx-converter --input_network fsr4_f16_dum.onnx -o fsr4_model.cpp \
+      --input_list calib/calib_list.txt --act_bitwidth 8 --weights_bitwidth 8 --bias_bitwidth 32 \
+      --act_quantizer_calibration min-max --act_quantizer_schema symmetric \
+      --param_quantizer_calibration min-max --param_quantizer_schema symmetric
+
+-> `fsr4_model.cpp` (591,810 bytes) + `fsr4_model.bin` (194,560). The declared IO (NHWC, spatial-first order):
+`input_i8` {1,540,960,16} SFIXED_POINT_8 -> `cast_332` {1,1080,1920,8}, `dummy_out` {1,1,1,8}.
+
+    qnn-model-lib-generator -c fsr4_model.cpp -b fsr4_model.bin -t aarch64-android \
+      -l fsr4_model -o work/artifacts/modellib
+
+-> `modellib/aarch64-android/libfsr4_model.so` (744,496 bytes, exports `QnnModel_composeGraphs`). The generator needs
+the SDK `share/` directory (jni makefiles) and the Android NDK in PATH; both are now extracted/configured.
+
+This model library is the daemon's existing load path (`QnnModel_composeGraphs` + `graphFinalize`), so no
+`contextCreateFromBinary`/QnnSystem metadata work is required to run it. `tools/npu_fsr4_test.sh` pushes it with
+`qnn-net-run` to the phone and measures inference on the HTP; the context-binary route (tools/npu_context_prepare.sh)
+stays as the faster-loading alternative.
