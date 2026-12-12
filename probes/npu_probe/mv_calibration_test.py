@@ -22,6 +22,11 @@ This validates the seam conversion and the gather arithmetic transcription.
 It does NOT execute the GPU shader; the device confirmation (slow pan)
 remains Ember's step after the 018 build run.
 
+Age-skew section (015-result follow-up): on device the async ring posts frames
+2-3 behind, so g.hist is 2-3 frames old while the shader displaces by one frame
+of MV -- under-displacement smears. check_age() quantifies that error and shows
+scaling the displacement by the history age restores sub-pixel landing.
+
 Exit 0 = all axes land within 1 output pixel in both profiles.
 """
 import math
@@ -89,6 +94,27 @@ def check(profile, content_w, content_h, out_w, out_h, dx, dy, game_scale=None, 
     return ok
 
 
+def check_age(profile, content_w, content_h, out_w, out_h, dx, dy, age):
+    """Object moves (dx,dy) content px PER FRAME (constant velocity); the history
+    texture is `age` frames old. Correct landing: ox - age*dx*scale.
+    Returns (unscaled_ok, scaled_ok)."""
+    ox, oy = out_w // 2, out_h // 2
+    vel = (-dx / content_w, -dy / content_h)  # f_scale == 1 for CP2077 (see check())
+    expect_x = ox - age * dx * (out_w / content_w)
+    expect_y = oy - age * dy * (out_h / content_h)
+    results = []
+    for scaled in (False, True):
+        k = age if scaled else 1
+        hx, hy = ox + vel[0] * k * out_w, oy + vel[1] * k * out_h
+        got_x, got_y = sample_history_linear(hx, hy, out_w, out_h)
+        err_x, err_y = abs(got_x - expect_x), abs(got_y - expect_y)
+        ok = err_x <= TOL_PX and err_y <= TOL_PX
+        results.append(ok)
+        print(f"{profile:>11} age={age} scaled={scaled} expect=({expect_x:.1f},{expect_y:.1f}) "
+              f"got=({got_x:.2f},{got_y:.2f}) err=({err_x:.3f},{err_y:.3f}) {'PASS' if ok else 'FAIL'}")
+    return results
+
+
 def main():
     ok = True
     profiles = [
@@ -113,6 +139,14 @@ def main():
     print("\n-- diagnostic: NDC raw misread as UV, expect FAIL by full displacement --")
     for (cw, ch, ow, oh), prof in zip(cases, profiles):
         check(prof, cw, ch, ow, oh, 12, 0, raw_is_ndc=True)
+
+    # Age-skew (015 device failure): history 2-3 frames old, shader displaces by 1 frame.
+    # Unscaled must FAIL by (age-1)*displacement; age-scaled displacement must PASS.
+    print("\n-- age-skew: history age>1, unscaled expect FAIL, scaled expect PASS --")
+    for (cw, ch, ow, oh), prof in zip(cases, profiles):
+        for age in (2, 3):
+            _, scaled_ok = check_age(prof, cw, ch, ow, oh, 12, 0, age)
+            ok &= scaled_ok
 
     print("\nVERDICT=" + ("PASS" if ok else "FAIL"))
     return 0 if ok else 1
