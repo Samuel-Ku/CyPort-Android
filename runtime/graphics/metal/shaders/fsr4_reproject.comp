@@ -1,0 +1,105 @@
+// Backward-warp history reprojection (037): rectify a delayed history snapshot into the current
+// frame's geometry by tracing each output texel back through the per-frame MV ring.
+//   p_N = p; for k = N..S+1: p -= step_k(p)   [step_k = MV_k(p/2) * mv_scale * in_dims]
+// then catmull-gather hist_snap (content seq S) at p. Offscreen traces fall back to the current
+// frame colour (mu-law), matching the feature pass's no-history behaviour at frame edges.
+// The feature pass then runs with identity MV over this buffer (already reprojected), so its
+// gather degenerates to a plain 4x4 catmull of correctly-domained history.
+
+#version 450
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(binding = 0) readonly buffer HistSnap { uint hst[]; };   // fp16 RGBA mu-law @output res
+layout(binding = 1) readonly buffer MvRing { uint mv[]; };      // 8 ring slots x lr texels, packed fp16x2 velocity
+layout(binding = 2) buffer RectOut { uint rect[]; };            // fp16 RGBA mu-law @output res (feeds feature binding 3)
+layout(binding = 3) buffer RawLr { uint rawlr[]; };             // raw R11G11B10F LR texel (fallback current colour)
+
+layout(push_constant) uniform Push {
+    uint in_w;
+    uint in_h;
+    uint lr_w;
+    uint lr_h;
+    uint seq_from;   // S: hist_snap content sequence
+    uint seq_to;     // N: current sequence being featured
+    vec2 mv_scale;   // seam->feature velocity scale (module f.mv_scale_x/y)
+    float expo;
+} pc;
+
+vec3 loadHist(uint x, uint y) {
+    uint base = (y * pc.in_w + x) * 2u;
+    return vec3(unpackHalf2x16(hst[base]), unpackHalf2x16(hst[base + 1u]).x);
+}
+
+float catmull(float f, uint k) {
+    if (k == 0u) return f * (-0.5 + f * (1.0 - 0.5 * f));
+    if (k == 1u) return 1.0 + f * f * (-2.5 + 1.5 * f);
+    if (k == 2u) return f * (0.5 + f * (2.0 - 1.5 * f));
+    return f * f * (-0.5 + 0.5 * f);
+}
+
+vec3 gatherHist(vec2 pos) {
+    // pos in output texels, .5-centred like the feature gather (hx + 0.5 convention inside gather_prep).
+    float sx = pos.x + 0.5;
+    float sy = pos.y + 0.5;
+    float tx0 = floor(sx - 0.5);
+    float ty0 = floor(sy - 0.5);
+    float fx = sx - (tx0 + 0.5);
+    float fy = sy - (ty0 + 0.5);
+    vec3 acc = vec3(0.0);
+    float wsum = 0.0;
+    for (uint k = 0u; k < 4u; ++k) {
+        float wy = catmull(fy, k);
+        uint py = uint(clamp(int(ty0) - 1 + int(k), 0, int(pc.in_h) - 1));
+        for (uint j = 0u; j < 4u; ++j) {
+            uint px = uint(clamp(int(tx0) - 1 + int(j), 0, int(pc.in_w) - 1));
+            float w = wy * catmull(fx, j);
+            acc += loadHist(px, py) * w;
+            wsum += w;
+        }
+    }
+    return max(acc / wsum, vec3(0.0));
+}
+
+vec3 muled_raw(uint t) {
+    vec3 c = vec3(unpackHalf2x16((t & 0x7FFu) << 4u).x,
+                  unpackHalf2x16(((t >> 11) & 0x7FFu) << 4u).x,
+                  unpackHalf2x16(((t >> 22) & 0x3FFu) << 5u).x) * pc.expo;
+    vec3 m = max(vec3(0.1174) * log(1.0 + 150.0 * c), vec3(0.0));
+    vec2 xy = unpackHalf2x16(packHalf2x16(m.xy));
+    float z = unpackHalf2x16(packHalf2x16(vec2(m.z, 0.0))).x;
+    return vec3(xy, z);
+}
+
+vec3 loadCur(ivec2 p) {
+    ivec2 c = clamp(p, ivec2(0), ivec2(int(pc.lr_w) - 1, int(pc.lr_h) - 1));
+    return muled_raw(rawlr[uint(c.y) * pc.lr_w + uint(c.x)]);
+}
+
+void main() {
+    uvec2 tid = gl_GlobalInvocationID.xy;
+    if (tid.x >= pc.in_w || tid.y >= pc.in_h) return;
+
+    vec2 pos = vec2(tid);
+    bool valid = pc.seq_to > pc.seq_from;
+    // Backward trace through the MV ring (newest step first). Ring slot k%8 holds the velocity
+    // recorded at feature k (transition k-1 -> k), shared by the 2x2 output quads of an LR texel.
+    for (uint k = pc.seq_to; valid && k > pc.seq_from; --k) {
+        ivec2 lp = ivec2(pos * 0.5);
+        lp = clamp(lp, ivec2(0), ivec2(int(pc.lr_w) - 1, int(pc.lr_h) - 1));
+        uint idx = (k & 7u) * pc.lr_w * pc.lr_h + uint(lp.y) * pc.lr_w + uint(lp.x);
+        vec2 vel = unpackHalf2x16(mv[idx]);
+        if (isnan(vel.x) || isnan(vel.y) || isinf(vel.x) || isinf(vel.y) || abs(vel.x) >= 1e6 || abs(vel.y) >= 1e6) {
+            valid = false;
+            break;
+        }
+        pos += vel * pc.mv_scale * vec2(float(pc.in_w), float(pc.in_h));
+        // Feature convention: hx = tid + vel*in_w samples PREVIOUS-frame content, i.e. the trace
+        // walks toward older geometry with +step as written in features.comp (hx uses + vel).
+        if (pos.x < -1.0 || pos.y < -1.0 || pos.x > float(pc.in_w) || pos.y > float(pc.in_h)) valid = false;
+    }
+
+    vec3 col = valid ? gatherHist(pos) : loadCur(ivec2(tid >> 1u));
+    uint obase = (tid.y * pc.in_w + tid.x) * 2u;
+    rect[obase] = packHalf2x16(col.xy);
+    rect[obase + 1u] = packHalf2x16(vec2(col.z, 1.0));
+}

@@ -1,0 +1,22 @@
+// MV ring copy (037 rpj reprojection): snapshot the seam motion texture into per-seq ring SSBOs.
+// Reads the motion sampler exactly like fsr4_mvstats (never vkCmdCopyImage from seam textures -
+// that faulted the game in the 048 attempt). Output format matches the feature pass's mvec SSBO:
+// one packed fp16x2 velocity word per LR texel.
+#version 450
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(binding = 0) uniform sampler2D u_motion;
+layout(binding = 1) buffer MvRing { uint mv[]; };
+
+layout(push_constant) uniform Push {
+    uint w;
+    uint h;
+} pc;
+
+void main() {
+    uvec2 p = gl_GlobalInvocationID.xy;
+    if (p.x >= pc.w || p.y >= pc.h) return;
+    vec2 uv = (vec2(p) + 0.5) / vec2(float(pc.w), float(pc.h));
+    vec2 v = texture(u_motion, uv).rg;
+    mv[p.y * pc.w + p.x] = packHalf2x16(v);
+}
