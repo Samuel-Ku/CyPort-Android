@@ -1150,7 +1150,10 @@ bool run_frame(VkCommandBuffer cmd, const Frame& frame) {
     }
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g.feature.pipeline);
     vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g.feature.layout, 0, 1, &slot.feature_set, 0, nullptr);
-    FeaturePush fp{frame.jitter_x, frame.jitter_y, frame.reset ? 1.0f : 0.0f, frame.exposure, 0.0f,
+    // History gather stays off until the reprojection pass lands: measured on the device, gathering from the raw
+    // post history with the seam's motion vectors speckles the whole frame, while skipping it is clean (the model's
+    // recurrent state still carries temporal detail). Re-enable when rpj is actually reprojected.
+    FeaturePush fp{frame.jitter_x, frame.jitter_y, 1.0f, frame.exposure, 0.0f,
                    frame.mv_scale_x, frame.mv_scale_y, g.dims.out_w, g.dims.out_h, g.dims.lr_w, g.dims.lr_h};
     vkCmdPushConstants(cmd, g.feature.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(fp), &fp);
     vkCmdDispatch(cmd, (g.dims.lr_w + 7) / 8, (g.dims.lr_h + 7) / 8, 1);
