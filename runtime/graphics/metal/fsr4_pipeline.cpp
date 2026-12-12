@@ -193,6 +193,12 @@ struct State {
         uint64_t source_seq = 0;  // global source-frame sequence of this slot's feature (render thread only)
         uint32_t epoch = 0;       // impl epoch at feature record (016B: stale results are never presented)
         int64_t source_time_ns = 0;  // steady-clock capture of the feature record (render thread only, 012-lite)
+        // File transport (034): mmap of the shared slot file; header page [seq@0 done@4 status@8], then in/out tensors.
+        char* file_base = nullptr;
+        uint8_t* file_in = nullptr;
+        uint8_t* file_out = nullptr;
+        size_t file_bytes = 0;
+        int file_fd = -1;
     };
     Slot slots[kSlots];
     Buffer stamp_buf;  // one word per slot: the feature pass's completion stamp, polled by the worker
@@ -224,6 +230,7 @@ struct State {
     bool direct_rcas = false;  // from Init: RCAS writes the output image directly, skipping present
     bool compact = false;      // from Init: daemon replies with channels 0-3 only (013)
     bool gather = false;       // from Init: history gather enabled (025 device MV test); implies full reply+post
+    bool file_transport = false;  // from Init: shared-file doorbell transport instead of the TCP bridge (034)
     float gather_scale = 1.0f; // from Init: MV displacement multiplier on top of history age
 
     // The bridge worker: waits for stamped slots, polls the stamp word, does the TCP round trip, marks slots ready.
@@ -667,7 +674,33 @@ void worker_run() {
             }
         }
         uint64_t npu_us = 0;
-        if (!bridge_send(slot.in.mapped, slot.in.size, slot.out.mapped, slot.out.size, &npu_us)) {
+        bool round_trip_ok = false;
+        if (g.file_transport) {
+            // File doorbell (034): stage the stamped tensor into the slot file, raise seq, poll done.
+            // The daemon copies file->its buffers, executes, copies back and raises done=seq.
+            const auto ft0 = std::chrono::steady_clock::now();
+            std::memcpy(slot.file_in, slot.in.mapped, slot.in.size);
+            auto* hdr = reinterpret_cast<volatile uint32_t*>(slot.file_base);
+            hdr[0] = job.counter;
+            __sync_synchronize();
+            const auto deadline = ft0 + std::chrono::milliseconds(2000);
+            while (std::chrono::steady_clock::now() < deadline) {
+                if (hdr[1] == job.counter) {
+                    round_trip_ok = true;
+                    break;
+                }
+                std::this_thread::sleep_for(std::chrono::microseconds(200));
+            }
+            if (round_trip_ok) {
+                std::memcpy(slot.out.mapped, slot.file_out, slot.out.size);
+                npu_us = static_cast<uint64_t>(
+                    std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - ft0)
+                        .count());
+            }
+        } else {
+            round_trip_ok = bridge_send(slot.in.mapped, slot.in.size, slot.out.mapped, slot.out.size, &npu_us);
+        }
+        if (!round_trip_ok) {
             // The stamp proved the input tensor complete, so the slot is reusable: a failed round trip (daemon
             // down, arm mismatch) frees it instead of quarantining it, and the pipeline recovers on its own when
             // the daemon returns. Only a stamp timeout (tensor possibly half-written by the GPU) quarantines.
@@ -775,6 +808,10 @@ bool init(const Init& cfg) {
     g.queue_family = cfg.queue_family;
     g.direct_rcas = cfg.rcas_direct;
     g.compact = cfg.compact && !cfg.gather;  // gather needs the recurrent channels: compact cannot coexist
+    g.file_transport = cfg.file_transport && !g.compact;  // file slots carry the full output tensor (034)
+    if (cfg.file_transport && !g.file_transport) {
+        CYP_LOGW(kTag, "file transport requested but compact is on; falling back to the TCP bridge");
+    }
     g.gather = cfg.gather;
     g.gather_scale = cfg.gather_scale;
     g.timing_enabled = cfg.gpu_timing;
@@ -871,6 +908,55 @@ bool init(const Init& cfg) {
         if (!slots_ok) {
             CYP_LOGW(kTag, "NPU tensor buffers could not be allocated");
             return false;
+        }
+        constexpr size_t kFileHeader = 4096;
+        if (g.file_transport) {
+            bool files_ok = true;
+            for (int i = 0; files_ok && i < State::kSlots; ++i) {
+                Slot& slot = g.slots[i];
+                char path[128];
+                std::snprintf(path, sizeof(path), "/storage/emulated/0/Download/games/zc_slot%d.bin", i);
+                const size_t need = kFileHeader + slot.in.size + slot.out.size;
+                const int fd = ::open(path, O_RDWR | O_CREAT, 0664);
+                struct stat fst {};
+                void* base = MAP_FAILED;
+                if (fd >= 0 && ::fstat(fd, &fst) == 0) {
+                    if (static_cast<size_t>(fst.st_size) != need && ::ftruncate(fd, static_cast<off_t>(need)) != 0) {
+                        files_ok = false;
+                    } else {
+                        base = ::mmap(nullptr, need, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+                        files_ok = base != MAP_FAILED;
+                    }
+                } else {
+                    files_ok = false;
+                }
+                if (!files_ok) {
+                    CYP_LOGW(kTag, "file transport: slot file %s setup failed errno=%d; falling back to TCP bridge",
+                             path, errno);
+                    if (fd >= 0) ::close(fd);
+                    break;
+                }
+                slot.file_fd = fd;
+                slot.file_base = static_cast<char*>(base);
+                slot.file_bytes = need;
+                slot.file_in = reinterpret_cast<uint8_t*>(base) + kFileHeader;
+                slot.file_out = slot.file_in + slot.in.size;
+            }
+            if (!files_ok) {
+                for (int i = 0; i < State::kSlots; ++i) {
+                    Slot& slot = g.slots[i];
+                    if (slot.file_base) ::munmap(slot.file_base, slot.file_bytes);
+                    if (slot.file_fd >= 0) ::close(slot.file_fd);
+                    slot.file_base = nullptr;
+                    slot.file_in = slot.file_out = nullptr;
+                    slot.file_fd = -1;
+                    slot.file_bytes = 0;
+                }
+                g.file_transport = false;
+            } else {
+                CYP_LOGI(kTag, "file transport: %d slot files mmap'd (header 4096 + in %zu + out %zu bytes each)",
+                         State::kSlots, g.slots[0].in.size, g.slots[0].out.size);
+            }
         }
         std::memset(g.stamp_buf.mapped, 0, static_cast<size_t>(g.stamp_buf.size));
         // MV stats counters (048): 8 ints written by the mvstats pass.
@@ -1342,6 +1428,12 @@ void shutdown() {
     g.sock = -1;
     if (g.worker_thread.joinable()) g.worker_thread.join();
     for (int i = 0; i < State::kSlots; ++i) {
+        if (g.slots[i].file_base) ::munmap(g.slots[i].file_base, g.slots[i].file_bytes);
+        if (g.slots[i].file_fd >= 0) ::close(g.slots[i].file_fd);
+        g.slots[i].file_base = nullptr;
+        g.slots[i].file_in = g.slots[i].file_out = nullptr;
+        g.slots[i].file_fd = -1;
+        g.slots[i].file_bytes = 0;
         destroy_buffer(g.slots[i].in);
         destroy_buffer(g.slots[i].out);
         destroy_buffer(g.slots[i].mulr);
@@ -1398,6 +1490,7 @@ void shutdown() {
     g.post_lite = Pipeline{};
     g.post_compact = Pipeline{};
     g.compact = false;
+    g.file_transport = false;
     g.rcas = Pipeline{};
     g.rcas_direct = Pipeline{};
     g.rcas_direct16 = Pipeline{};

@@ -1060,6 +1060,7 @@ void encode(CypMTLFXScaler* s, CypMTLCommandBuffer* cb) {
                 cfg.arm = (out_w == 1280 && out_h == 720) ? fsr4::Arm::Arm720p : fsr4::Arm::Arm1080p;
                 cfg.rcas_direct = ::access("/storage/emulated/0/Download/games/cyport_fsr4_rcas_direct", F_OK) == 0;
                 cfg.compact = ::access("/storage/emulated/0/Download/games/cyport_fsr4_compact", F_OK) == 0;
+                cfg.file_transport = ::access("/storage/emulated/0/Download/games/cyport_fsr4_file", F_OK) == 0;
                 cfg.gather = ::access("/storage/emulated/0/Download/games/cyport_fsr4_gather", F_OK) == 0;
                 if (cfg.gather) {
                     // Optional float in the marker file: MV displacement multiplier for sign/units diagnosis

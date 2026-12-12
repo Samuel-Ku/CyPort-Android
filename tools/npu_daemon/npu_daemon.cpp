@@ -25,6 +25,9 @@
 #include <dlfcn.h>
 #include <errno.h>
 #include <cstddef>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <sys/mman.h>
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
@@ -660,6 +663,93 @@ int serve(int /*unused*/) {
 
 // TCP bridge: the game process cannot open a unix socket into the shell domain (SELinux EACCES), but a loopback TCP
 // connection is allowed for apps. The tensors are copied instead of shared; the port measures the cost.
+// File-mediated doorbell transport (034): slot files in `dir` (zc_slot0..3.bin), layout
+// [4096B header: seq@0 done@4 status@8][in tensor][out tensor]. The game mmaps the same files,
+// writes the stamped tensor + seq; we execute directly on the file-backed client buffers (QNN
+// copies internally, exactly as in TCP mode) and raise done=seq. No sockets, no fd passing.
+int serve_files(const char* dir) {
+    Npu npu;
+    if (!npu.init()) {
+        std::printf("NPU init failed\n");
+        return 1;
+    }
+    constexpr size_t kHeader = 4096;
+    const size_t in_sz = static_cast<size_t>(kInW) * kInH * kInC;
+    const size_t out_sz = static_cast<size_t>(kOutW) * kOutH * kOutC;
+    const size_t need = kHeader + in_sz + out_sz;
+    struct SlotFile {
+        int fd = -1;
+        char* base = nullptr;
+        uint8_t* in = nullptr;
+        uint8_t* out = nullptr;
+        uint32_t last_seq = 0;
+    };
+    SlotFile slots[4];
+    for (int i = 0; i < 4; ++i) {
+        char path[512];
+        std::snprintf(path, sizeof(path), "%s/zc_slot%d.bin", dir, i);
+        const int fd = ::open(path, O_RDWR | O_CREAT, 0664);
+        struct stat fst {};
+        void* base = MAP_FAILED;
+        if (fd >= 0 && ::fstat(fd, &fst) == 0) {
+            if (static_cast<size_t>(fst.st_size) != need && ::ftruncate(fd, static_cast<off_t>(need)) != 0) {
+                std::printf("file-serve: ftruncate %s failed: %s\n", path, std::strerror(errno));
+                return 2;
+            }
+            base = ::mmap(nullptr, need, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+        }
+        if (base == MAP_FAILED) {
+            std::printf("file-serve: open/mmap %s failed: %s\n", path, std::strerror(errno));
+            return 2;
+        }
+        slots[i].fd = fd;
+        slots[i].base = static_cast<char*>(base);
+        slots[i].in = reinterpret_cast<uint8_t*>(base) + kHeader;
+        slots[i].out = slots[i].in + in_sz;
+    }
+    std::printf("file-serving from %s (FSR4 %ux%u int8 -> %ux%u int8, slots x4)\n", dir, kInW, kInH, kOutW, kOutH);
+    uint64_t frames = 0;
+    double total = 0, worst = 0;
+    for (;;) {
+        bool any = false;
+        for (auto& slot : slots) {
+            volatile uint32_t* hdr = reinterpret_cast<volatile uint32_t*>(slot.base);
+            const uint32_t seq = hdr[0];
+            if (seq == 0 || seq == slot.last_seq) continue;
+            any = true;
+            slot.last_seq = seq;
+            Qnn_Tensor_t tin = npu.input_tensor;
+            tin.v1.memType = QNN_TENSORMEMTYPE_RAW;
+            tin.v1.clientBuf.data = slot.in;
+            tin.v1.clientBuf.dataSize = static_cast<uint32_t>(in_sz);
+            Qnn_Tensor_t tout = npu.main_out;
+            tout.v1.memType = QNN_TENSORMEMTYPE_RAW;
+            tout.v1.clientBuf.data = slot.out;
+            tout.v1.clientBuf.dataSize = static_cast<uint32_t>(out_sz);
+            Qnn_Tensor_t tdm = npu.dummy_out;
+            tdm.v1.memType = QNN_TENSORMEMTYPE_RAW;
+            tdm.v1.clientBuf.data = npu.dummy_buffer.data();
+            tdm.v1.clientBuf.dataSize = static_cast<uint32_t>(npu.dummy_buffer.size());
+            Qnn_Tensor_t outs[2] = {tout, tdm};
+            const double t0 = now_us();
+            const uint64_t rc = npu.api.graphExecute(npu.graph, &tin, 1, outs, 2, nullptr, nullptr);
+            const double dt = now_us() - t0;
+            hdr[2] = rc == 0 ? 0 : 11;
+            __sync_synchronize();
+            hdr[1] = seq;
+            __sync_synchronize();
+            ++frames;
+            total += dt;
+            if (dt > worst) worst = dt;
+            if (frames % 500 == 0) {
+                std::printf("file-serve: %llu frames avg %.0f us worst %.0f us\n",
+                             static_cast<unsigned long long>(frames), total / static_cast<double>(frames), worst);
+            }
+        }
+        if (!any) ::sched_yield();
+    }
+}
+
 int serve_tcp(int port) {
     Npu npu;
     if (!npu.init()) {
@@ -935,6 +1025,7 @@ int run(int argc, char** argv) {
     }
     if (argc >= 2 && std::strcmp(argv[1], "--serve") == 0) return serve(0);
     for (int i = 1; i + 1 < argc; ++i) {
+        if (std::strcmp(argv[i], "--file-serve") == 0) return serve_files(argv[i + 1]);
         if (std::strcmp(argv[i], "--tcp") == 0) return serve_tcp(std::atoi(argv[i + 1]));
     }
     std::printf("usage: %s --serve|--client [frames]|--bench [frames] [--arm 720|1080] [--context fsr4_ctx.bin]\n",

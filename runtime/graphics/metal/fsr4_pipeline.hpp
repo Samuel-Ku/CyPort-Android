@@ -35,6 +35,8 @@ struct Init {
     bool gather = false;       // history gather on (025 device MV test): feature reset=0, full post+reply
     float gather_scale = 1.0f; // MV displacement multiplier on top of history age (sign/units diagnosis)
     bool gpu_timing = false;   // 007: per-pass GPU timestamps in run_frame (off unless profiled)
+    bool file_transport = false;  // file-mediated doorbell transport (034): slots as shared-storage files
+                                  // instead of the TCP bridge; daemon must run --file-serve
 };
 
 // Creates the state, the compute pipelines and the two AHardwareBuffers. Returns false (with a logged reason) when
