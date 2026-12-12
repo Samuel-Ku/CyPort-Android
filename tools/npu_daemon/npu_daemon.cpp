@@ -902,6 +902,11 @@ int run(int argc, char** argv) {
             g_arm = std::strcmp(argv[i + 1], "720") == 0 ? kArms[1] : kArms[0];
         }
     }
+    if (std::strcmp(g_power_profile, "fixed") != 0 && std::strcmp(g_power_profile, "eco") != 0 &&
+        std::strcmp(g_power_profile, "turbo") != 0) {
+        std::printf("unknown --power-profile '%s' (fixed|eco|turbo); using fixed\n", g_power_profile);
+        g_power_profile = "fixed";
+    }
     kInW = g_arm.in_w;
     kInH = g_arm.in_h;
     kInC = g_arm.in_c;
