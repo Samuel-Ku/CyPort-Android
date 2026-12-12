@@ -1067,7 +1067,7 @@ void encode(CypMTLFXScaler* s, CypMTLCommandBuffer* cb) {
                     FILE* gf = ::fopen("/storage/emulated/0/Download/games/cyport_fsr4_gather", "r");
                     if (gf) {
                         float v = 1.0f;
-                        if (::fscanf(gf, "%f", &v) == 1 && v != 0.0f) cfg.gather_scale = v;
+                        if (::fscanf(gf, "%f", &v) == 1) cfg.gather_scale = v;  // 0 is a valid test value (052)
                         ::fclose(gf);
                     }
                 }
