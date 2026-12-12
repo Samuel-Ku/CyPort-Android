@@ -139,7 +139,7 @@ struct State {
     // The cross-engine tensors, in a ring: host-visible, written by the feature pass, copied to the daemon by the
     // worker and read by the post pass of a later frame. Slot 0 doubles as the self-test's buffers.
     static constexpr int kSlots = 4;
-    enum class SlotState : int { Free = 0, InFlight = 1, Ready = 2, Dead = 3, InUse = 4 };
+    enum class SlotState : int { Free = 0, InFlight = 1, Ready = 2, Dead = 3, InUse = 4, Held = 5 };
     struct Slot {
         Buffer in;   // int8 NHWC lr_w x lr_h x 16
         Buffer out;  // int8 NHWC out_w x out_h x 8
@@ -155,6 +155,10 @@ struct State {
     };
     Slot slots[kSlots];
     Buffer stamp_buf;  // one word per slot: the feature pass's completion stamp, polled by the worker
+    // The slot whose result is re-presented on frames with no newly ready result. Alternating between this
+    // pipeline's output and the seam's fallback upscaler strobed badly on the device, so once primed the pipeline
+    // presents its own last result every frame and the seam fallback is used only for the first frames.
+    int held_idx = -1;  // render thread only
 
     Pipeline feature, post, rcas, present, stamp;
 
@@ -909,6 +913,7 @@ void shutdown() {
     g.stamp = Pipeline{};
     g.st = Stats{};
     g.frame_id = 0;
+    g.held_idx = -1;
     g.npu_us_sum = 0;
 }
 
@@ -1088,12 +1093,21 @@ bool run_frame(VkCommandBuffer cmd, const Frame& frame) {
     // slot would never be consumed and therefore never freed. The slot's own descriptor set carries its input
     // tensor, so updating the sampler bindings below cannot disturb a command buffer still executing.
     int ready_idx = -1;
+    bool from_held = false;
     for (int i = 0; i < State::kSlots; ++i) {
         int expected = static_cast<int>(State::SlotState::Ready);
         if (g.slots[i].state.compare_exchange_strong(expected, static_cast<int>(State::SlotState::InUse),
                                                      std::memory_order_acquire)) {
             ready_idx = i;
             break;
+        }
+    }
+    if (ready_idx < 0 && g.held_idx >= 0) {
+        int expected = static_cast<int>(State::SlotState::Held);
+        if (g.slots[g.held_idx].state.compare_exchange_strong(expected, static_cast<int>(State::SlotState::InUse),
+                                                              std::memory_order_acquire)) {
+            ready_idx = g.held_idx;
+            from_held = true;
         }
     }
     int slot_idx = -1;
@@ -1183,6 +1197,13 @@ bool run_frame(VkCommandBuffer cmd, const Frame& frame) {
     // pipeline, so the next frames have results to present.
     if (ready_idx < 0) return false;
     Slot& ready = g.slots[ready_idx];
+    {
+        // Refresh the parameters for THIS frame (jitter rotates per frame; a held result re-presented with its
+        // original frame's jitter swims by a subpixel). The slot is claimed, so no other writer touches it.
+        PostPush pp{frame.exposure, frame.jitter_x, frame.jitter_y, 0.0f, g.dims.out_w, g.dims.out_h, g.dims.lr_w,
+                    g.dims.lr_h, 1.0f, 0.0f, 0.0f, 0.0f};
+        std::memcpy(ready.post_params.mapped, &pp, sizeof(pp));
+    }
 
     {
         // Publish the worker's tensor and parameters and the earlier feature writes.
@@ -1205,7 +1226,7 @@ bool run_frame(VkCommandBuffer cmd, const Frame& frame) {
     }
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g.rcas.pipeline);
     vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g.rcas.layout, 0, 1, &g.rcas.set, 0, nullptr);
-    RcasPush rp{ready.params.exposure, frame.sharpness, 0.0f, g.dims.out_w, g.dims.out_h};
+    RcasPush rp{frame.exposure, frame.sharpness, 0.0f, g.dims.out_w, g.dims.out_h};
     vkCmdPushConstants(cmd, g.rcas.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(rp), &rp);
     vkCmdDispatch(cmd, (g.dims.out_w + 7) / 8, (g.dims.out_h + 7) / 8, 1);
 
@@ -1236,9 +1257,16 @@ bool run_frame(VkCommandBuffer cmd, const Frame& frame) {
         vkCmdDispatch(cmd, (g.dims.out_w + 7) / 8, (g.dims.out_h + 7) / 8, 1);
     }
 
-    // A subsequent feature may reuse this slot immediately. Its compute barrier orders
-    // GPU writes after post reads; the worker waits for its stamp before writing host data.
-    ready.state.store(static_cast<int>(State::SlotState::Free), std::memory_order_release);
+    // Keep this result as the held one for frames with no newly ready result (see held_idx). A newer ready result
+    // replaces it: the previous held slot returns to the ring only now, after its last post was recorded frames
+    // ago, and the feature barrier + stamp order any reuse.
+    if (!from_held) {
+        if (g.held_idx >= 0 && g.held_idx != ready_idx) {
+            g.slots[g.held_idx].state.store(static_cast<int>(State::SlotState::Free), std::memory_order_release);
+        }
+        g.held_idx = ready_idx;
+    }
+    ready.state.store(static_cast<int>(State::SlotState::Held), std::memory_order_release);
     {
         std::lock_guard<std::mutex> lk(g.jobs_mtx);
         ++g.st.presented;
