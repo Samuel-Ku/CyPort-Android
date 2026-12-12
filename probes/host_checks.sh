@@ -48,5 +48,8 @@ c++ -std=c++20 -Wall -Wextra -I probes/npu_probe -o /tmp/compile_budget_hostchec
 echo "== texture-pool guard policy (050, spec pool discipline) =="
 c++ -std=c++20 -Wall -Wextra -I probes/npu_probe -o /tmp/pool_guard_hostcheck \
     probes/npu_probe/pool_guard_test.cpp && /tmp/pool_guard_hostcheck
+echo "== device-tier selection policy (053, spec preset tiers) =="
+c++ -std=c++20 -Wall -Wextra -I probes/npu_probe -o /tmp/device_tier_hostcheck \
+    probes/npu_probe/device_tier_test.cpp && /tmp/device_tier_hostcheck
 
 echo "HOST CHECKS: PASS"
