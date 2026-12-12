@@ -129,12 +129,9 @@ struct State {
     VkDeviceMemory motion_mem = VK_NULL_HANDLE;
     VkImageView motion_view = VK_NULL_HANDLE;
     Buffer hist;     // mu-law history, 2 words/texel
-    Buffer rpj;      // rectified history, 2 words/texel
-    Buffer mulr;     // mu-law'd LR, 2 words/texel
     Buffer disto;    // compact chroma distance, 1 word/texel
     Buffer outf;     // final colour fp16 RGBA, 2 words/texel
     Buffer out8;     // RGBA8 mirror, 1 word/texel
-    Buffer post_params;  // 48 bytes: the post pass's parameters (uniform buffer instead of push constants)
     VkImage rec_image = VK_NULL_HANDLE;
     VkDeviceMemory rec_memory = VK_NULL_HANDLE;
     VkImageView rec_view = VK_NULL_HANDLE;
@@ -146,6 +143,11 @@ struct State {
     struct Slot {
         Buffer in;   // int8 NHWC lr_w x lr_h x 16
         Buffer out;  // int8 NHWC out_w x out_h x 8
+        // Keep feature outputs and reconstruction metadata with the delayed tensor.
+        Buffer rpj;   // rectified history, 2 words/texel
+        Buffer mulr;  // mu-law'd LR, 2 words/texel
+        Buffer post_params;
+        PostPush params{};
         VkDescriptorSet feature_set = VK_NULL_HANDLE;
         VkDescriptorSet post_set = VK_NULL_HANDLE;
         std::atomic<int> state{static_cast<int>(SlotState::Free)};
@@ -535,6 +537,9 @@ void worker_run() {
             g.npu_us_sum += static_cast<int64_t>(npu_us);
             g.st.avg_npu_us = static_cast<double>(g.npu_us_sum) / static_cast<double>(g.st.frames);
         }
+        // The feature stamp also retires the previous post on this slot. Only now is
+        // it safe to overwrite its mapped parameters, even with immediate slot reuse.
+        std::memcpy(slot.post_params.mapped, &slot.params, sizeof(slot.params));
         slot.state.store(static_cast<int>(State::SlotState::Ready), std::memory_order_release);
         {
             static std::atomic<uint32_t> s_dones{0};
@@ -607,13 +612,10 @@ bool init(const Init& cfg) {
     // Buffers. Vector sizes must match what the shaders index: 2 words per texel for RGBA fp16 pairs.
     const bool buffers_ok =
         make_buffer(264 * f32, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, g.weights) &&
-        make_buffer(f32 * 2 * lr_w * lr_h, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, g.mulr) &&
         make_buffer(f32 * lr_w * lr_h, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, g.disto) &&
         make_buffer(f32 * 2 * out_w * out_h, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, g.hist) &&
-        make_buffer(f32 * 2 * out_w * out_h, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, g.rpj) &&
         make_buffer(f32 * 2 * out_w * out_h, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, g.outf) &&
-        make_buffer(f32 * out_w * out_h, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, g.out8) &&
-        make_buffer(sizeof(PostPush), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, g.post_params);
+        make_buffer(f32 * out_w * out_h, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, g.out8);
     if (!buffers_ok) {
         CYP_LOGW(kTag, "buffer allocation failed");
         return false;
@@ -633,11 +635,8 @@ bool init(const Init& cfg) {
         }
     }
     std::memset(g.hist.mapped, 0, g.hist.size);
-    std::memset(g.rpj.mapped, 0, g.rpj.size);
-    std::memset(g.mulr.mapped, 0, g.mulr.size);
     std::memset(g.outf.mapped, 0, g.outf.size);
     std::memset(g.out8.mapped, 0, g.out8.size);
-    std::memset(g.rpj.mapped, 0, g.rpj.size);
     std::memset(g.disto.mapped, 0, g.disto.size);
 
     // Synthetic seam inputs: a colour ramp and zero motion (the self-test path; run_frame() will take real views).
@@ -670,7 +669,14 @@ bool init(const Init& cfg) {
             slots_ok = make_buffer(static_cast<VkDeviceSize>(lr_w) * lr_h * 16, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
                                    g.slots[i].in) &&
                        make_buffer(static_cast<VkDeviceSize>(out_w) * out_h * 8, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
-                                   g.slots[i].out);
+                                   g.slots[i].out) &&
+                       make_buffer(f32 * 2 * lr_w * lr_h, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, g.slots[i].mulr) &&
+                       make_buffer(f32 * 2 * out_w * out_h, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, g.slots[i].rpj) &&
+                       make_buffer(sizeof(PostPush), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, g.slots[i].post_params);
+            if (slots_ok) {
+                std::memset(g.slots[i].rpj.mapped, 0, g.slots[i].rpj.size);
+                std::memset(g.slots[i].mulr.mapped, 0, g.slots[i].mulr.size);
+            }
         }
         if (!slots_ok) {
             CYP_LOGW(kTag, "NPU tensor buffers could not be allocated");
@@ -751,14 +757,14 @@ bool init(const Init& cfg) {
     sci.addressModeU = sci.addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
     if (vkCreateSampler(g.device, &sci, nullptr, &g.sampler) != VK_SUCCESS) return false;
 
-    // Per-slot descriptor sets: binding 0 is the slot's tensor, everything else is shared state. The sampler
+    // Each slot pairs its tensor with the same frame's mulr, rpj and post parameters. The sampler
     // bindings (4/5) start on the synthetic self-test images; run_frame rebinds them per frame (the slot is free
     // then, so no in-flight command buffer can still be reading the set).
     for (int i = 0; i < State::kSlots; ++i) {
         Slot& slot = g.slots[i];
         bind_storage(slot.feature_set, 0, slot.in);
         bind_storage(slot.feature_set, 1, g.weights);
-        bind_storage(slot.feature_set, 2, g.rpj);
+        bind_storage(slot.feature_set, 2, slot.rpj);
         bind_storage(slot.feature_set, 3, g.hist);
         {
             VkDescriptorImageInfo info{g.sampler, g.motion_view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
@@ -791,15 +797,15 @@ bool init(const Init& cfg) {
             w.pImageInfo = &info;
             vkUpdateDescriptorSets(g.device, 1, &w, 0, nullptr);
         }
-        bind_storage(slot.feature_set, 8, g.mulr);
+        bind_storage(slot.feature_set, 8, slot.mulr);
         // Post: npu output, dist, rpj, outf, hist, out8, mulr, rec storage image.
         bind_storage(slot.post_set, 0, slot.out);
         bind_storage(slot.post_set, 1, g.disto);
-        bind_storage(slot.post_set, 2, g.rpj);
+        bind_storage(slot.post_set, 2, slot.rpj);
         bind_storage(slot.post_set, 3, g.outf);
         bind_storage(slot.post_set, 4, g.hist);
         bind_storage(slot.post_set, 5, g.out8);
-        bind_storage(slot.post_set, 6, g.mulr);
+        bind_storage(slot.post_set, 6, slot.mulr);
         {
             VkDescriptorImageInfo info{nullptr, g.rec_view, VK_IMAGE_LAYOUT_GENERAL};
             VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
@@ -810,7 +816,7 @@ bool init(const Init& cfg) {
             w.pImageInfo = &info;
             vkUpdateDescriptorSets(g.device, 1, &w, 0, nullptr);
         }
-        bind_storage(slot.post_set, 8, g.post_params);
+        bind_storage(slot.post_set, 8, slot.post_params);
     }
     bind_storage(g.present.set, 0, g.out8);
     bind_storage(g.stamp.set, 0, g.stamp_buf);
@@ -860,6 +866,9 @@ void shutdown() {
     for (int i = 0; i < State::kSlots; ++i) {
         destroy_buffer(g.slots[i].in);
         destroy_buffer(g.slots[i].out);
+        destroy_buffer(g.slots[i].mulr);
+        destroy_buffer(g.slots[i].rpj);
+        destroy_buffer(g.slots[i].post_params);
         g.slots[i].state.store(static_cast<int>(State::SlotState::Free), std::memory_order_relaxed);
         g.slots[i].counter = 0;
     }
@@ -871,13 +880,10 @@ void shutdown() {
     if (g.motion_view) vkDestroyImageView(g.device, g.motion_view, nullptr);
     if (g.motion) vkDestroyImage(g.device, g.motion, nullptr);
     if (g.motion_mem) vkFreeMemory(g.device, g.motion_mem, nullptr);
-    destroy_buffer(g.mulr);
     destroy_buffer(g.disto);
     destroy_buffer(g.hist);
-    destroy_buffer(g.rpj);
     destroy_buffer(g.outf);
     destroy_buffer(g.out8);
-    destroy_buffer(g.post_params);
     if (g.rec_view) vkDestroyImageView(g.device, g.rec_view, nullptr);
     if (g.rec_image) vkDestroyImage(g.device, g.rec_image, nullptr);
     if (g.rec_memory) vkFreeMemory(g.device, g.rec_memory, nullptr);
@@ -965,12 +971,13 @@ bool run_selftest() {
     // 2. What the feature pass produced (the NPU input tensor and the mu-law LR the post pass upsamples).
     {
         const auto* in_bytes = static_cast<const uint8_t*>(g.slots[0].in.mapped);
-        const auto* mulr_words = static_cast<const uint32_t*>(g.mulr.mapped);
+        const Buffer& mulr = g.slots[0].mulr;
+        const auto* mulr_words = static_cast<const uint32_t*>(mulr.mapped);
         uint32_t in_nz = 0, mulr_nz = 0;
         for (size_t i = 0; i < g.slots[0].in.size; i += 4096) in_nz += in_bytes[i] != 0;
-        for (size_t i = 0; i < g.mulr.size / 4; i += 997) mulr_nz += mulr_words[i] != 0;
+        for (size_t i = 0; i < mulr.size / 4; i += 997) mulr_nz += mulr_words[i] != 0;
         CYP_LOGI(kTag, "selftest feature: npu_in %u/%zu nonzero, mulr %u/%zu", in_nz, g.slots[0].in.size / 4096, mulr_nz,
-                 g.mulr.size / 4 / 997);
+                 mulr.size / 4 / 997);
     }
     // 3. The NPU.
     uint64_t npu_us = 0;
@@ -998,7 +1005,7 @@ bool run_selftest() {
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g.post.pipeline);
     vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g.post.layout, 0, 1, &g.slots[0].post_set, 0, nullptr);
     PostPush pp{1.0f, 0.0f, 0.0f, 0.0f, g.dims.out_w, g.dims.out_h, g.dims.lr_w, g.dims.lr_h, 1.0f, 0.0f, 0.0f, 0.0f};
-    std::memcpy(g.post_params.mapped, &pp, sizeof(pp));
+    std::memcpy(g.slots[0].post_params.mapped, &pp, sizeof(pp));
     {
         VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
         mb.srcAccessMask = VK_ACCESS_HOST_WRITE_BIT;
@@ -1163,6 +1170,8 @@ bool run_frame(VkCommandBuffer cmd, const Frame& frame) {
     } stamp{counter, static_cast<uint32_t>(slot_idx)};
     vkCmdPushConstants(cmd, g.stamp.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(stamp), &stamp);
     vkCmdDispatch(cmd, 1, 1, 1);
+    slot.params = PostPush{frame.exposure, frame.jitter_x, frame.jitter_y, 0.0f, g.dims.out_w, g.dims.out_h,
+                           g.dims.lr_w, g.dims.lr_h, 1.0f, 0.0f, 0.0f, 0.0f};
     enqueue_job({slot_idx, counter});
     }  // slot acquired
 
@@ -1172,17 +1181,14 @@ bool run_frame(VkCommandBuffer cmd, const Frame& frame) {
     if (ready_idx < 0) return false;
     Slot& ready = g.slots[ready_idx];
 
-    PostPush pp{frame.exposure, frame.jitter_x, frame.jitter_y, 0.0f, g.dims.out_w, g.dims.out_h, g.dims.lr_w,
-                g.dims.lr_h, 1.0f, 0.0f, 0.0f, 0.0f};
-    std::memcpy(g.post_params.mapped, &pp, sizeof(pp));
     {
-        // The slot's output tensor and the parameters were written by the host (the worker's TCP receive and the
-        // memcpy above) before this command buffer was submitted: publish both to the compute stage.
+        // Publish the worker's tensor and parameters and the earlier feature writes.
+        // A post-only frame cannot rely on the optional feature barrier above.
         VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
-        mb.srcAccessMask = VK_ACCESS_HOST_WRITE_BIT;
-        mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
-        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_HOST_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0,
-                             nullptr, 0, nullptr);
+        mb.srcAccessMask = VK_ACCESS_HOST_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+        mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_HOST_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
     }
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g.post.pipeline);
     vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g.post.layout, 0, 1, &ready.post_set, 0, nullptr);
@@ -1196,7 +1202,7 @@ bool run_frame(VkCommandBuffer cmd, const Frame& frame) {
     }
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g.rcas.pipeline);
     vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g.rcas.layout, 0, 1, &g.rcas.set, 0, nullptr);
-    RcasPush rp{frame.exposure, frame.sharpness, 0.0f, g.dims.out_w, g.dims.out_h};
+    RcasPush rp{ready.params.exposure, frame.sharpness, 0.0f, g.dims.out_w, g.dims.out_h};
     vkCmdPushConstants(cmd, g.rcas.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(rp), &rp);
     vkCmdDispatch(cmd, (g.dims.out_w + 7) / 8, (g.dims.out_h + 7) / 8, 1);
 
@@ -1227,8 +1233,8 @@ bool run_frame(VkCommandBuffer cmd, const Frame& frame) {
         vkCmdDispatch(cmd, (g.dims.out_w + 7) / 8, (g.dims.out_h + 7) / 8, 1);
     }
 
-    // The slot returns to the ring after recording: with four slots it is reused at least four frames later, long
-    // after this command buffer has executed (the same release-after-record the NPU ring uses).
+    // A subsequent feature may reuse this slot immediately. Its compute barrier orders
+    // GPU writes after post reads; the worker waits for its stamp before writing host data.
     ready.state.store(static_cast<int>(State::SlotState::Free), std::memory_order_release);
     {
         std::lock_guard<std::mutex> lk(g.jobs_mtx);
