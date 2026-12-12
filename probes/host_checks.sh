@@ -54,5 +54,8 @@ c++ -std=c++20 -Wall -Wextra -I probes/npu_probe -o /tmp/device_tier_hostcheck \
 echo "== FG gate policy (056, spec frame-generation gating) =="
 c++ -std=c++20 -Wall -Wextra -I probes/npu_probe -o /tmp/fg_gate_hostcheck \
     probes/npu_probe/fg_gate_test.cpp && /tmp/fg_gate_hostcheck
+echo "== thermal ladder policy (057, spec governor step-down) =="
+c++ -std=c++20 -Wall -Wextra -I probes/npu_probe -o /tmp/thermal_ladder_hostcheck \
+    probes/npu_probe/thermal_ladder_test.cpp && /tmp/thermal_ladder_hostcheck
 
 echo "HOST CHECKS: PASS"
