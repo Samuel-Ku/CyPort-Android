@@ -11,6 +11,7 @@ layout(binding = 1) buffer MvRing { uint mv[]; };
 layout(push_constant) uniform Push {
     uint w;
     uint h;
+    uint word_base;  // ring slot offset in words: (seq % 8) * w * h
 } pc;
 
 void main() {
@@ -18,5 +19,5 @@ void main() {
     if (p.x >= pc.w || p.y >= pc.h) return;
     vec2 uv = (vec2(p) + 0.5) / vec2(float(pc.w), float(pc.h));
     vec2 v = texture(u_motion, uv).rg;
-    mv[p.y * pc.w + p.x] = packHalf2x16(v);
+    mv[pc.word_base + p.y * pc.w + p.x] = packHalf2x16(v);
 }

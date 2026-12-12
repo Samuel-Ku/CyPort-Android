@@ -45,6 +45,12 @@ namespace {
 const uint32_t kFsr4FeaturesSpv[] = {
 #include "shaders/fsr4_features_tex.spv.inc"
 };
+const uint32_t kFsr4MvCopySpv[] = {
+#include "shaders/fsr4_mvcopy.spv.inc"
+};
+const uint32_t kFsr4ReprojectSpv[] = {
+#include "shaders/fsr4_reproject.spv.inc"
+};
 const uint32_t kFsr4PostSpv[] = {
 #include "shaders/fsr4_post.spv.inc"
 };
@@ -193,6 +199,10 @@ struct State {
         uint64_t source_seq = 0;  // global source-frame sequence of this slot's feature (render thread only)
         uint32_t epoch = 0;       // impl epoch at feature record (016B: stale results are never presented)
         int64_t source_time_ns = 0;  // steady-clock capture of the feature record (render thread only, 012-lite)
+        // rpj reprojection (037): per-slot history snapshot taken at feature time + rectified output.
+        Buffer hist_snap;
+        Buffer rect;
+        VkDescriptorSet reproject_set = VK_NULL_HANDLE;
         // File transport (034): mmap of the shared slot file; header page [seq@0 done@4 status@8], then in/out tensors.
         char* file_base = nullptr;
         uint8_t* file_in = nullptr;
@@ -226,11 +236,14 @@ struct State {
     uint32_t rcas_direct_seq = 0;  // render thread only
 
     Pipeline feature, post, post_lite, post_compact, rcas, rcas_direct, rcas_direct16, present, present16, stamp,
-        mvstats;
+        mvstats, mvcopy, reproject;
     bool direct_rcas = false;  // from Init: RCAS writes the output image directly, skipping present
     bool compact = false;      // from Init: daemon replies with channels 0-3 only (013)
     bool gather = false;       // from Init: history gather enabled (025 device MV test); implies full reply+post
     bool file_transport = false;  // from Init: shared-file doorbell transport instead of the TCP bridge (034)
+    bool rpj = false;             // from Init: MV-ring reprojection feeds the feature gather (037); needs gather
+    Buffer mv_ring;               // 8 ring slots of packed velocities (037), one buffer with word stride
+    VkDescriptorSet mvcopy_set = VK_NULL_HANDLE;
     float gather_scale = 1.0f; // from Init: MV displacement multiplier on top of history age
 
     // The bridge worker: waits for stamped slots, polls the stamp word, does the TCP round trip, marks slots ready.
@@ -809,6 +822,7 @@ bool init(const Init& cfg) {
     g.direct_rcas = cfg.rcas_direct;
     g.compact = cfg.compact && !cfg.gather;  // gather needs the recurrent channels: compact cannot coexist
     g.file_transport = cfg.file_transport && !g.compact;  // file slots carry the full output tensor (034)
+    g.rpj = cfg.rpj && cfg.gather;  // reprojection only makes sense feeding an enabled gather (037)
     if (cfg.file_transport && !g.file_transport) {
         CYP_LOGW(kTag, "file transport requested but compact is on; falling back to the TCP bridge");
     }
@@ -964,6 +978,23 @@ bool init(const Init& cfg) {
             CYP_LOGW(kTag, "mv dump buffer could not be allocated");
             return false;
         }
+        // rpj reprojection (037): MV ring (8 slots) + per-slot history snapshot/rectified buffers,
+        // allocated only when the mode is on (they are tens of MB at 1080p).
+        if (g.rpj) {
+            bool rpj_ok = make_buffer(static_cast<VkDeviceSize>(8) * lr_w * lr_h * 4,
+                                      VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, g.mv_ring);
+            for (int i = 0; rpj_ok && i < State::kSlots; ++i) {
+                rpj_ok = make_buffer(g.hist.size, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, g.slots[i].hist_snap) &&
+                         make_buffer(g.hist.size, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, g.slots[i].rect);
+            }
+            if (!rpj_ok) {
+                CYP_LOGW(kTag, "rpj buffers could not be allocated; falling back to the plain gather");
+                g.rpj = false;
+            } else {
+                CYP_LOGI(kTag, "rpj reprojection armed (ring %zu bytes, hist_snap/rect %zu bytes per slot)",
+                         static_cast<size_t>(g.mv_ring.size), static_cast<size_t>(g.hist.size));
+            }
+        }
     }
 
     const std::vector<VkDescriptorType> st = {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER};
@@ -996,7 +1027,14 @@ bool init(const Init& cfg) {
         !create_pipeline(kFsr4StampSpv, sizeof(kFsr4StampSpv), {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER}, 8, g.stamp) ||
         !create_pipeline(kFsr4MvStatsSpv, sizeof(kFsr4MvStatsSpv),
                          {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER}, 12,
-                         g.mvstats)) {
+                         g.mvstats) ||
+        !create_pipeline(kFsr4MvCopySpv, sizeof(kFsr4MvCopySpv),
+                         {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER}, 12,
+                         g.mvcopy) ||
+        !create_pipeline(kFsr4ReprojectSpv, sizeof(kFsr4ReprojectSpv),
+                         {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+                          VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER},
+                         36, g.reproject)) {
         CYP_LOGW(kTag, "pipeline creation failed");
         return false;
     }
@@ -1004,12 +1042,12 @@ bool init(const Init& cfg) {
     // Pool budget with kPresentSets=8 and three sampler bindings per feature set (023/017): feature sets take
     // 3 CIS each (12), present sets take 16 sets x (1 buffer + 1 image), post sets take 1 storage image each (4).
     // Plus post_lite sets (same bindings as post) and, when RCAS-direct output is enabled, its ring sets.
-    VkDescriptorPoolSize sizes[4] = {{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 176},
-                                     {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 16},
+    VkDescriptorPoolSize sizes[4] = {{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 189},
+                                     {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 21},
                                      {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 48},
                                      {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 4}};
     VkDescriptorPoolCreateInfo pci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
-    pci.maxSets = 60;
+    pci.maxSets = 66;
     pci.poolSizeCount = 4;
     pci.pPoolSizes = sizes;
     if (vkCreateDescriptorPool(g.device, &pci, nullptr, &g.pool) != VK_SUCCESS) return false;
@@ -1045,6 +1083,18 @@ bool init(const Init& cfg) {
     ai.pSetLayouts = &g.mvstats.set_layout;
     if (vkAllocateDescriptorSets(g.device, &ai, &g.mvstats_set) != VK_SUCCESS) return false;
     bind_storage(g.mvstats_set, 1, g.mv_dump_buf);
+    if (g.rpj) {
+        ai.pSetLayouts = &g.mvcopy.set_layout;
+        if (vkAllocateDescriptorSets(g.device, &ai, &g.mvcopy_set) != VK_SUCCESS) return false;
+        bind_storage(g.mvcopy_set, 1, g.mv_ring);
+        for (int i = 0; i < State::kSlots; ++i) {
+            ai.pSetLayouts = &g.reproject.set_layout;
+            if (vkAllocateDescriptorSets(g.device, &ai, &g.slots[i].reproject_set) != VK_SUCCESS) return false;
+            bind_storage(g.slots[i].reproject_set, 0, g.slots[i].hist_snap);
+            bind_storage(g.slots[i].reproject_set, 1, g.mv_ring);
+            bind_storage(g.slots[i].reproject_set, 2, g.slots[i].rect);
+        }
+    }
 
     // The recurrent image is sampled by the feature pass and written by the post pass: GENERAL serves both.
     {
@@ -1439,6 +1489,8 @@ void shutdown() {
         destroy_buffer(g.slots[i].mulr);
         destroy_buffer(g.slots[i].rpj);
         destroy_buffer(g.slots[i].post_params);
+        destroy_buffer(g.slots[i].hist_snap);
+        destroy_buffer(g.slots[i].rect);
         g.slots[i].state.store(static_cast<int>(State::SlotState::Free), std::memory_order_relaxed);
         g.slots[i].counter = 0;
     }
@@ -1466,7 +1518,7 @@ void shutdown() {
     if (g.scratch_pool) vkDestroyCommandPool(g.device, g.scratch_pool, nullptr);
     if (g.sampler) vkDestroySampler(g.device, g.sampler, nullptr);
     for (Pipeline* p : {&g.feature, &g.post, &g.post_lite, &g.post_compact, &g.rcas, &g.rcas_direct, &g.rcas_direct16, &g.present,
-                       &g.present16, &g.stamp, &g.mvstats}) {
+                       &g.present16, &g.stamp, &g.mvstats, &g.mvcopy, &g.reproject}) {
         if (p->pipeline) vkDestroyPipeline(g.device, p->pipeline, nullptr);
         if (p->layout) vkDestroyPipelineLayout(g.device, p->layout, nullptr);
         if (p->set_layout) vkDestroyDescriptorSetLayout(g.device, p->set_layout, nullptr);
@@ -1495,6 +1547,8 @@ void shutdown() {
     g.rcas_direct = Pipeline{};
     g.rcas_direct16 = Pipeline{};
     g.direct_rcas = false;
+    g.rpj = false;
+    destroy_buffer(g.mv_ring);
     g.present = Pipeline{};
     g.present16 = Pipeline{};
     g.stamp = Pipeline{};
@@ -2013,6 +2067,104 @@ bool run_frame(VkCommandBuffer cmd, const Frame& frame) {
                                  VK_PIPELINE_STAGE_HOST_BIT,
                              VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
     }
+    // rpj reprojection (037): snapshot the history this slot will gather from, warp it into the current
+    // frame's geometry through the MV ring, and point the feature gather at the rectified buffer with
+    // identity MV. The mvcopy runs on every gather frame (the ring must stay complete); the warp only
+    // when a usable history exists (content seq known, age within the ring).
+    const bool use_rpj = g.rpj && g.gather && g.hist_source_seq > 0 && slot.source_seq > g.hist_source_seq &&
+                         (slot.source_seq - g.hist_source_seq) <= 8 && motion_view != VK_NULL_HANDLE;
+    if (g.rpj && g.gather && motion_view != VK_NULL_HANDLE) {
+        {
+            VkDescriptorImageInfo info{g.sampler, motion_view, frame.motion_layout};
+            VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+            w.dstSet = g.mvcopy_set;
+            w.dstBinding = 0;
+            w.descriptorCount = 1;
+            w.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+            w.pImageInfo = &info;
+            vkUpdateDescriptorSets(g.device, 1, &w, 0, nullptr);
+        }
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g.mvcopy.pipeline);
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g.mvcopy.layout, 0, 1, &g.mvcopy_set, 0,
+                                nullptr);
+        struct {
+            uint32_t w, h, word_base;
+        } mvp{g.dims.lr_w, g.dims.lr_h, static_cast<uint32_t>((slot.source_seq & 7u) * g.dims.lr_w * g.dims.lr_h)};
+        vkCmdPushConstants(cmd, g.mvcopy.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(mvp), &mvp);
+        vkCmdDispatch(cmd, (g.dims.lr_w + 7) / 8, (g.dims.lr_h + 7) / 8, 1);
+    }
+    if (use_rpj) {
+        VkBufferCopy region{0, 0, g.hist.size};
+        vkCmdCopyBuffer(cmd, g.hist.buffer, slot.hist_snap.buffer, 1, &region);
+        {
+            VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+            mb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+            mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+            vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                 VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
+        }
+        {
+            VkDescriptorImageInfo info{g.sampler, color_view, frame.lr_color_layout};
+            VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+            w.dstSet = slot.reproject_set;
+            w.dstBinding = 3;
+            w.descriptorCount = 1;
+            w.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+            w.pImageInfo = &info;
+            vkUpdateDescriptorSets(g.device, 1, &w, 0, nullptr);
+        }
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g.reproject.pipeline);
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g.reproject.layout, 0, 1,
+                                &slot.reproject_set, 0, nullptr);
+        struct {
+            uint32_t in_w, in_h, lr_w, lr_h, seq_from, seq_to;
+            float mv_scale_x, mv_scale_y, expo;
+        } rp{g.dims.out_w, g.dims.out_h, g.dims.lr_w, g.dims.lr_h,
+             static_cast<uint32_t>(g.hist_source_seq), static_cast<uint32_t>(slot.source_seq),
+             frame.mv_scale_x, frame.mv_scale_y, frame.exposure};
+        vkCmdPushConstants(cmd, g.reproject.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(rp), &rp);
+        vkCmdDispatch(cmd, (g.dims.out_w + 7) / 8, (g.dims.out_h + 7) / 8, 1);
+        {
+            VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+            mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+            mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+            vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                 VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
+        }
+    }
+    if (use_rpj) {
+        // rpj diagnostic (037 bring-up): throttled host readback of a few rectified words (lag is fine).
+        static uint32_t s_rpj_tick = 0;
+        if (++s_rpj_tick >= 600) {
+            s_rpj_tick = 0;
+            auto nonzero = [](const void* p, size_t words) {
+                const auto* w = static_cast<const volatile uint32_t*>(p);
+                size_t n = 0;
+                for (size_t i = 0; i < words; ++i)
+                    if (w[i] != 0) ++n;
+                return n;
+            };
+            const size_t scan = 8192;
+            CYP_LOGI(kTag,
+                     "rpj-diag: seq %llu <- hist %llu | nonzero/%zu: rect %zu snap %zu hist %zu slot_in %zu",
+                     static_cast<unsigned long long>(slot.source_seq),
+                     static_cast<unsigned long long>(g.hist_source_seq), scan,
+                     nonzero(slot.rect.mapped, scan), nonzero(slot.hist_snap.mapped, scan),
+                     nonzero(g.hist.mapped, scan), nonzero(slot.in.mapped, scan));
+        }
+    }
+    if (g.rpj) {
+        // Feature binding 3 follows the mode: rectified buffer under rpj, the global history otherwise
+        // (it may still point at a rect from an earlier rpj frame).
+        VkDescriptorBufferInfo binf{use_rpj ? slot.rect.buffer : g.hist.buffer, 0, VK_WHOLE_SIZE};
+        VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+        w.dstSet = slot.feature_set;
+        w.dstBinding = 3;
+        w.descriptorCount = 1;
+        w.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        w.pBufferInfo = &binf;
+        vkUpdateDescriptorSets(g.device, 1, &w, 0, nullptr);
+    }
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g.feature.pipeline);
     vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g.feature.layout, 0, 1, &slot.feature_set, 0, nullptr);
     // History gather stays off until the reprojection pass lands: measured on the device, gathering from the raw
@@ -2086,10 +2238,15 @@ bool run_frame(VkCommandBuffer cmd, const Frame& frame) {
                                  1, &mb, 0, nullptr, 0, nullptr);
         }
     }
+    // The mvstats block above rebinds pipeline+set to its own; restore the feature pair before dispatch
+    // (without this, gather-mode frames dispatched the mvstats shader with the feature set - slot.in was
+    // never written and the model consumed stale zeros: black frames, 037 bring-up find).
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g.feature.pipeline);
+    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g.feature.layout, 0, 1, &slot.feature_set, 0, nullptr);
     FeaturePush fp{frame.jitter_x, frame.jitter_y, g.gather ? 0.0f : 1.0f, frame.exposure, 0.0f,
-                   frame.mv_scale_x * hist_age * (g.gather ? g.gather_scale : 1.0f),
-                   frame.mv_scale_y * hist_age * (g.gather ? g.gather_scale : 1.0f), g.dims.out_w, g.dims.out_h,
-                   g.dims.lr_w, g.dims.lr_h};
+                   use_rpj ? 0.0f : frame.mv_scale_x * hist_age * (g.gather ? g.gather_scale : 1.0f),
+                   use_rpj ? 0.0f : frame.mv_scale_y * hist_age * (g.gather ? g.gather_scale : 1.0f),
+                   g.dims.out_w, g.dims.out_h, g.dims.lr_w, g.dims.lr_h};
     vkCmdPushConstants(cmd, g.feature.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(fp), &fp);
     vkCmdDispatch(cmd, (g.dims.lr_w + 7) / 8, (g.dims.lr_h + 7) / 8, 1);
     {

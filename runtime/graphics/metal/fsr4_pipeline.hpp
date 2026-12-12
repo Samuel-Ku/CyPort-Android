@@ -37,6 +37,7 @@ struct Init {
     bool gpu_timing = false;   // 007: per-pass GPU timestamps in run_frame (off unless profiled)
     bool file_transport = false;  // file-mediated doorbell transport (034): slots as shared-storage files
                                   // instead of the TCP bridge; daemon must run --file-serve
+    bool rpj = false;             // MV-ring reprojection feeds the feature gather (037); requires gather
 };
 
 // Creates the state, the compute pipelines and the two AHardwareBuffers. Returns false (with a logged reason) when
