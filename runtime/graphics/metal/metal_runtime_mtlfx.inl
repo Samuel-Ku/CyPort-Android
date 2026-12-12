@@ -1054,7 +1054,9 @@ void encode(CypMTLFXScaler* s, CypMTLCommandBuffer* cb) {
                 cfg.physical = g_vk->physical_device();
                 cfg.queue = g_vk->graphics_queue();
                 cfg.queue_family = g_vk->graphics_queue_family();
-                cfg.arm = fsr4::Arm::Arm1080p;
+                // The arm follows the output the game asked for: 720p output uses the 720p model (640x360 in,
+                // measured 4.7 ms on the HTP), everything else the 1080p one. matches() still gates the routing.
+                cfg.arm = (out_w == 1280 && out_h == 720) ? fsr4::Arm::Arm720p : fsr4::Arm::Arm1080p;
                 fsr4::init(cfg);
             }
             if (fsr4::ready() && fsr4::matches(static_cast<uint32_t>(s->color->width),
