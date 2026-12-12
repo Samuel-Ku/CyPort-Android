@@ -32,6 +32,7 @@ struct Init {
     Arm arm = Arm::Arm1080p;
     bool rcas_direct = false;  // RCAS writes the seam output image directly (skips the present copy pass)
     bool compact = false;      // daemon replies with channels 0-3 only (013): half the output transfer
+    bool gather = false;       // history gather on (025 device MV test): feature reset=0, full post+reply
     bool gpu_timing = false;   // 007: per-pass GPU timestamps in run_frame (off unless profiled)
 };
 

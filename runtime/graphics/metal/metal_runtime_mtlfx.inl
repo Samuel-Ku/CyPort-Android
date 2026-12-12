@@ -1060,6 +1060,7 @@ void encode(CypMTLFXScaler* s, CypMTLCommandBuffer* cb) {
                 cfg.arm = (out_w == 1280 && out_h == 720) ? fsr4::Arm::Arm720p : fsr4::Arm::Arm1080p;
                 cfg.rcas_direct = ::access("/storage/emulated/0/Download/games/cyport_fsr4_rcas_direct", F_OK) == 0;
                 cfg.compact = ::access("/storage/emulated/0/Download/games/cyport_fsr4_compact", F_OK) == 0;
+                cfg.gather = ::access("/storage/emulated/0/Download/games/cyport_fsr4_gather", F_OK) == 0;
                 cfg.gpu_timing = ::access("/storage/emulated/0/Download/games/cyport_fsr4_timing", F_OK) == 0;
                 fsr4::init(cfg);
             }

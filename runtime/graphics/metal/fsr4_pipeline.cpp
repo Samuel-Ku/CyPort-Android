@@ -195,6 +195,7 @@ struct State {
     Pipeline feature, post, post_lite, post_compact, rcas, rcas_direct, rcas_direct16, present, present16, stamp;
     bool direct_rcas = false;  // from Init: RCAS writes the output image directly, skipping present
     bool compact = false;      // from Init: daemon replies with channels 0-3 only (013)
+    bool gather = false;       // from Init: history gather enabled (025 device MV test); implies full reply+post
 
     // The bridge worker: waits for stamped slots, polls the stamp word, does the TCP round trip, marks slots ready.
     struct Job {
@@ -740,7 +741,8 @@ bool init(const Init& cfg) {
     g.queue = cfg.queue;
     g.queue_family = cfg.queue_family;
     g.direct_rcas = cfg.rcas_direct;
-    g.compact = cfg.compact;
+    g.compact = cfg.compact && !cfg.gather;  // gather needs the recurrent channels: compact cannot coexist
+    g.gather = cfg.gather;
     g.timing_enabled = cfg.gpu_timing;
     if (g.timing_enabled) {
         VkPhysicalDeviceProperties props{};
@@ -1662,7 +1664,7 @@ bool run_frame(VkCommandBuffer cmd, const Frame& frame) {
     // forced reset also disables the recurrent feedback (feat_px then uses rec=0), so under this mode the model
     // output above is computed and written by post but read by nobody - re-enabling gather needs MV calibration
     // and a source-age check first, not just flipping this.
-    FeaturePush fp{frame.jitter_x, frame.jitter_y, 1.0f, frame.exposure, 0.0f,
+    FeaturePush fp{frame.jitter_x, frame.jitter_y, g.gather ? 0.0f : 1.0f, frame.exposure, 0.0f,
                    frame.mv_scale_x, frame.mv_scale_y, g.dims.out_w, g.dims.out_h, g.dims.lr_w, g.dims.lr_h};
     vkCmdPushConstants(cmd, g.feature.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(fp), &fp);
     vkCmdDispatch(cmd, (g.dims.lr_w + 7) / 8, (g.dims.lr_h + 7) / 8, 1);
@@ -1721,11 +1723,13 @@ bool run_frame(VkCommandBuffer cmd, const Frame& frame) {
         vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_HOST_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                              VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
     }
-    // Live path post: compact variant when the daemon replies compact (013), else lite (no recurrent write:
-    // the forced-reset feature never reads it back). Both read channels 0-3 only.
+    // Live path post: full post when gathering (it must write the recurrent state the feature reads back),
+    // compact variant when the daemon replies compact (013), else lite (no recurrent write: the
+    // forced-reset feature never reads it back). Compact and lite read channels 0-3 only.
     {
-        const Pipeline& post_pipe = g.compact ? g.post_compact : g.post_lite;
-        const VkDescriptorSet post_set = g.compact ? ready.post_compact_set : ready.post_lite_set;
+        const Pipeline& post_pipe = g.gather ? g.post : (g.compact ? g.post_compact : g.post_lite);
+        const VkDescriptorSet post_set =
+            g.gather ? ready.post_set : (g.compact ? ready.post_compact_set : ready.post_lite_set);
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, post_pipe.pipeline);
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, post_pipe.layout, 0, 1, &post_set, 0, nullptr);
     }
