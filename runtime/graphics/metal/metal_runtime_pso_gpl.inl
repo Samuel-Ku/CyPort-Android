@@ -1,3 +1,5 @@
+#include <dirent.h>
+
 // Pipeline libraries and background pipeline compiles (0.1.270). Included by metal_runtime_pso_library.inl after
 // compile_graphics_pipeline_for_rp, before dev_new_render_pso.
 //
@@ -42,6 +44,40 @@ thread_local bool t_bg_worker = false;
 std::atomic<uint64_t> g_bg_jobs_high{0}, g_bg_jobs_low{0}, g_bg_done_high{0}, g_bg_done_low{0};
 std::atomic<uint64_t> g_bg_busy_ns{0}, g_bg_cancelled{0}, g_bg_max_queue{0};
 
+// Thermal gate for LOW-priority background compiles (029 session evidence: compile bursts land exactly in the
+// stall windows and compete with game threads for thermally throttled cores - zones were pinned at the 95 C trip
+// during the worst clusters). When the hottest thermal zone is at/above the gate, low jobs wait instead of
+// dequeuing; HIGH jobs (a compute pipeline a dispatch is about to need) always run - starving those would just
+// move the compile onto the game thread. The check reads /sys/class/thermal once per second (cached), so the
+// mutex-held cost is bounded; on devices without readable zones it never throttles.
+bool bg_thermally_throttled() {
+    static std::atomic<int64_t> s_last_check_ns{0};
+    static std::atomic<bool> s_throttled{false};
+    const int64_t now = steady_now_ns();
+    if (now - s_last_check_ns.load(std::memory_order_relaxed) < 1'000'000'000) {
+        return s_throttled.load(std::memory_order_relaxed);
+    }
+    s_last_check_ns.store(now, std::memory_order_relaxed);
+    int hottest = 0;
+    DIR* d = opendir("/sys/class/thermal");
+    if (d) {
+        while (const dirent* e = readdir(d)) {
+            if (std::strncmp(e->d_name, "thermal_zone", 12) != 0) continue;
+            char path[256];
+            std::snprintf(path, sizeof(path), "/sys/class/thermal/%s/temp", e->d_name);
+            if (FILE* f = std::fopen(path, "r")) {
+                int v = 0;
+                if (std::fscanf(f, "%d", &v) == 1 && v > hottest) hottest = v;
+                std::fclose(f);
+            }
+        }
+        closedir(d);
+    }
+    const bool throttled = hottest >= 92000;  // millidegrees: 92 C, just under the 95 C trip seen in sessions
+    s_throttled.store(throttled, std::memory_order_relaxed);
+    return throttled;
+}
+
 void bg_worker(uint32_t index) {
     char name[16];
     std::snprintf(name, sizeof(name), "cyp-bgpso-%u", index);
@@ -53,17 +89,24 @@ void bg_worker(uint32_t index) {
         BgJob job;
         {
             std::unique_lock lock(g_bg_mtx);
-            g_bg_work_cv.wait(lock, [] {
-                return g_bg_stopped || !g_bg_high.empty() || (!g_bg_low.empty() && g_bg_running_low == 0);
-            });
-            if (g_bg_stopped) return;
-            if (!g_bg_high.empty()) {
-                job = std::move(g_bg_high.front());
-                g_bg_high.pop_front();
-            } else {
-                job = std::move(g_bg_low.front());
-                g_bg_low.pop_front();
-                ++g_bg_running_low;
+            for (;;) {
+                if (g_bg_stopped) return;
+                if (!g_bg_high.empty()) {
+                    job = std::move(g_bg_high.front());
+                    g_bg_high.pop_front();
+                    break;
+                }
+                if (!g_bg_low.empty() && g_bg_running_low == 0) {
+                    if (bg_thermally_throttled()) {
+                        g_bg_work_cv.wait_for(lock, std::chrono::milliseconds(250));
+                        continue;
+                    }
+                    job = std::move(g_bg_low.front());
+                    g_bg_low.pop_front();
+                    ++g_bg_running_low;
+                    break;
+                }
+                g_bg_work_cv.wait(lock);
             }
             ++g_bg_running;
             g_bg_running_owners.insert(job.owner);
