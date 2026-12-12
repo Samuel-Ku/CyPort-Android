@@ -11,8 +11,8 @@ android {
         applicationId = "com.cyport.android"
         minSdk = 31
         targetSdk = 35
-        versionCode = 423
-        versionName = "0.1.423-bringup"
+        versionCode = 424
+        versionName = "0.1.424-bringup"
 
         ndk {
             abiFilters += listOf("arm64-v8a")

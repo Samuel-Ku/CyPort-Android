@@ -8,6 +8,8 @@
 #include <sys/un.h>
 #include <poll.h>
 #include <sys/mman.h>
+#include <fcntl.h>
+#include <sys/stat.h>
 #if defined(__has_include) && __has_include("QnnInterface.h")
 #include <dlfcn.h>
 #include "QnnBackend.h"
@@ -1293,6 +1295,31 @@ bool init(const Init& cfg) {
         }
     }
 #endif
+    // File-mediated transport probe (033 follow-up, marker-gated): mmap a shared-storage file
+    // MAP_SHARED, read the seq word the shell side planted, write seq+1000 as ack. Decides whether
+    // the doorbell can live in a regular file (mmap on sdcardfs/FUSE may fail or not be coherent).
+    if (::access("/storage/emulated/0/Download/games/cyport_file_probe", F_OK) == 0) {
+        const char* path = "/storage/emulated/0/Download/games/zc_shared.bin";
+        const int fd = ::open(path, O_RDWR);
+        if (fd < 0) {
+            CYP_LOGW(kTag, "file-probe: open %s errno=%d (%s)", path, errno, std::strerror(errno));
+        } else {
+            struct stat st {};
+            const size_t bytes = (::fstat(fd, &st) == 0 && st.st_size > 0) ? static_cast<size_t>(st.st_size) : 0;
+            void* base = bytes ? ::mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0) : MAP_FAILED;
+            if (base == MAP_FAILED) {
+                CYP_LOGW(kTag, "file-probe: mmap %zu bytes errno=%d (%s)", bytes, errno, std::strerror(errno));
+            } else {
+                const uint32_t seq = *reinterpret_cast<volatile uint32_t*>(base);
+                *reinterpret_cast<volatile uint32_t*>(static_cast<char*>(base) + 64) = seq + 1000;
+                __sync_synchronize();
+                ::msync(base, 4096, MS_SYNC);
+                CYP_LOGI(kTag, "file-probe: mmap ok (%zu bytes), seq=%u, ack=%u written at +64", bytes, seq, seq + 1000);
+                ::munmap(base, bytes);
+            }
+            ::close(fd);
+        }
+    }
     start_worker();
     g.is_ready = true;
     CYP_LOGI(kTag, "pipeline ready: arm %s, %ux%u -> %ux%u, NPU buffers in %.1f MB out %.1f MB (x%d slots)",
