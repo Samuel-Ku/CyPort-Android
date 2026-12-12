@@ -30,6 +30,7 @@ struct Init {
     VkQueue queue = VK_NULL_HANDLE;
     uint32_t queue_family = 0;
     Arm arm = Arm::Arm1080p;
+    bool rcas_direct = false;  // RCAS writes the seam output image directly (skips the present copy pass)
 };
 
 // Creates the state, the compute pipelines and the two AHardwareBuffers. Returns false (with a logged reason) when

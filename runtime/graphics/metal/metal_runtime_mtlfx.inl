@@ -1057,6 +1057,7 @@ void encode(CypMTLFXScaler* s, CypMTLCommandBuffer* cb) {
                 // The arm follows the output the game asked for: 720p output uses the 720p model (640x360 in,
                 // measured 4.7 ms on the HTP), everything else the 1080p one. matches() still gates the routing.
                 cfg.arm = (out_w == 1280 && out_h == 720) ? fsr4::Arm::Arm720p : fsr4::Arm::Arm1080p;
+                cfg.rcas_direct = ::access("/storage/emulated/0/Download/games/cyport_fsr4_rcas_direct", F_OK) == 0;
                 fsr4::init(cfg);
             }
             if (fsr4::ready() && fsr4::matches(static_cast<uint32_t>(s->color->width),

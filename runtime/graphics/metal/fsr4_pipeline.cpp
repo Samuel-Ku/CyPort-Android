@@ -40,6 +40,15 @@ const uint32_t kFsr4PresentSpv[] = {
 const uint32_t kFsr4Present16Spv[] = {
 #include "shaders/fsr4_present16.spv.inc"
 };
+const uint32_t kFsr4PostLiteSpv[] = {
+#include "shaders/fsr4_post_lite.spv.inc"
+};
+const uint32_t kFsr4RcasDirectSpv[] = {
+#include "shaders/fsr4_rcas_direct.spv.inc"
+};
+const uint32_t kFsr4RcasDirect16Spv[] = {
+#include "shaders/fsr4_rcas_direct16.spv.inc"
+};
 const uint32_t kFsr4StampSpv[] = {
 #include "shaders/fsr4_stamp.spv.inc"
 };
@@ -153,6 +162,7 @@ struct State {
         Buffer post_params;
         VkDescriptorSet feature_set = VK_NULL_HANDLE;
         VkDescriptorSet post_set = VK_NULL_HANDLE;
+        VkDescriptorSet post_lite_set = VK_NULL_HANDLE;
         std::atomic<int> state{static_cast<int>(SlotState::Free)};
         uint32_t counter = 0;  // stamp value of the last job recorded into this slot (render thread only)
         uint64_t source_seq = 0;  // global source-frame sequence of this slot's feature (render thread only)
@@ -172,8 +182,11 @@ struct State {
     static constexpr int kPresentSets = 8;
     VkDescriptorSet present_sets[2][kPresentSets] = {};
     uint32_t present_seq = 0;  // render thread only
+    VkDescriptorSet rcas_direct_sets[2][kPresentSets] = {};  // [format variant][ring], like present_sets
+    uint32_t rcas_direct_seq = 0;  // render thread only
 
-    Pipeline feature, post, rcas, present, present16, stamp;
+    Pipeline feature, post, post_lite, rcas, rcas_direct, rcas_direct16, present, present16, stamp;
+    bool direct_rcas = false;  // from Init: RCAS writes the output image directly, skipping present
 
     // The bridge worker: waits for stamped slots, polls the stamp word, does the TCP round trip, marks slots ready.
     struct Job {
@@ -699,6 +712,7 @@ bool init(const Init& cfg) {
     g.physical = cfg.physical;
     g.queue = cfg.queue;
     g.queue_family = cfg.queue_family;
+    g.direct_rcas = cfg.rcas_direct;
     g.dims = kDims[cfg.arm == Arm::Arm720p ? 1 : 0];
 
     const uint32_t lr_w = g.dims.lr_w, lr_h = g.dims.lr_h, out_w = g.dims.out_w, out_h = g.dims.out_h;
@@ -796,7 +810,12 @@ bool init(const Init& cfg) {
     if (!create_pipeline(kFsr4FeaturesSpv, sizeof(kFsr4FeaturesSpv), feature_types, sizeof(FeaturePush),
                          g.feature) ||
         !create_pipeline(kFsr4PostSpv, sizeof(kFsr4PostSpv), post_types, sizeof(PostPush), g.post) ||
+        !create_pipeline(kFsr4PostLiteSpv, sizeof(kFsr4PostLiteSpv), post_types, sizeof(PostPush), g.post_lite) ||
         !create_pipeline(kFsr4RcasSpv, sizeof(kFsr4RcasSpv), rcas_types, sizeof(RcasPush), g.rcas) ||
+        !create_pipeline(kFsr4RcasDirectSpv, sizeof(kFsr4RcasDirectSpv),
+                         {st[0], VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, st[0]}, sizeof(RcasPush), g.rcas_direct) ||
+        !create_pipeline(kFsr4RcasDirect16Spv, sizeof(kFsr4RcasDirect16Spv),
+                         {st[0], VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, st[0]}, sizeof(RcasPush), g.rcas_direct16) ||
         !create_pipeline(kFsr4PresentSpv, sizeof(kFsr4PresentSpv),
                          {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE}, 8, g.present) ||
         !create_pipeline(kFsr4Present16Spv, sizeof(kFsr4Present16Spv),
@@ -808,12 +827,13 @@ bool init(const Init& cfg) {
 
     // Pool budget with kPresentSets=8 and three sampler bindings per feature set (023/017): feature sets take
     // 3 CIS each (12), present sets take 16 sets x (1 buffer + 1 image), post sets take 1 storage image each (4).
-    VkDescriptorPoolSize sizes[4] = {{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 96},
+    // Plus post_lite sets (same bindings as post) and, when RCAS-direct output is enabled, its ring sets.
+    VkDescriptorPoolSize sizes[4] = {{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 144},
                                      {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 12},
-                                     {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 24},
+                                     {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 48},
                                      {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 4}};
     VkDescriptorPoolCreateInfo pci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
-    pci.maxSets = 32;
+    pci.maxSets = 56;
     pci.poolSizeCount = 4;
     pci.pPoolSizes = sizes;
     if (vkCreateDescriptorPool(g.device, &pci, nullptr, &g.pool) != VK_SUCCESS) return false;
@@ -825,6 +845,8 @@ bool init(const Init& cfg) {
         if (vkAllocateDescriptorSets(g.device, &ai, &g.slots[i].feature_set) != VK_SUCCESS) return false;
         ai.pSetLayouts = &g.post.set_layout;
         if (vkAllocateDescriptorSets(g.device, &ai, &g.slots[i].post_set) != VK_SUCCESS) return false;
+        ai.pSetLayouts = &g.post_lite.set_layout;
+        if (vkAllocateDescriptorSets(g.device, &ai, &g.slots[i].post_lite_set) != VK_SUCCESS) return false;
     }
     ai.pSetLayouts = &g.rcas.set_layout;
     if (vkAllocateDescriptorSets(g.device, &ai, &g.rcas.set) != VK_SUCCESS) return false;
@@ -832,6 +854,12 @@ bool init(const Init& cfg) {
         ai.pSetLayouts = &(v == 0 ? g.present.set_layout : g.present16.set_layout);
         for (int i = 0; i < State::kPresentSets; ++i) {
             if (vkAllocateDescriptorSets(g.device, &ai, &g.present_sets[v][i]) != VK_SUCCESS) return false;
+        }
+    }
+    for (int v = 0; v < 2; ++v) {
+        ai.pSetLayouts = &(v == 0 ? g.rcas_direct.set_layout : g.rcas_direct16.set_layout);
+        for (int i = 0; i < State::kPresentSets; ++i) {
+            if (vkAllocateDescriptorSets(g.device, &ai, &g.rcas_direct_sets[v][i]) != VK_SUCCESS) return false;
         }
     }
     ai.pSetLayouts = &g.stamp.set_layout;
@@ -927,9 +955,34 @@ bool init(const Init& cfg) {
             vkUpdateDescriptorSets(g.device, 1, &w, 0, nullptr);
         }
         bind_storage(slot.post_set, 8, slot.post_params);
+        // Post-lite carries the identical bindings (recurrent image bound but never written by its shader).
+        bind_storage(slot.post_lite_set, 0, slot.out);
+        bind_storage(slot.post_lite_set, 1, g.disto);
+        bind_storage(slot.post_lite_set, 2, slot.rpj);
+        bind_storage(slot.post_lite_set, 3, g.outf);
+        bind_storage(slot.post_lite_set, 4, g.hist);
+        bind_storage(slot.post_lite_set, 5, g.out8);
+        bind_storage(slot.post_lite_set, 6, slot.mulr);
+        {
+            VkDescriptorImageInfo info{nullptr, g.rec_view, VK_IMAGE_LAYOUT_GENERAL};
+            VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+            w.dstSet = slot.post_lite_set;
+            w.dstBinding = 7;
+            w.descriptorCount = 1;
+            w.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+            w.pImageInfo = &info;
+            vkUpdateDescriptorSets(g.device, 1, &w, 0, nullptr);
+        }
+        bind_storage(slot.post_lite_set, 8, slot.post_params);
     }
     for (int v = 0; v < 2; ++v) {
         for (int i = 0; i < State::kPresentSets; ++i) bind_storage(g.present_sets[v][i], 0, g.out8);
+    }
+    for (int v = 0; v < 2; ++v) {
+        for (int i = 0; i < State::kPresentSets; ++i) {
+            bind_storage(g.rcas_direct_sets[v][i], 0, g.hist);
+            bind_storage(g.rcas_direct_sets[v][i], 2, g.outf);
+        }
     }
     bind_storage(g.stamp.set, 0, g.stamp_buf);
     // RCAS: hist in, out8, outf.
@@ -1004,7 +1057,8 @@ void shutdown() {
     if (g.scratch_fence) vkDestroyFence(g.device, g.scratch_fence, nullptr);
     if (g.scratch_pool) vkDestroyCommandPool(g.device, g.scratch_pool, nullptr);
     if (g.sampler) vkDestroySampler(g.device, g.sampler, nullptr);
-    for (Pipeline* p : {&g.feature, &g.post, &g.rcas, &g.present, &g.present16, &g.stamp}) {
+    for (Pipeline* p : {&g.feature, &g.post, &g.post_lite, &g.rcas, &g.rcas_direct, &g.rcas_direct16, &g.present,
+                       &g.present16, &g.stamp}) {
         if (p->pipeline) vkDestroyPipeline(g.device, p->pipeline, nullptr);
         if (p->layout) vkDestroyPipelineLayout(g.device, p->layout, nullptr);
         if (p->set_layout) vkDestroyDescriptorSetLayout(g.device, p->set_layout, nullptr);
@@ -1016,13 +1070,21 @@ void shutdown() {
     g.dims = ArmDims{};
     g.feature = Pipeline{};
     g.post = Pipeline{};
+    g.post_lite = Pipeline{};
     g.rcas = Pipeline{};
+    g.rcas_direct = Pipeline{};
+    g.rcas_direct16 = Pipeline{};
+    g.direct_rcas = false;
     g.present = Pipeline{};
     g.present16 = Pipeline{};
     g.stamp = Pipeline{};
     for (int v = 0; v < 2; ++v) {
         for (int i = 0; i < State::kPresentSets; ++i) g.present_sets[v][i] = VK_NULL_HANDLE;
     }
+    for (int v = 0; v < 2; ++v) {
+        for (int i = 0; i < State::kPresentSets; ++i) g.rcas_direct_sets[v][i] = VK_NULL_HANDLE;
+    }
+    g.rcas_direct_seq = 0;
     g.present_seq = 0;
     g.next_source_seq = 0;
     g.last_posted_seq = 0;
@@ -1436,8 +1498,10 @@ bool run_frame(VkCommandBuffer cmd, const Frame& frame) {
         vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_HOST_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                              VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
     }
-    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g.post.pipeline);
-    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g.post.layout, 0, 1, &ready.post_set, 0, nullptr);
+    // Live path uses the lite post (no recurrent write: the forced-reset feature never reads it back).
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g.post_lite.pipeline);
+    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g.post_lite.layout, 0, 1, &ready.post_lite_set, 0,
+                            nullptr);
     vkCmdDispatch(cmd, (g.dims.out_w + 7) / 8, (g.dims.out_h + 7) / 8, 1);
     {
         VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
@@ -1446,9 +1510,29 @@ bool run_frame(VkCommandBuffer cmd, const Frame& frame) {
         vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1,
                              &mb, 0, nullptr, 0, nullptr);
     }
+    RcasPush rp{frame.exposure, frame.sharpness, 0.0f, g.dims.out_w, g.dims.out_h};
+    if (g.direct_rcas) {
+        // RCAS writes the seam's output image directly (same quantization/exposure as the out8 path), which
+        // removes the present pass and its SSBO round trip. Sets rotate like the present sets.
+        const int variant = frame.out_format == VK_FORMAT_R16G16B16A16_SFLOAT ? 1 : 0;
+        const Pipeline& pipe = variant ? g.rcas_direct16 : g.rcas_direct;
+        VkDescriptorSet rcas_direct_set = g.rcas_direct_sets[variant][g.rcas_direct_seq % State::kPresentSets];
+        ++g.rcas_direct_seq;
+        VkDescriptorImageInfo info{nullptr, out_view2d, VK_IMAGE_LAYOUT_GENERAL};
+        VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+        w.dstSet = rcas_direct_set;
+        w.dstBinding = 1;
+        w.descriptorCount = 1;
+        w.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+        w.pImageInfo = &info;
+        vkUpdateDescriptorSets(g.device, 1, &w, 0, nullptr);
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe.pipeline);
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe.layout, 0, 1, &rcas_direct_set, 0, nullptr);
+        vkCmdPushConstants(cmd, pipe.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(rp), &rp);
+        vkCmdDispatch(cmd, (g.dims.out_w + 7) / 8, (g.dims.out_h + 7) / 8, 1);
+    } else {
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g.rcas.pipeline);
     vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g.rcas.layout, 0, 1, &g.rcas.set, 0, nullptr);
-    RcasPush rp{frame.exposure, frame.sharpness, 0.0f, g.dims.out_w, g.dims.out_h};
     vkCmdPushConstants(cmd, g.rcas.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(rp), &rp);
     vkCmdDispatch(cmd, (g.dims.out_w + 7) / 8, (g.dims.out_h + 7) / 8, 1);
 
@@ -1485,6 +1569,7 @@ bool run_frame(VkCommandBuffer cmd, const Frame& frame) {
                            &present_push);
         vkCmdDispatch(cmd, (g.dims.out_w + 7) / 8, (g.dims.out_h + 7) / 8, 1);
     }
+    }  // direct_rcas / present
 
     // Keep this result as the held one for frames with no newly ready result (see held_idx). A newer ready result
     // replaces it: the previous held slot returns to the ring only now, after its last post was recorded frames
