@@ -1,0 +1,36 @@
+// MV dump statistics (048 candidate 2): per-frame magnitude/sign summary of the raw motion field the
+// FSR4 feature pass samples, reduced with atomics so the host can read facts instead of guessing
+// units/sign/pairing. Binding 0 is the same sampled motion texture the feature pass reads; binding 1
+// is 8 ints: max|x| bits, max|y| bits, neg-x count, neg-y count, nonzero count, texel count,
+// centre-x float bits, centre-y float bits. pc.clear=1: invocation (0,0,0) zeroes all.
+#version 450
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(binding = 0) uniform sampler2D u_motion;
+layout(binding = 1, std430) buffer Stats { int v[8]; };
+layout(push_constant) uniform Push {
+    uint w;
+    uint h;
+    uint clear;
+} pc;
+
+void main() {
+    if (pc.clear != 0u) {
+        if (gl_GlobalInvocationID.x == 0u && gl_GlobalInvocationID.y == 0u && gl_GlobalInvocationID.z == 0u) {
+            for (int i = 0; i < 8; ++i) v[i] = 0;
+        }
+        return;
+    }
+    const uvec2 pos = gl_GlobalInvocationID.xy;
+    if (pos.x >= pc.w || pos.y >= pc.h) return;
+    const vec2 mv = texelFetch(u_motion, ivec2(pos), 0).xy;
+    atomicMax(v[0], int(floatBitsToUint(mv.x) & 0x7fffffffu));
+    atomicMax(v[1], int(floatBitsToUint(mv.y) & 0x7fffffffu));
+    if (mv.x < 0.0) atomicAdd(v[2], 1);
+    if (mv.y < 0.0) atomicAdd(v[3], 1);
+    if (mv.x != 0.0 || mv.y != 0.0) atomicAdd(v[4], 1);
+    atomicAdd(v[5], 1);
+    if (pos.x == pc.w / 2u && pos.y == pc.h / 2u) {
+        v[6] = floatBitsToInt(mv.x);
+        v[7] = floatBitsToInt(mv.y);
+    }
+}
