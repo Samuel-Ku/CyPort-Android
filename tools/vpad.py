@@ -294,18 +294,28 @@ def menu_focus_is_kontynuuj():
     return n > 100
 
 
-def bench_flow():
+def bench_flow(package="com.cyport.android", upscaler="fsr4"):
     """Cold start to benchmark results, mirroring the proven manual sequence (2026-12-12 12:13-12:17):
     launch -> tap START -> ~30 s -> A (title) -> ~50 s load -> main menu -> fresh-pad down x3 + A
     (USTAWIENIA) -> RB x4 (WIDEO) -> up x6 -> A (confirm dialog) -> A (run) -> heavy pacing windows.
     Pacing 'menu' heuristics are NOT trusted: the title, loading and menu all showed 21-61 draws/frame."""
-    print("launching launcher...")
-    shell("am force-stop com.cyport.android; sleep 1")
-    shell("echo -n fsr4 > /storage/emulated/0/Download/games/cyport_upscaler")
+    print(f"launching launcher ({package}, upscaler={upscaler})...")
+    shell(f"am force-stop {package}; sleep 1")
+    shell(f"echo -n {upscaler} > /storage/emulated/0/Download/games/cyport_upscaler")
     adb("logcat", "-c")
-    shell("am start -n com.cyport.android/.MainActivity")
-    time.sleep(6)
-    tap(600, 1254)  # launcher START
+    shell(f"am start -n {package}/.MainActivity")
+    # Wait until the launcher window is actually the resumed activity before tapping START (a tap sent
+    # during the launch splash is lost, which silently no-ops the whole flow).
+    t0 = time.time()
+    while time.time() - t0 < 40:
+        r = adb("shell", "dumpsys activity activities 2>/dev/null | grep -m1 topResumedActivity")
+        if f"{package}/.MainActivity" in r.stdout or f"{package}/com.cyport.android.MainActivity" in r.stdout:
+            break
+        time.sleep(2)
+    time.sleep(3)
+    tap(134, 2447)  # GRA tab (the launcher restores the last-used tab; START lives there)
+    time.sleep(1)
+    tap(600, 1325)  # launcher START button centre
     # Title advance: with a gamepad connected the prompt asks for Start (the ≡ glyph) - proven on device
     # 2026-12-12 (menu within seconds). A also worked once when touch was the active device. Detect the
     # title by its prompt box pixels (screencap_red_fraction > 5%); boot splash and menu both score ~0,
@@ -393,10 +403,12 @@ def main():
     s = sub.add_parser("seq"); s.add_argument("sequence")
     st = sub.add_parser("stick"); st.add_argument("values", nargs=4, type=int)
     b = sub.add_parser("bench"); b.add_argument("--wait-title", type=int, default=90)
+    b.add_argument("--package", default="com.cyport.android")
+    b.add_argument("--upscaler", default="fsr4")
     args = ap.parse_args()
     SERIAL = args.serial
     if args.op == "bench":
-        bench_flow()  # drives its own fresh pads per step
+        bench_flow(package=args.package, upscaler=args.upscaler)  # drives its own fresh pads per step
         return
     pad = Pad()
     try:
