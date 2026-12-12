@@ -57,6 +57,7 @@ namespace {
 constexpr const char* kSocketName = "cyport_npu_upscaler";  // abstract namespace (no filesystem type to pass)
 const char* g_context_file = nullptr;  // --context: load this HTP context binary instead of composing the model
 uint32_t g_corner = 0x50;              // --corner: HTP voltage corner (0x30 SVS2, 0x40 SVS, 0x50 SVS+, 0x60 NOM)
+const char* g_power_profile = "fixed";  // --power-profile: fixed (default) | eco | turbo (NeuralScale-style ranges)
 
 struct Arm {
     const char* model;
@@ -409,32 +410,55 @@ struct Npu {
             infra->infraType == QNN_HTP_DEVICE_INFRASTRUCTURE_TYPE_PERF) {
             uint32_t power_id = 0;
             if (infra->perfInfra.createPowerConfigId(0, 0, &power_id) == 0) {
+                // Profiles (NeuralScale fsr4_qnn.c shapes, adapted to this SDK): fixed = the historical
+                // single-corner vote; eco/turbo let DCVS move inside a corner range with HMX timeout.
+                const bool eco = std::strcmp(g_power_profile, "eco") == 0;
+                const bool turbo = std::strcmp(g_power_profile, "turbo") == 0;
+                uint32_t cmin = g_corner, ctgt = g_corner, cmax = g_corner;
+                uint32_t sleep_latency = 40, rpc_latency = 100, rpc_poll = 9999, hmx_timeout = 0;
+                if (eco) {
+                    cmin = 0x30; ctgt = 0x40; cmax = 0x60;
+                    sleep_latency = 500; rpc_latency = 500; rpc_poll = 0; hmx_timeout = 250;
+                } else if (turbo) {
+                    cmin = 0x40; ctgt = 0x80; cmax = 0xA0;
+                    sleep_latency = 100; rpc_poll = 1000; hmx_timeout = 2000;
+                }
                 QnnHtpPerfInfrastructure_DcvsV3_t dcvs = {};
                 dcvs.contextId = power_id;
                 dcvs.setDcvsEnable = 1;
-                dcvs.dcvsEnable = 0;
+                dcvs.dcvsEnable = (eco || turbo) ? 1 : 0;
+                dcvs.powerMode = eco ? QNN_HTP_PERF_INFRASTRUCTURE_POWERMODE_POWER_SAVER_MODE
+                                     : turbo ? QNN_HTP_PERF_INFRASTRUCTURE_POWERMODE_PERFORMANCE_MODE
+                                             : static_cast<QnnHtpPerfInfrastructure_PowerMode_t>(0);
                 dcvs.setSleepDisable = 1;
-                dcvs.sleepDisable = 1;
+                dcvs.sleepDisable = (eco || turbo) ? 0 : 1;
                 dcvs.setSleepLatency = 1;
-                dcvs.sleepLatency = 40;
+                dcvs.sleepLatency = sleep_latency;
                 dcvs.setBusParams = 1;
-                dcvs.busVoltageCornerMin = dcvs.busVoltageCornerTarget = dcvs.busVoltageCornerMax =
-                    static_cast<QnnHtpPerfInfrastructure_VoltageCorner_t>(g_corner);
+                dcvs.busVoltageCornerMin = static_cast<QnnHtpPerfInfrastructure_VoltageCorner_t>(cmin);
+                dcvs.busVoltageCornerTarget = static_cast<QnnHtpPerfInfrastructure_VoltageCorner_t>(ctgt);
+                dcvs.busVoltageCornerMax = static_cast<QnnHtpPerfInfrastructure_VoltageCorner_t>(cmax);
                 dcvs.setCoreParams = 1;
-                dcvs.coreVoltageCornerMin = dcvs.coreVoltageCornerTarget = dcvs.coreVoltageCornerMax =
-                    static_cast<QnnHtpPerfInfrastructure_VoltageCorner_t>(g_corner);
+                dcvs.coreVoltageCornerMin = static_cast<QnnHtpPerfInfrastructure_VoltageCorner_t>(cmin);
+                dcvs.coreVoltageCornerTarget = static_cast<QnnHtpPerfInfrastructure_VoltageCorner_t>(ctgt);
+                dcvs.coreVoltageCornerMax = static_cast<QnnHtpPerfInfrastructure_VoltageCorner_t>(cmax);
                 QnnHtpPerfInfrastructure_PowerConfig_t cfg = {};
                 cfg.option = QNN_HTP_PERF_INFRASTRUCTURE_POWER_CONFIGOPTION_DCVS_V3;
                 cfg.dcvsV3Config = dcvs;
                 QnnHtpPerfInfrastructure_PowerConfig_t rl = {};
                 rl.option = QNN_HTP_PERF_INFRASTRUCTURE_POWER_CONFIGOPTION_RPC_CONTROL_LATENCY;
-                rl.rpcControlLatencyConfig = 100;
+                rl.rpcControlLatencyConfig = rpc_latency;
                 QnnHtpPerfInfrastructure_PowerConfig_t rp = {};
                 rp.option = QNN_HTP_PERF_INFRASTRUCTURE_POWER_CONFIGOPTION_RPC_POLLING_TIME;
-                rp.rpcPollingTimeConfig = 9999;
+                rp.rpcPollingTimeConfig = rpc_poll;
+                QnnHtpPerfInfrastructure_PowerConfig_t hmx_to = {};
+                hmx_to.option = QNN_HTP_PERF_INFRASTRUCTURE_POWER_CONFIGOPTION_HMX_TIMEOUT_INTERVAL_US;
+                hmx_to.hmxTimeoutIntervalUsConfig = hmx_timeout;
                 const QnnHtpPerfInfrastructure_PowerConfig_t* cfgs[] = {&cfg, &rl, &rp, nullptr};
-                const uint64_t rc = infra->perfInfra.setPowerConfig(power_id, cfgs);
-                std::printf("HTP vote corner=0x%x rc=0x%llx (power id %u)\n", g_corner,
+                const QnnHtpPerfInfrastructure_PowerConfig_t* cfgs_hmx[] = {&cfg, &rl, &rp, &hmx_to, nullptr};
+                uint64_t rc = infra->perfInfra.setPowerConfig(power_id, (eco || turbo) ? cfgs_hmx : cfgs);
+                if (rc != 0 && (eco || turbo)) rc = infra->perfInfra.setPowerConfig(power_id, cfgs);
+                std::printf("HTP vote profile=%s corner=0x%x rc=0x%llx (power id %u)\n", g_power_profile, g_corner,
                             static_cast<unsigned long long>(rc), power_id);
             }
         }
@@ -867,6 +891,9 @@ int run(int argc, char** argv) {
     for (int i = 1; i + 1 < argc; ++i) {
         if (std::strcmp(argv[i], "--corner") == 0) {
             g_corner = static_cast<uint32_t>(std::strtoul(argv[i + 1], nullptr, 0));
+        }
+        if (std::strcmp(argv[i], "--power-profile") == 0) {
+            g_power_profile = argv[i + 1];
         }
         if (std::strcmp(argv[i], "--context") == 0) {
             g_context_file = argv[i + 1];

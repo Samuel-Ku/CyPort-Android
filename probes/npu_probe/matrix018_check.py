@@ -48,7 +48,7 @@ def parse_windows(text):
 
 
 def classify_vote(text, wins, arm):
-    m = re.search(r"HTP vote corner=(0x[0-9a-fA-F]+) rc=(0x[0-9a-fA-F]+)", text)
+    m = re.search(r"HTP vote (?:profile=\S+ )?corner=(0x[0-9a-fA-F]+) rc=(0x[0-9a-fA-F]+)", text)
     vote_rc = int(m.group(2), 16) if m else None
     npus = [w["npu_avg"] for w in wins if w["npu_avg"] > 0]
     med_npu = statistics.median(npus) if npus else None
