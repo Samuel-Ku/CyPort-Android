@@ -99,7 +99,12 @@ constexpr uint32_t kImplNpu = 2;
 // The fourth implementation is the GPU upscaler (gpu_upscale.*): the same network as the NPU path, run on the Adreno in
 // half precision inside this command buffer, writing the same residual image the composite pass already reads.
 constexpr uint32_t kImplGpu = 3;
-constexpr const char* kImplNames[4] = {"ours (TAAU + RCAS)", "SGSR 2", "NPU (Hexagon)", "GPU (Adreno fp16)"};
+// The fifth implementation is the FSR4 network on the Hexagon NPU (fsr4_pipeline.*): the feature pass builds the int8
+// tensor, the shell-domain daemon runs the 1080p model over loopback TCP, the post pass and RCAS finish the frame.
+// It only handles the exact upscale its arm was built for; anything else falls through to ours.
+constexpr uint32_t kImplFsr4 = 4;
+constexpr const char* kImplNames[5] = {"ours (TAAU + RCAS)", "SGSR 2", "NPU (Hexagon)", "GPU (Adreno fp16)",
+                                       "FSR4 (NPU, 540p->1080p)"};
 std::atomic<uint32_t> g_impl{kImplOurs};
 
 // The GPU path's residual image: 2W x 2H RGBA half, storage + sampled, in GENERAL (the layout the composite pass takes
@@ -1042,6 +1047,52 @@ void encode(CypMTLFXScaler* s, CypMTLCommandBuffer* cb) {
             s->hist_valid = false;
             s->sg_hist_valid = false;
         }
+        if (impl == kImplFsr4) {
+            if (!fsr4::ready()) {
+                fsr4::Init cfg;
+                cfg.device = g_vk->device();
+                cfg.physical = g_vk->physical_device();
+                cfg.queue = g_vk->graphics_queue();
+                cfg.queue_family = g_vk->graphics_queue_family();
+                cfg.arm = fsr4::Arm::Arm1080p;
+                fsr4::init(cfg);
+            }
+            if (fsr4::ready() && fsr4::matches(static_cast<uint32_t>(s->color->width),
+                                               static_cast<uint32_t>(s->color->height), out_w, out_h)) {
+                fsr4::Frame f;
+                f.lr_color_image = s->color->vk_img.image;
+                f.lr_color_format = s->color->vk_img.format;
+                if (motion && motion->vk_img.image != VK_NULL_HANDLE) {
+                    f.motion_image = motion->vk_img.image;
+                    f.motion_format = motion->vk_img.format;
+                }
+                f.jitter_x = s->jitter_x;
+                f.jitter_y = s->jitter_y;
+                f.reset = s->reset;
+                f.exposure = s->pre_exposure > 0.0f ? s->pre_exposure : 1.0f;
+                f.sharpness = 0.35f;
+                f.out_image = s->output->vk_img.image;
+                f.out_view = direct_out ? s->output->storage_view : VK_NULL_HANDLE;
+                if (fsr4::run_frame(cb->cmd, f)) {
+                    note_temporal(kImplFsr4, static_cast<uint32_t>(s->color->width),
+                                  static_cast<uint32_t>(s->color->height), out_w, out_h);
+                    static std::atomic<uint32_t> s_fsr4_first{0};
+                    if (s_fsr4_first.fetch_add(1, std::memory_order_relaxed) == 0) {
+                        CYP_LOGI(kTag, "MTLFX FSR4/NPU ran (encode %llu, %ux%u -> %ux%u)",
+                                 static_cast<unsigned long long>(s->encodes), s->color->width, s->color->height,
+                                 out_w, out_h);
+                    }
+                    s->reset = false;
+                    return;
+                }
+            }
+            static std::atomic<uint32_t> s_fsr4_skip{0};
+            if (s_fsr4_skip.fetch_add(1, std::memory_order_relaxed) < 4) {
+                CYP_LOGW(kTag, "FSR4 chosen but not applicable (%s, %ux%u -> %ux%u): ours runs",
+                         fsr4::ready() ? "size mismatch" : "not initialised", s->color->width, s->color->height, out_w,
+                         out_h);
+            }
+        }
         if (impl == kImplNpu) {
             // The NPU wrote (or is still writing) the residual for a previous frame; this pass folds it into the output.
             // With no ready slot it outputs the plain base frame, so a switch never shows a black frame.
@@ -1373,7 +1424,7 @@ void encode(CypMTLFXScaler* s, CypMTLCommandBuffer* cb) {
 }  // namespace mtlfx
 
 void set_mtlfx_upscaler(uint32_t impl) {
-    if (impl > mtlfx::kImplGpu) impl = mtlfx::kImplOurs;
+    if (impl > mtlfx::kImplFsr4) impl = mtlfx::kImplOurs;
     if (impl == mtlfx::kImplGpu && !gpu_upscale::configured()) {
         static bool s_noted = false;
         if (!s_noted) {

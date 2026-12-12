@@ -28,6 +28,9 @@ const uint32_t kFsr4PostSpv[] = {
 const uint32_t kFsr4RcasSpv[] = {
 #include "shaders/fsr4_rcas.spv.inc"
 };
+const uint32_t kFsr4PresentSpv[] = {
+#include "shaders/fsr4_present.spv.inc"
+};
 
 
 constexpr const char* kTag = "FSR4";
@@ -133,7 +136,15 @@ struct State {
     Buffer npu_in;   // int8 NHWC lr_w x lr_h x 16
     Buffer npu_out;  // int8 NHWC out_w x out_h x 8
 
-    Pipeline feature, post, rcas;
+    Pipeline feature, post, rcas, present;
+
+    // Scratch submission for the feature pass (the bridge needs the tensor on the host before the game's command
+    // buffer is submitted, so the feature pass runs on its own queue submission and is waited on).
+    VkCommandPool scratch_pool = VK_NULL_HANDLE;
+    VkCommandBuffer scratch_cmd = VK_NULL_HANDLE;
+    VkFence scratch_fence = VK_NULL_HANDLE;
+    // The seam's textures expose 2D-array views; the feature pass samples a plain 2D view, cached per image.
+    std::unordered_map<VkImage, VkImageView> view2d_cache;
 
     // Bridge.
     int sock = -1;
@@ -285,6 +296,21 @@ bool make_storage_image(uint32_t w, uint32_t h, VkImage& image, VkDeviceMemory& 
     vi.format = ci.format;
     vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
     return vkCreateImageView(g.device, &vi, nullptr, &view) == VK_SUCCESS;
+}
+
+// A plain 2D view of layer 0 of an image (the seam's textures only carry 2D-array views). Cached per image.
+VkImageView view_2d(VkImage image, VkFormat format) {
+    const auto it = g.view2d_cache.find(image);
+    if (it != g.view2d_cache.end()) return it->second;
+    VkImageViewCreateInfo ci{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+    ci.image = image;
+    ci.viewType = VK_IMAGE_VIEW_TYPE_2D;
+    ci.format = format;
+    ci.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    VkImageView view = VK_NULL_HANDLE;
+    if (vkCreateImageView(g.device, &ci, nullptr, &view) != VK_SUCCESS) return VK_NULL_HANDLE;
+    g.view2d_cache[image] = view;
+    return view;
 }
 
 // ---- pipelines --------------------------------------------------------------------------------------------------
@@ -525,7 +551,9 @@ bool init(const Init& cfg) {
     if (!create_pipeline(kFsr4FeaturesSpv, sizeof(kFsr4FeaturesSpv), feature_types, sizeof(FeaturePush),
                          g.feature) ||
         !create_pipeline(kFsr4PostSpv, sizeof(kFsr4PostSpv), post_types, sizeof(PostPush), g.post) ||
-        !create_pipeline(kFsr4RcasSpv, sizeof(kFsr4RcasSpv), rcas_types, sizeof(RcasPush), g.rcas)) {
+        !create_pipeline(kFsr4RcasSpv, sizeof(kFsr4RcasSpv), rcas_types, sizeof(RcasPush), g.rcas) ||
+        !create_pipeline(kFsr4PresentSpv, sizeof(kFsr4PresentSpv),
+                         {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE}, 8, g.present)) {
         CYP_LOGW(kTag, "pipeline creation failed");
         return false;
     }
@@ -548,6 +576,8 @@ bool init(const Init& cfg) {
     if (vkAllocateDescriptorSets(g.device, &ai, &g.post.set) != VK_SUCCESS) return false;
     ai.pSetLayouts = &g.rcas.set_layout;
     if (vkAllocateDescriptorSets(g.device, &ai, &g.rcas.set) != VK_SUCCESS) return false;
+    ai.pSetLayouts = &g.present.set_layout;
+    if (vkAllocateDescriptorSets(g.device, &ai, &g.present.set) != VK_SUCCESS) return false;
 
     // The recurrent image is sampled by the feature pass and written by the post pass: GENERAL serves both.
     {
@@ -635,11 +665,29 @@ bool init(const Init& cfg) {
     }
     bind_storage(g.feature.set, 8, g.mulr);
     bind_storage(g.post.set, 8, g.post_params);
+    bind_storage(g.present.set, 0, g.out8);
     // RCAS: hist in, out8, outf.
     bind_storage(g.rcas.set, 0, g.hist);
     bind_storage(g.rcas.set, 1, g.out8);
     bind_storage(g.rcas.set, 2, g.outf);
 
+    {
+        VkCommandPoolCreateInfo pci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
+        pci.queueFamilyIndex = g.queue_family;
+        pci.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
+        VkFenceCreateInfo fci{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+        VkCommandBufferAllocateInfo ai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+        ai.commandPool = g.scratch_pool;
+        ai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+        ai.commandBufferCount = 1;
+        if (vkCreateCommandPool(g.device, &pci, nullptr, &g.scratch_pool) != VK_SUCCESS ||
+            vkCreateFence(g.device, &fci, nullptr, &g.scratch_fence) != VK_SUCCESS) {
+            CYP_LOGW(kTag, "scratch submission objects failed");
+            return false;
+        }
+        ai.commandPool = g.scratch_pool;
+        if (vkAllocateCommandBuffers(g.device, &ai, &g.scratch_cmd) != VK_SUCCESS) return false;
+    }
     g.is_ready = true;
     CYP_LOGI(kTag, "pipeline ready: arm %s, %ux%u -> %ux%u, NPU buffers in %.1f MB out %.1f MB",
              cfg.arm == Arm::Arm720p ? "720p" : "1080p", lr_w, lr_h, out_w, out_h, g.npu_in.size / 1048576.0,
@@ -671,6 +719,10 @@ void shutdown() {
     if (g.rec_view) vkDestroyImageView(g.device, g.rec_view, nullptr);
     if (g.rec_image) vkDestroyImage(g.device, g.rec_image, nullptr);
     if (g.rec_memory) vkFreeMemory(g.device, g.rec_memory, nullptr);
+    for (auto& entry : g.view2d_cache) vkDestroyImageView(g.device, entry.second, nullptr);
+    g.view2d_cache.clear();
+    if (g.scratch_fence) vkDestroyFence(g.device, g.scratch_fence, nullptr);
+    if (g.scratch_pool) vkDestroyCommandPool(g.device, g.scratch_pool, nullptr);
     if (g.sampler) vkDestroySampler(g.device, g.sampler, nullptr);
     for (Pipeline* p : {&g.feature, &g.post, &g.rcas}) {
         if (p->pipeline) vkDestroyPipeline(g.device, p->pipeline, nullptr);
@@ -693,6 +745,13 @@ void shutdown() {
 bool ready() { return g.is_ready; }
 
 Stats stats() { return g.st; }
+
+bool matches(uint32_t lr_w, uint32_t lr_h, uint32_t out_w, uint32_t out_h) {
+    // The output must be exactly the arm's (the model is a fixed 2x network); the input may be larger - the feature
+    // pass samples it by UV, so the sampler does the downscale to the arm's LR size.
+    return g.is_ready && g.dims.out_w == out_w && g.dims.out_h == out_h && lr_w >= g.dims.lr_w &&
+           lr_h >= g.dims.lr_h;
+}
 
 // The self-test: a synthetic LR frame through the whole chain. Filled by the caller (the runner) so that this file
 // stays free of game-state dependencies.
@@ -825,12 +884,120 @@ bool run_selftest() {
 }
 
 bool run_frame(VkCommandBuffer cmd, const Frame& frame) {
-    if (!g.is_ready) return false;
-    (void)frame;
-    (void)cmd;
-    // The real-frame path needs the MetalFX seam's images wired in (the adapter pass from the game's colour format to
-    // the R11G11B10F buffer the feature pass reads is the next step); the self-test exercises everything else.
-    return false;
+    if (!g.is_ready || cmd == VK_NULL_HANDLE) return false;
+    // Without a storage output view there is nothing to present into; the seam then falls back to its own upscaler
+    // rather than leaving the frame black.
+    if (frame.out_view == VK_NULL_HANDLE) return false;
+    const VkImageView color_view = view_2d(frame.lr_color_image, frame.lr_color_format);
+    const VkImageView motion_view = view_2d(frame.motion_image, frame.motion_format);
+    if (color_view == VK_NULL_HANDLE || motion_view == VK_NULL_HANDLE) return false;
+
+    // 1. Point the feature pass at this frame's textures and record it on the scratch command buffer. It has to run
+    //    before the bridge, and the bridge needs the tensor on the host, so this one dispatch is submitted and waited
+    //    on here rather than inside the game's command buffer.
+    {
+        VkDescriptorImageInfo info{g.sampler, motion_view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+        VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+        w.dstSet = g.feature.set;
+        w.dstBinding = 4;
+        w.descriptorCount = 1;
+        w.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+        w.pImageInfo = &info;
+        vkUpdateDescriptorSets(g.device, 1, &w, 0, nullptr);
+        info.imageView = color_view;
+        w.dstBinding = 5;
+        vkUpdateDescriptorSets(g.device, 1, &w, 0, nullptr);
+    }
+    VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+    bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    if (vkBeginCommandBuffer(g.scratch_cmd, &bi) != VK_SUCCESS) return false;
+    vkCmdBindPipeline(g.scratch_cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g.feature.pipeline);
+    vkCmdBindDescriptorSets(g.scratch_cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g.feature.layout, 0, 1, &g.feature.set, 0,
+                            nullptr);
+    FeaturePush fp{frame.jitter_x, frame.jitter_y, frame.reset ? 1.0f : 0.0f, frame.exposure, 0.0f, 1.0f, 1.0f,
+                   g.dims.out_w, g.dims.out_h, g.dims.lr_w, g.dims.lr_h};
+    vkCmdPushConstants(g.scratch_cmd, g.feature.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(fp), &fp);
+    vkCmdDispatch(g.scratch_cmd, (g.dims.lr_w + 7) / 8, (g.dims.lr_h + 7) / 8, 1);
+    if (vkEndCommandBuffer(g.scratch_cmd) != VK_SUCCESS) return false;
+    VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+    si.commandBufferCount = 1;
+    si.pCommandBuffers = &g.scratch_cmd;
+    if (vkQueueSubmit(g.queue, 1, &si, g.scratch_fence) != VK_SUCCESS) return false;
+    if (vkWaitForFences(g.device, 1, &g.scratch_fence, VK_TRUE, 100ull * 1000 * 1000) != VK_SUCCESS) return false;
+    vkResetFences(g.device, 1, &g.scratch_fence);
+
+    // 2. The NPU round trip (blocking; the first integration ships synchronous, the pipelined variant comes next).
+    uint64_t npu_us = 0;
+    if (!bridge_send(g.npu_in.mapped, g.npu_out.mapped, &npu_us)) {
+        ++g.st.bridge_failures;
+        return false;
+    }
+    g.st.last_npu_us = static_cast<double>(npu_us);
+    ++g.st.frames;
+    g.npu_us_sum += static_cast<int64_t>(npu_us);
+    g.st.avg_npu_us = static_cast<double>(g.npu_us_sum) / static_cast<double>(g.st.frames);
+
+    // 3. Post + RCAS into the game's command buffer, reading the tensor the host just wrote.
+    {
+        VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+        mb.srcAccessMask = VK_ACCESS_HOST_WRITE_BIT;
+        mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_HOST_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0,
+                             nullptr, 0, nullptr);
+    }
+    PostPush pp{frame.exposure, frame.jitter_x, frame.jitter_y, 0.0f, g.dims.out_w, g.dims.out_h, g.dims.lr_w,
+                g.dims.lr_h, 1.0f, 0.0f, 0.0f, 0.0f};
+    std::memcpy(g.post_params.mapped, &pp, sizeof(pp));
+    {
+        VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+        mb.srcAccessMask = VK_ACCESS_HOST_WRITE_BIT;
+        mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_HOST_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0,
+                             nullptr, 0, nullptr);
+    }
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g.post.pipeline);
+    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g.post.layout, 0, 1, &g.post.set, 0, nullptr);
+    vkCmdDispatch(cmd, (g.dims.out_w + 7) / 8, (g.dims.out_h + 7) / 8, 1);
+    {
+        VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+        mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+        mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1,
+                             &mb, 0, nullptr, 0, nullptr);
+    }
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g.rcas.pipeline);
+    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g.rcas.layout, 0, 1, &g.rcas.set, 0, nullptr);
+    RcasPush rp{frame.exposure, frame.sharpness, 0.0f, g.dims.out_w, g.dims.out_h};
+    vkCmdPushConstants(cmd, g.rcas.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(rp), &rp);
+    vkCmdDispatch(cmd, (g.dims.out_w + 7) / 8, (g.dims.out_h + 7) / 8, 1);
+
+    // 4. The seam expects the scaler's output texture to be written: present the finished RGBA8 frame into it.
+    if (frame.out_view != VK_NULL_HANDLE) {
+        VkDescriptorImageInfo info{nullptr, frame.out_view, VK_IMAGE_LAYOUT_GENERAL};
+        VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+        w.dstSet = g.present.set;
+        w.dstBinding = 1;
+        w.descriptorCount = 1;
+        w.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+        w.pImageInfo = &info;
+        vkUpdateDescriptorSets(g.device, 1, &w, 0, nullptr);
+        {
+            VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+            mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+            mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+            vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0,
+                                 1, &mb, 0, nullptr, 0, nullptr);
+        }
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g.present.pipeline);
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g.present.layout, 0, 1, &g.present.set, 0,
+                                nullptr);
+        struct {
+            uint32_t w, h;
+        } pp{g.dims.out_w, g.dims.out_h};
+        vkCmdPushConstants(cmd, g.present.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pp), &pp);
+        vkCmdDispatch(cmd, (g.dims.out_w + 7) / 8, (g.dims.out_h + 7) / 8, 1);
+    }
+    return true;
 }
 
 }  // namespace cyport::gfx::metal::fsr4

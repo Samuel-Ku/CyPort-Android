@@ -35,6 +35,9 @@ bool init(const Init& cfg);
 void shutdown();
 bool ready();
 
+// True when the initialised arm produces exactly this upscale (the seam only routes matching requests).
+bool matches(uint32_t lr_w, uint32_t lr_h, uint32_t out_w, uint32_t out_h);
+
 // Self-test for the device run: a synthetic LR frame through feature -> daemon -> post -> RCAS, with the outputs read
 // back and summarised. This is what proves the whole chain before the MetalFX seam is touched.
 bool run_selftest();
@@ -45,8 +48,13 @@ bool run_selftest();
 struct Frame {
     VkImageView lr_color = VK_NULL_HANDLE;   // sampled, lr resolution
     VkImageView motion = VK_NULL_HANDLE;     // sampled, lr resolution, velocity as fp16 pairs
+    // The seam's textures carry 2D-array views; the module makes cached plain 2D views of these images.
+    VkImage lr_color_image = VK_NULL_HANDLE;
+    VkFormat lr_color_format = VK_FORMAT_UNDEFINED;
+    VkImage motion_image = VK_NULL_HANDLE;
+    VkFormat motion_format = VK_FORMAT_UNDEFINED;
     VkImage out_image = VK_NULL_HANDLE;      // storage image, output resolution, rgba8
-    VkImageView out_view = VK_NULL_HANDLE;
+    VkImageView out_view = VK_NULL_HANDLE;   // the seam's MetalFX output storage view (written by the present pass)
     float jitter_x = 0.0f, jitter_y = 0.0f;
     bool reset = false;
     float exposure = 1.0f;

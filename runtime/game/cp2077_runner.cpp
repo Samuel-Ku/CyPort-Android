@@ -1851,14 +1851,15 @@ void start_upscaler_watcher(const std::string& path) {
             if (n == 0) continue;
             int v = last;
             if (std::strstr(b, "npu")) continue;
-            if (std::strstr(b, "gpu")) v = 3;
+            if (std::strstr(b, "fsr4")) v = 4;
+            else if (std::strstr(b, "gpu")) v = 3;
             else if (std::strstr(b, "sgsr")) v = 1;
             else if (std::strstr(b, "taau")) v = 0;
             else {
                 v = std::atoi(b);
                 if (v == 1 || v == 2) continue;  // legacy NPU aliases; use "sgsr" explicitly for SGSR2
             }
-            if (v < 0 || v > 3 || v == last) continue;
+            if (v < 0 || v > 4 || v == last) continue;
             last = v;
             CYP_LOGW(kTag, "%s changed to %d while the game runs: upscaler switched", path.c_str(), v);
             gfx::metal::set_mtlfx_upscaler(static_cast<uint32_t>(v));
@@ -1878,7 +1879,7 @@ void start_cpu_split_watcher(const std::string& path, int initial) {
             std::fclose(f);
             if (n == 0) continue;
             const int v = std::atoi(b);
-            if (v < 0 || v > 3 || v == last) continue;
+            if (v < 0 || v > 4 || v == last) continue;
             last = v;
             CYP_LOGW(kTag, "%s changed to %d while the game runs: split re-applied", path.c_str(), v);
             darwin::set_cpu_split(v);
