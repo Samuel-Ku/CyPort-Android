@@ -655,6 +655,13 @@ int serve_tcp(int port) {
     }
     if (::listen(server, 1) != 0) return 4;
     std::printf("serving on 127.0.0.1:%d (FSR4 %ux%u int8 -> %ux%u int8)\n", port, kInW, kInH, kOutW, kOutH);
+    // Per-minute HTP tail histogram (018-9): session-end avg/worst cannot attribute a spike to scene entry vs
+    // sustained stress, and averages hide the p99 the player feels. Pure counters on the existing dt; the print
+    // costs one line per minute.
+    double win_start_us = now_us();
+    uint64_t win_frames = 0, win_over50 = 0, win_over100 = 0;
+    uint64_t win_hist[4] = {};  // <20ms, 20-50ms, 50-100ms, >100ms
+    double win_total_us = 0, win_worst_us = 0;
     std::vector<uint8_t> in(static_cast<size_t>(kInW) * kInH * kInC);
     std::vector<uint8_t> out(static_cast<size_t>(kOutW) * kOutH * kOutC);
     for (;;) {
@@ -717,6 +724,28 @@ int serve_tcp(int port) {
             ++frames;
             total += dt;
             if (dt > worst) worst = dt;
+            ++win_frames;
+            win_total_us += dt;
+            if (dt > win_worst_us) win_worst_us = dt;
+            ++win_hist[dt >= 100000.0 ? 3 : dt >= 50000.0 ? 2 : dt >= 20000.0 ? 1 : 0];
+            if (dt >= 50000.0) ++win_over50;
+            if (dt >= 100000.0) ++win_over100;
+            if (now_us() - win_start_us >= 60'000'000.0) {
+                std::printf("tcp htp minute: %llu frames, avg %.0f us, worst %.0f us, >50ms %llu, >100ms %llu, "
+                            "buckets <20ms:%llu 20-50:%llu 50-100:%llu >100:%llu\n",
+                            static_cast<unsigned long long>(win_frames),
+                            win_total_us / static_cast<double>(win_frames), win_worst_us,
+                            static_cast<unsigned long long>(win_over50),
+                            static_cast<unsigned long long>(win_over100),
+                            static_cast<unsigned long long>(win_hist[0]),
+                            static_cast<unsigned long long>(win_hist[1]),
+                            static_cast<unsigned long long>(win_hist[2]),
+                            static_cast<unsigned long long>(win_hist[3]));
+                win_start_us = now_us();
+                win_frames = win_over50 = win_over100 = 0;
+                win_hist[0] = win_hist[1] = win_hist[2] = win_hist[3] = 0;
+                win_total_us = win_worst_us = 0;
+            }
         }
         if (frames > 0) std::printf("tcp client done: %d frames, npu avg %.0f us, worst %.0f us\n", frames,
                                     total / frames, worst);
