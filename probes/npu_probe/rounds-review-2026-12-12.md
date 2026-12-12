@@ -200,3 +200,9 @@ Full records in `work/astra-ember/015-result.md` to `023-result.md`. Headlines:
   31.00 vs 29.09 fps mean. In the same core windows ON cuts commit->present 48.74 -> 36.43 ms and
   previous-frame wait 16.54 -> 5.05 ms (weighted). The mechanism works as documented - roughly
   2 fps of heavy-scene throughput for ~12 ms of latency - and the persisted ON setting was restored.
+- **Buffer-burst A/B at scene entry (`024-result`, 043 run 2)**: three cold entries (none /
+  image-burst / image+buffer-burst) over the first 100 s of M1 windows. Lock-wait counts drift down
+  (79 -> 74 -> 63) and peak blocks are unchanged (~2.29 GiB), but total wait does not clear the bar
+  and the worst single wait grows (375 -> 611 -> 1820 ms), so burst refill stays OFF. The M1 line
+  also truncates in the 2048-byte logger buffer before the img-pool segment - header totals were
+  used; buf0 (buffer pool) is where the waits sit.
