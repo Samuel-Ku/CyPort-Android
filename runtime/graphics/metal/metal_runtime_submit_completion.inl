@@ -173,6 +173,19 @@ std::atomic<uint64_t> g_stat_handlers{0}, g_stat_sched_handlers{0}, g_stat_liste
 std::atomic<uint64_t> g_stat_wait_completed{0}, g_stat_wait_completed_ns{0};
 std::atomic<uint64_t> g_stat_gpu_busy_ns{0}, g_stat_cmdbufs_done{0}, g_stat_max_latency_ns{0};
 
+// Buffer-ready cadence histogram (optimization spec harness: cadence vs production are
+// separate signals): intervals between successive cmdbuf completions, 1 ms buckets 0..250
+// plus overflow at 251. Read by log_frame_pacing (included after this file).
+std::atomic<uint64_t> g_stat_cadence_hist[252]{};
+std::atomic<int64_t> g_stat_last_done_ns{0};
+inline void note_cmdbuf_done_cadence(int64_t done_ns) {
+    const int64_t prev = g_stat_last_done_ns.exchange(done_ns, std::memory_order_relaxed);
+    if (prev <= 0 || done_ns <= prev) return;
+    uint64_t ms = static_cast<uint64_t>(done_ns - prev) / 1000000u;
+    if (ms > 251) ms = 251;
+    g_stat_cadence_hist[ms].fetch_add(1, std::memory_order_relaxed);
+}
+
 // Battery saver of the game's frame generation (MetalDebugOptions::mtlfx_fg_eco, the word "eco" in the marker file).
 // 0.1.166 (log 084144) held the game back by accident - GPU busy 51-76% instead of 99%, about 20 game fps and 40 shown
 // - and the user found it looked like the game without frame generation while the phone did much less work. A fixed
@@ -546,6 +559,7 @@ void completion_thread_main() {
             pc.cb->complete_ns.store(done_ns, std::memory_order_release);
             pc.cb->status.store(status, std::memory_order_release);
         }
+        note_cmdbuf_done_cadence(done_ns);
         g_stat_cmdbufs_done.fetch_add(1, std::memory_order_relaxed);
         {
             DoneTime& dt = g_done_times[pc.seq % kDoneTimes];

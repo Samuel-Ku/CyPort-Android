@@ -819,10 +819,28 @@ void log_frame_pacing(uint64_t frames_now, uint64_t draws_now) {
         int64_t ns = 0;
         uint64_t frames = 0, draws = 0, busy = 0, cbs = 0, wc = 0, wc_ns = 0, h = 0, sh = 0, ph = 0, l = 0, sig = 0;
         uint64_t pipe_ns = 0, tr_ns = 0, pipes = 0;
+        uint64_t phist[252] = {};  // present-interval histogram (1 ms buckets, 251 = overflow)
+        uint64_t chist[252] = {};  // buffer-ready cadence histogram (from submit_completion)
     };
     static Snap prev;
+    // Present-interval histogram (production cadence): this function is serialised by
+    // present_after_commit and called after each present, so per-call deltas are frame intervals.
+    static uint64_t s_present_hist[252] = {};
+    static int64_t s_last_present_ns = 0;
+    static uint64_t s_last_frames = 0;
     Snap cur;
     cur.ns = mono_now_ns();
+    if (s_last_present_ns > 0 && frames_now > s_last_frames) {
+        const uint64_t per = static_cast<uint64_t>(cur.ns - s_last_present_ns) /
+                             (frames_now - s_last_frames) / 1000000u;
+        s_present_hist[per > 251 ? 251 : per]++;
+    }
+    s_last_present_ns = cur.ns;
+    s_last_frames = frames_now;
+    for (int i = 0; i < 252; ++i) {
+        cur.phist[i] = s_present_hist[i];
+        cur.chist[i] = g_stat_cadence_hist[i].load(std::memory_order_relaxed);
+    }
     cur.frames = frames_now;
     cur.draws = draws_now;
     cur.busy = g_stat_gpu_busy_ns.load(std::memory_order_relaxed);
@@ -846,13 +864,31 @@ void log_frame_pacing(uint64_t frames_now, uint64_t draws_now) {
     const double secs = static_cast<double>(dt) * 1e-9;
     const uint64_t df = std::max<uint64_t>(1, cur.frames - prev.frames);
     auto ms = [](uint64_t ns) { return static_cast<double>(ns) * 1e-6; };
+    auto pct = [](const uint64_t* a, const uint64_t* b, double q) {
+        uint64_t total = 0;
+        for (int i = 0; i < 252; ++i) total += a[i] >= b[i] ? a[i] - b[i] : 0;
+        if (!total) return 0.0;
+        const uint64_t want = static_cast<uint64_t>(q * static_cast<double>(total));
+        uint64_t acc = 0;
+        for (int i = 0; i < 252; ++i) {
+            acc += a[i] >= b[i] ? a[i] - b[i] : 0;
+            if (acc >= want) return static_cast<double>(i);
+        }
+        return 251.0;
+    };
+    const double f_p50 = pct(cur.phist, prev.phist, 0.50), f_p95 = pct(cur.phist, prev.phist, 0.95),
+                 f_p99 = pct(cur.phist, prev.phist, 0.99);
+    const double d_p50 = pct(cur.chist, prev.chist, 0.50), d_p95 = pct(cur.chist, prev.chist, 0.95),
+                 d_p99 = pct(cur.chist, prev.chist, 0.99);
     CYP_LOGI(kTag,
-             "Frame pacing %.1fs: frames=%llu (%.2f fps, %.0f ms/frame) draws/frame=%.1f | GPU busy %.0f%% (%.1f ms/frame, "
+             "Frame pacing %.1fs: frames=%llu (%.2f fps, %.0f ms/frame) draws/frame=%.1f | frame ms p50 %.1f p95 %.1f "
+             "p99 %.1f | done-cadence ms p50 %.1f p95 %.1f p99 %.1f | GPU busy %.0f%% (%.1f ms/frame, "
              "%llu cmdbufs, max submit->done %.1f ms) | CPU stalls: waitUntilCompleted %llu x %.1f ms, pipeline compile "
              "%.0f ms (%llu new), AIR->SPIR-V %.0f ms | handlers: completed=%llu scheduled=%llu presented=%llu "
              "listeners=%llu event signals=%llu",
              secs, static_cast<unsigned long long>(cur.frames - prev.frames), static_cast<double>(cur.frames - prev.frames) / secs,
              secs * 1000.0 / static_cast<double>(df), static_cast<double>(cur.draws - prev.draws) / static_cast<double>(df),
+             f_p50, f_p95, f_p99, d_p50, d_p95, d_p99,
              100.0 * static_cast<double>(cur.busy - prev.busy) / static_cast<double>(dt), ms(cur.busy - prev.busy) / static_cast<double>(df),
              static_cast<unsigned long long>(cur.cbs - prev.cbs), ms(g_stat_max_latency_ns.exchange(0, std::memory_order_relaxed)),
              static_cast<unsigned long long>(cur.wc - prev.wc),
