@@ -145,14 +145,24 @@ def observed_writes(text):
         for s in slots:
             obs.setdefault(s, {})[binding] = typ
 
+    # Local aliases: `VkDescriptorSet set = g.rcas_direct_sets[...]` then `w.dstSet = set`
+    # hides the slot in the variable name; resolve one level of indirection.
+    alias = {}
+    for m in re.finditer(r"VkDescriptorSet\s+(\w+)\s*=\s*([^;]+);", text):
+        alias[m.group(1)] = slot_of(m.group(2))
+
+    def resolve(expr):
+        e = expr.strip()
+        return alias[e] if e in alias else slot_of(e)
+
     for m in re.finditer(r"bind_storage\(([^,]+),\s*(\d+)", text):
-        put(slot_of(m.group(1)), int(m.group(2)), SB)
+        put(resolve(m.group(1)), int(m.group(2)), SB)
     for m in re.finditer(
         r"dstSet\s*=\s*([^;]+);\s*(?:\w+\.)?dstBinding\s*=\s*(\d+);.*?descriptorType\s*=\s*(VK_DESCRIPTOR_TYPE_[A-Z_]+)",
         text,
         re.S,
     ):
-        put(slot_of(m.group(1)), int(m.group(2)), m.group(3))
+        put(resolve(m.group(1)), int(m.group(2)), m.group(3))
     for m in re.finditer(
         r"dstSet\s*=\s*([^;]*feature_set[^;]*);\s*(?:[\w\[\]]+\.)?dstBinding\s*=\s*static_cast<uint32_t>\(\s*(\d+)\s*\+\s*i\);"
         r".*?descriptorType\s*=\s*(VK_DESCRIPTOR_TYPE_[A-Z_]+)",
