@@ -121,3 +121,44 @@ Working recommendation: **1080p output + Performance scaling + FSR4 1080p arm** 
 the current best configuration. Next quality work, in order: reprojection pass for `rpj` + MV calibration
 (turn history feedback back on), then bridge stage overlap (transfer/execute) to cut parameter staleness.
 FG on GPU is excluded by decision.
+
+## Rounds 6-15 (later same day): verification loop with Astra notes
+
+Full records live next to Astra's notes as `work/astra-ember/NNN-result.md` (006-014). Headlines:
+
+- **Storage (round 6-7, `007-result`)**: archive read/pread aggregates integrated (`CYP_FS`). Device data:
+  24,576 reads / 2,950 MiB, avg 0.49 ms, p99 <10 ms, none >=50 ms - storage does not explain the
+  100-300 ms scene-entry freezes. Thread closed unless aggregates change.
+- **D4c CPU-count override (`009-result`, Astra `029`)**: the reported-core knob really resizes the
+  game's worker pool (8 cores -> 7 redDispatchers, 6 -> 5) but bought no measurable heavy-scene gain
+  (heavy means identical 45.6 vs 45.7 fps; overall avg +6% was light scenes/thermal noise, n=1).
+  Heavy-window fps, not overall average, is the primary metric from here on.
+- **Virtual gamepad + benchmark automation (`008-result`)**: `tools/vpad_inject.c` (uinput Xbox pad,
+  legacy uinput_user_dev - UI_ABS_SETUP alone left hat axes at 0..0) and `tools/vpad.py`
+  (press/seq/stick/bench). Proven flow: title Start (the ≡ prompt), intro skip B->Start->B, menu focus
+  anchored on KONTYNUUJ by screenshot (focus persists and wraps), DOWN x3 to settings, RB x4 to Video,
+  UP x6 to the benchmark button. Cold end-to-end verified repeatedly.
+- **Post-lite + RCAS-direct (`010-result`)**: live post no longer writes the recurrent state (dead work
+  under forced reset); RCAS-direct (writes the output image, skips present) is marker-gated - at 720p it
+  measured within scatter (40.95 vs 41.55 avg), not promoted to default.
+- **Main pair 018 (`018-result`, Astra `018`/`028`/`029`)**: ABBA TAAU vs FSR4 at 1920x1080/Performance.
+  FSR4 is **-12% in heavy windows** (29.0 vs 33.2 fps, both pairs agree) - outside the noise bar.
+  The 1080p arm's ceiling is transport: ~53 ms serial RTT (recv 29 ms of sender scheduling gaps +
+  exec 13.5 ms + send 6 ms) caps new upscales at ~17/s with ~50% Held repeats. Recommendation reversed
+  from round 5: at 1080p output prefer TAAU; the 720p FSR4 arm (11 MB/round trip) is the practical NPU
+  configuration and measured at parity with TAAU earlier.
+- **Bridge pipelining (`011-result`)**: daemon reader thread + split client worker made things *worse*
+  (RTT 140 ms, Held 75%) - 37 MB in flight against 4 MiB socket buffers on a saturated device.
+  Reverted; serial restored and re-verified. Affinity experiments (daemon/worker off CPU0) also did
+  not move the recv stage.
+- **Compact reply (`012-result`, Astra `013`)**: daemon sends channels 0-3 only (halves the reply);
+  host pack/stride equivalence 0 mismatches; device A/B directionally positive (~3-5% RTT) but inside
+  scatter at n=1 - stays marker-gated opt-in.
+- **MV/gather (`013-result`, Astra `025`)**: host MV calibration mirror passes (8/8, ~0.000 px error
+  both profiles given raw-in-content-UV). Device smoke test with gather enabled showed no catastrophic
+  doubling/smearing (sign/scale not grossly wrong), but bench segments did not align for a paired
+  verdict; axis-isolated pans are still owed. Gather stays off by default.
+- **Blocker (rounds 15-16, `014-result`)**: the phone dropped off the network (host moved to
+  192.168.2.0/24; no :5555 anywhere, old 192.168.1.13 unroutable). Axis pan test pending reconnect.
+  Host checks (`probes/host_checks.sh`: governor, MV mirror, layout/pool, SPIR-V freshness, daemon
+  syntax, matrix reader) all PASS on the current tree.
