@@ -28,7 +28,7 @@ echo "matrix fixture OK"
 
 echo "== embedded SPIR-V freshness (fsr4 shaders) =="
 python3 tools/shaders_rebuild.py --check fsr4_features_tex fsr4_post fsr4_rcas \
-    fsr4_present fsr4_present16 fsr4_stamp fsr4_post_lite fsr4_rcas_direct fsr4_rcas_direct16
+    fsr4_present fsr4_present16 fsr4_stamp fsr4_post_lite fsr4_rcas_direct fsr4_rcas_direct16 fsr4_post_compact
 
 NDK_CLANG="${NDK_CLANG:-/home/stealth/src/CyPort-Android/.deps/android-sdk/ndk/26.3.11579264/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android34-clang++}"
 if [ -x "$NDK_CLANG" ]; then

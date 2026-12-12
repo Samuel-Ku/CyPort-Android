@@ -35,8 +35,9 @@ PIPELINES = {
     "fsr4_post_lite.comp": "post_lite",
     "fsr4_rcas_direct.comp": "rcas_direct",
     "fsr4_rcas_direct16.comp": "rcas_direct16",
+    "fsr4_post_compact.comp": "post_compact",
 }
-OPTIONAL_SLOTS = {"post_lite", "rcas_direct", "rcas_direct16"}
+OPTIONAL_SLOTS = {"post_lite", "rcas_direct", "rcas_direct16", "post_compact"}
 
 
 def shader_types(path):
@@ -89,6 +90,7 @@ def pool_demand(cpp):
         "post_lite": kslots,
         "rcas_direct": kpresent,
         "rcas_direct16": kpresent,
+        "post_compact": kslots,
     }
     mult = {s: n for s, n in mult.items() if s in cpp}
     demand = {}
@@ -120,6 +122,8 @@ def slot_of(set_expr):
     e = set_expr or ""
     if "feature_set" in e:
         return ["feature"]
+    if "post_compact_set" in e:
+        return ["post_compact"]
     if "post_lite_set" in e:
         return ["post_lite"]
     if "post_set" in e:
@@ -294,6 +298,8 @@ def main():
     }
     if "kFsr4PostLiteSpv" in text:
         cpp["post_lite"] = cpp["post"]  # created with post_types by construction
+    if "kFsr4PostCompactSpv" in text:
+        cpp["post_compact"] = cpp["post"]  # created with post_types by construction
     for macro, slot in [("kFsr4RcasDirectSpv", "rcas_direct"), ("kFsr4RcasDirect16Spv", "rcas_direct16")]:
         if macro in text:
             cpp[slot] = cpp_inline_types(text, macro)
