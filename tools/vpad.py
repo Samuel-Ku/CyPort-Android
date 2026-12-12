@@ -294,11 +294,9 @@ def menu_focus_is_kontynuuj():
     return n > 100
 
 
-def bench_flow(package="com.cyport.android", upscaler="fsr4"):
-    """Cold start to benchmark results, mirroring the proven manual sequence (2026-12-12 12:13-12:17):
-    launch -> tap START -> ~30 s -> A (title) -> ~50 s load -> main menu -> fresh-pad down x3 + A
-    (USTAWIENIA) -> RB x4 (WIDEO) -> up x6 -> A (confirm dialog) -> A (run) -> heavy pacing windows.
-    Pacing 'menu' heuristics are NOT trusted: the title, loading and menu all showed 21-61 draws/frame."""
+def launch_to_menu(package="com.cyport.android", upscaler="fsr4"):
+    """Launcher START -> title prompt -> Start -> intro skip -> menu focus anchored on KONTYNUUJ.
+    Shared by bench_flow and external drivers (pan tests) so the proven sequence lives in one place."""
     print(f"launching launcher ({package}, upscaler={upscaler})...")
     shell(f"am force-stop {package}; sleep 1")
     shell(f"echo -n {upscaler} > /storage/emulated/0/Download/games/cyport_upscaler")
@@ -352,6 +350,10 @@ def bench_flow(package="com.cyport.android", upscaler="fsr4"):
         print(f"  attempt {attempt}: not on KONTYNUUJ, pressing UP")
         fresh_press(["up"])
         time.sleep(1.2)
+
+
+def bench_flow(package="com.cyport.android", upscaler="fsr4"):
+    launch_to_menu(package, upscaler)
     print("main menu: down x3 -> USTAWIENIA, A (fresh pad)")
     fresh_press(["down"] * 3 + ["a"])
     time.sleep(6)
