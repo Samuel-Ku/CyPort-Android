@@ -98,6 +98,9 @@ def self_test():
     db = re.search(r"Descriptor buffer \(query only, not enabled\): descriptorBuffer=(\d)", 
                    "Descriptor buffer (query only, not enabled): descriptorBuffer=1 captureReplay=1 imageLayoutIgnored=1 pushDescriptors=1")
     assert db and db.group(1) == "1"
+    dbs = re.search(r"Descriptor buffer sizes: offsetAlign=(\d+) maxBindings=(\d+)",
+                    "Descriptor buffer sizes: offsetAlign=64 maxBindings=4 combinedSampler=128 sampledImage=64 storageImage=64 sampler=64 storageBuffer=128 robustStorageBuffer=128")
+    assert dbs and dbs.group(1) == "64" and dbs.group(2) == "4"
     print("self-test PASS (bridge/stale/regression/vote classifications, gpu-stages + descriptor-buffer parse)")
 
 
@@ -129,6 +132,12 @@ def main():
         print(f"descriptor-buffer probe: buffer={db.group(1)} captureReplay={db.group(2)} "
               f"imageLayoutIgnored={db.group(3)} pushDescriptors={db.group(4)} "
               f"({'available for a rewrite' if db.group(1) == '1' else 'NOT available'})")
+    dbs = re.search(r"Descriptor buffer sizes: offsetAlign=(\d+) maxBindings=(\d+) combinedSampler=(\d+) "
+                    r"sampledImage=(\d+) storageImage=(\d+) sampler=(\d+) storageBuffer=(\d+) robustStorageBuffer=(\d+)", text)
+    if dbs:
+        print(f"descriptor-buffer sizes: align={dbs.group(1)} maxBindings={dbs.group(2)} "
+              f"combinedSampler={dbs.group(3)} sampledImage={dbs.group(4)} storageImage={dbs.group(5)} "
+              f"sampler={dbs.group(6)} storageBuffer={dbs.group(7)} robustStorageBuffer={dbs.group(8)}")
     stages = re.findall(r"gpu stages avg us: feature ([0-9.]+) post ([0-9.]+) rcas ([0-9.]+) present ([0-9.]+)", text)
     if stages:
         med = [statistics.median(float(s[i]) for s in stages) for i in range(4)]
