@@ -166,6 +166,7 @@ struct State {
         std::atomic<int> state{static_cast<int>(SlotState::Free)};
         uint32_t counter = 0;  // stamp value of the last job recorded into this slot (render thread only)
         uint64_t source_seq = 0;  // global source-frame sequence of this slot's feature (render thread only)
+        uint32_t epoch = 0;       // impl epoch at feature record (016B: stale results are never presented)
         int64_t source_time_ns = 0;  // steady-clock capture of the feature record (render thread only, 012-lite)
     };
     Slot slots[kSlots];
@@ -176,6 +177,7 @@ struct State {
     int held_idx = -1;  // render thread only
     uint64_t next_source_seq = 0;   // render thread only
     uint64_t last_posted_seq = 0;   // newest source generation actually presented (render thread only)
+    uint32_t epoch = 1;             // bumped on every seam impl switch (016B); render thread only
     // Present descriptor sets rotate (8 per format variant): updating a set another frame's command buffer may
     // still be using is forbidden, and the rotation depth is the slack against the in_flight escape (a commit that
     // times out its wait can run several frames ahead; 8 keeps a set's rewrite far past any measured queue depth).
@@ -1133,6 +1135,7 @@ void shutdown() {
     g.present_seq = 0;
     g.next_source_seq = 0;
     g.last_posted_seq = 0;
+    g.epoch = 1;
     g.st = Stats{};
     g.frame_id = 0;
     g.held_idx = -1;
@@ -1153,6 +1156,16 @@ bool ready() { return g.is_ready; }
 Stats stats() {
     std::lock_guard<std::mutex> lk(g.jobs_mtx);
     return g.st;
+}
+
+// 016 Problem B: any seam impl switch invalidates everything this module completed before it. The held slot is
+// freed immediately; Ready slots from the old epoch are freed at claim time (the worker no longer touches them).
+void note_impl_switch() {
+    ++g.epoch;
+    if (g.held_idx >= 0) {
+        g.slots[g.held_idx].state.store(static_cast<int>(State::SlotState::Free), std::memory_order_release);
+        g.held_idx = -1;
+    }
 }
 
 // Per-window snapshot for the periodic log (015): count deltas since the previous take, window averages and
@@ -1490,6 +1503,10 @@ bool run_frame(VkCommandBuffer cmd, const Frame& frame) {
             if (g.slots[i].state.load(std::memory_order_acquire) != static_cast<int>(State::SlotState::Ready)) {
                 continue;
             }
+            if (g.slots[i].epoch != g.epoch) {  // completed before an impl switch: never present it (016B)
+                g.slots[i].state.store(static_cast<int>(State::SlotState::Free), std::memory_order_release);
+                continue;
+            }
             if (best < 0 || g.slots[i].source_seq < best_seq) {
                 best = i;
                 best_seq = g.slots[i].source_seq;
@@ -1502,7 +1519,7 @@ bool run_frame(VkCommandBuffer cmd, const Frame& frame) {
             ready_idx = best;
         }
     }
-    if (ready_idx < 0 && g.held_idx >= 0) {
+    if (ready_idx < 0 && g.held_idx >= 0 && g.slots[g.held_idx].epoch == g.epoch) {
         int expected = static_cast<int>(State::SlotState::Held);
         if (g.slots[g.held_idx].state.compare_exchange_strong(expected, static_cast<int>(State::SlotState::InUse),
                                                               std::memory_order_acquire)) {
@@ -1556,6 +1573,7 @@ bool run_frame(VkCommandBuffer cmd, const Frame& frame) {
     if (slot_idx >= 0) {
     Slot& slot = g.slots[slot_idx];
     slot.source_seq = ++g.next_source_seq;
+    slot.epoch = g.epoch;
     // 012-lite: the source's steady-clock capture, for the window stats' max_source_age_ms.
     slot.source_time_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
                               std::chrono::steady_clock::now().time_since_epoch())

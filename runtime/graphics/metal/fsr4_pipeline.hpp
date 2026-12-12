@@ -111,6 +111,11 @@ struct Stats {
 };
 Stats stats();
 
+// The seam changed the active upscaler implementation (016 Problem B): results completed before the switch
+// must never be presented after returning to FSR4. Bumps the epoch, drops the held slot; stale Ready slots are
+// freed at claim time. Render thread only (called from the seam's history-restart point); safe before init.
+void note_impl_switch();
+
 // One diagnostics window (015): counts are deltas since the previous take, averages/peaks cover only this
 // window. Cumulative Stats alone cannot express the matrix thresholds (a scene-entry spike would poison every
 // later window's max), so the periodic log takes these instead and the take resets the window accumulators.

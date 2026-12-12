@@ -1046,6 +1046,7 @@ void encode(CypMTLFXScaler* s, CypMTLCommandBuffer* cb) {
             s->impl = impl;
             s->hist_valid = false;
             s->sg_hist_valid = false;
+            fsr4::note_impl_switch();  // 016B: pre-switch FSR4 results must not be presented on return
         }
         if (impl == kImplFsr4) {
             if (!fsr4::ready()) {
