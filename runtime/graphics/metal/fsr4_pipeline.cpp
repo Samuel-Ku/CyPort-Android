@@ -5,6 +5,7 @@
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <sys/socket.h>
+#include <sys/un.h>
 #include <unistd.h>
 
 #include <atomic>
@@ -1099,6 +1100,37 @@ bool init(const Init& cfg) {
         }
         ai.commandPool = g.scratch_pool;
         if (vkAllocateCommandBuffers(g.device, &ai, &g.scratch_cmd) != VK_SUCCESS) return false;
+    }
+    // Zero-copy phase-B transport probe (025 follow-up, marker-gated one-off): can this app-domain
+    // process connect to a shell-domain unix socket (abstract and filesystem path variants)?
+    // The daemon shell server is probes/npu_probe/unix probe (external); results are logged once.
+    if (::access("/storage/emulated/0/Download/games/cyport_zc_probe", F_OK) == 0) {
+        const auto try_connect = [&](const char* name, const sockaddr_un& addr, socklen_t len) {
+            const int fd = ::socket(AF_UNIX, SOCK_STREAM, 0);
+            if (fd < 0) {
+                CYP_LOGW(kTag, "zc-probe %s: socket errno=%d", name, errno);
+                return;
+            }
+            if (::connect(fd, reinterpret_cast<const sockaddr*>(&addr), len) != 0) {
+                CYP_LOGW(kTag, "zc-probe %s: connect errno=%d (%s)", name, errno, std::strerror(errno));
+            } else {
+                char buf[64] = {};
+                const ssize_t n = ::recv(fd, buf, sizeof(buf) - 1, 0);
+                CYP_LOGI(kTag, "zc-probe %s: connect OK, greeting %zd bytes: %s", name, n, n > 0 ? buf : "(none)");
+            }
+            ::close(fd);
+        };
+        sockaddr_un abstract_addr{};
+        abstract_addr.sun_family = AF_UNIX;
+        abstract_addr.sun_path[0] = '\0';
+        std::strcpy(abstract_addr.sun_path + 1, "cyp_zc_probe");
+        try_connect("abstract",
+                    abstract_addr,
+                    static_cast<socklen_t>(sizeof(sa_family_t) + 1 + std::strlen("cyp_zc_probe")));
+        sockaddr_un fs_addr{};
+        fs_addr.sun_family = AF_UNIX;
+        std::strcpy(fs_addr.sun_path, "/data/local/tmp/cyp_zc_probe.sock");
+        try_connect("fs-path", fs_addr, static_cast<socklen_t>(sizeof(sa_family_t) + std::strlen(fs_addr.sun_path)));
     }
     start_worker();
     g.is_ready = true;
