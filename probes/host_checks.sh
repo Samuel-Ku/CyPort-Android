@@ -19,6 +19,12 @@ python3 probes/npu_probe/fsr4_layout_check.py | tail -1
 
 echo "== 018 matrix reader self-test =="
 python3 probes/npu_probe/matrix018_check.py --self-test
+python3 probes/npu_probe/matrix018_check.py probes/npu_probe/fixtures/sample018.txt > /tmp/matrix018_fixture.out
+grep -q "BRIDGE_LIMITED" /tmp/matrix018_fixture.out
+grep -q "FRESHNESS_OK" /tmp/matrix018_fixture.out
+grep -q "dominant=feature" /tmp/matrix018_fixture.out
+grep -q "available for a rewrite" /tmp/matrix018_fixture.out
+echo "matrix fixture OK"
 
 echo "== embedded SPIR-V freshness (fsr4 shaders) =="
 python3 tools/shaders_rebuild.py --check fsr4_features_tex fsr4_post fsr4_rcas \

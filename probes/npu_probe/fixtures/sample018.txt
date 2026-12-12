@@ -1,0 +1,7 @@
+HTP vote profile=fixed corner=0x60 rc=0x0 (power id 7)
+FSR4/NPU 10.0s: posts=330 (held 33, regressions 0, new 29.70/s) | worker round trips 297, rtt avg 37.0 max 80.0 ms, stamp wait avg 16.7 ms | npu avg 13.4 ms | source age max 70 ms, held streak max 3 | quarantined 0, bridge failures 0, no-motion 0
+FSR4/NPU 20.0s: posts=310 (held 31, regressions 0, new 31.00/s) | worker round trips 279, rtt avg 30.0 max 55.0 ms, stamp wait avg 16.7 ms | npu avg 13.2 ms | source age max 65 ms, held streak max 2 | quarantined 0, bridge failures 1, no-motion 2
+gpu stages avg us: feature 900 post 700 rcas 300 present 100 (n=600)
+Descriptor buffer (query only, not enabled): descriptorBuffer=1 captureReplay=1 imageLayoutIgnored=1 pushDescriptors=1
+Descriptor buffer sizes: offsetAlign=64 maxBindings=4 combinedSampler=128 sampledImage=64 storageImage=64 sampler=64 storageBuffer=128 robustStorageBuffer=128
+tcp htp minute: 2000 frames, avg 13400 us, worst 72000 us, >50ms 3, >100ms 0, buckets <20ms:1990 20-50:7 50-100:3 >100:0
