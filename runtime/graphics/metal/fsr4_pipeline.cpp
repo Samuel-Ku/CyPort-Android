@@ -151,12 +151,12 @@ struct State {
         Buffer rpj;   // rectified history, 2 words/texel
         Buffer mulr;  // mu-law'd LR, 2 words/texel
         Buffer post_params;
-        PostPush params{};
         VkDescriptorSet feature_set = VK_NULL_HANDLE;
         VkDescriptorSet post_set = VK_NULL_HANDLE;
         std::atomic<int> state{static_cast<int>(SlotState::Free)};
         uint32_t counter = 0;  // stamp value of the last job recorded into this slot (render thread only)
         uint64_t source_seq = 0;  // global source-frame sequence of this slot's feature (render thread only)
+        int64_t source_time_ns = 0;  // steady-clock capture of the feature record (render thread only, 012-lite)
     };
     Slot slots[kSlots];
     Buffer stamp_buf;  // one word per slot: the feature pass's completion stamp, polled by the worker
@@ -166,14 +166,12 @@ struct State {
     int held_idx = -1;  // render thread only
     uint64_t next_source_seq = 0;   // render thread only
     uint64_t last_posted_seq = 0;   // newest source generation actually presented (render thread only)
-    // Present descriptor sets rotate (4 per format variant): updating a set another frame's command buffer may
-    // still be using is forbidden, and a 4-deep rotation means a set is only rewritten long after retirement.
-    static constexpr int kPresentSets = 4;
+    // Present descriptor sets rotate (8 per format variant): updating a set another frame's command buffer may
+    // still be using is forbidden, and the rotation depth is the slack against the in_flight escape (a commit that
+    // times out its wait can run several frames ahead; 8 keeps a set's rewrite far past any measured queue depth).
+    static constexpr int kPresentSets = 8;
     VkDescriptorSet present_sets[2][kPresentSets] = {};
     uint32_t present_seq = 0;  // render thread only
-    // Plain 2D storage views of the seam's output images (its storage_view is 2D_ARRAY, which an image2D present
-    // pass must not use). Cached per image.
-    std::unordered_map<VkImage, VkImageView> out_view_cache;
 
     Pipeline feature, post, rcas, present, present16, stamp;
 
@@ -195,6 +193,8 @@ struct State {
     VkCommandBuffer scratch_cmd = VK_NULL_HANDLE;
     VkFence scratch_fence = VK_NULL_HANDLE;
     // The seam's textures expose 2D-array views; the feature pass samples a plain 2D view, cached per image.
+    // Guarded by view2d_mtx (insert/evict; the render thread's lookup is one lock per texture per frame).
+    std::mutex view2d_mtx;
     std::unordered_map<VkImage, VkImageView> view2d_cache;
 
     // Bridge.
@@ -202,6 +202,20 @@ struct State {
     uint32_t frame_id = 0;
     Stats st{};
     int64_t npu_us_sum = 0;
+    // Worker-side wall-clock sums for Stats::avg_rtt_us / avg_stamp_wait_us (021), under jobs_mtx with st.
+    int64_t rtt_sum_us = 0;
+    int64_t stamp_wait_sum_us = 0;
+    uint64_t rtt_n = 0;
+    // Per-window accumulators for take_window_stats() (015): sums/peaks reset on each take, win_prev anchors
+    // the count deltas. All updated under jobs_mtx alongside the cumulative Stats.
+    Stats win_prev{};
+    int64_t win_rtt_sum_us = 0, win_stamp_sum_us = 0, win_npu_sum_us = 0;
+    uint64_t win_rtt_n = 0;
+    double win_max_rtt_us = 0.0, win_max_stamp_us = 0.0, win_max_age_ms = 0.0;
+    uint64_t win_max_held_streak = 0;
+    // The pacer's present period (020): the stamp deadline scales with it so a legitimately slow frame at scene
+    // entry does not quarantine its slot. 0 until the first present.
+    std::atomic<int64_t> frame_period_ns{0};
 };
 
 State g;
@@ -350,8 +364,13 @@ bool make_storage_image(uint32_t w, uint32_t h, VkImage& image, VkDeviceMemory& 
     return vkCreateImageView(g.device, &vi, nullptr, &view) == VK_SUCCESS;
 }
 
-// A plain 2D view of layer 0 of an image (the seam's textures only carry 2D-array views). Cached per image.
+// A plain 2D view of layer 0 of an image (the seam's textures only carry 2D-array views). Cached per image; the
+// cache mutex guards insert/evict so a retired-and-reused VkImage handle can never resolve to a stale view (011).
 VkImageView view_2d(VkImage image, VkFormat format) {
+    // The lock spans create+insert, not just the map ops: releasing it between lookup and insert would let a
+    // concurrent evict_views() (011) pass before the insert and resurrect a view for an already-retired image.
+    // Cache misses are per-texture (first use), so driver-call latency under the lock is not a frame-path cost.
+    std::lock_guard<std::mutex> lk(g.view2d_mtx);
     const auto it = g.view2d_cache.find(image);
     if (it != g.view2d_cache.end()) return it->second;
     VkImageViewCreateInfo ci{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
@@ -508,6 +527,9 @@ bool bridge_send(const void* input, VkDeviceSize input_size, void* output, VkDev
 // tensor to the daemon and marks the slot ready for a later frame's post pass. Nothing here touches the graphics
 // queue, and the render thread never waits.
 void worker_run() {
+    // Named for M2 "Thread scheduling" (019): an unnamed thread inherits its creator's comm and its core
+    // placement / run time cannot be audited from the logs at all.
+    ::pthread_setname_np(::pthread_self(), "cyp-fsr4-bridge");
     // Keep off the cores the game renders on: the reference daemon pins its socket/NPU threads to little cores for
     // the same reason (measured there as a large fence-wait win). One quiet core is plenty for a 25 MB copy loop.
     {
@@ -526,10 +548,20 @@ void worker_run() {
             job = g.jobs.front();
             g.jobs.pop_front();
         }
+        // Wall clock for the RTT split (021): dequeue -> stamp is the GPU's latency to reach the stamp dispatch,
+        // dequeue -> tensor back is the round trip the worker pays. Worker-side numbers; npu_us is the daemon's
+        // own graphExecute timing and says nothing about either.
+        const auto t_dequeue = std::chrono::steady_clock::now();
         Slot& slot = g.slots[job.slot];
         bool stamped = false;
+        int64_t stamp_wait_us = 0;
         if (flags) {
-            const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(250);
+            // The deadline scales with the pacer's frame period (020): a fixed 250 ms bound quarantines slots at
+            // scene entry, where measured frames run 100-300 ms and the stamp legitimately lands late. Waiting
+            // longer is always safe - the stamp IS the completion proof; the danger was the rush, not the wait.
+            const int64_t period = g.frame_period_ns.load(std::memory_order_relaxed);
+            const auto deadline =
+                t_dequeue + std::chrono::milliseconds(250) + std::chrono::nanoseconds(3 * period);
             while (std::chrono::steady_clock::now() < deadline) {
                 if (flags[job.slot] == job.counter) {
                     stamped = true;
@@ -538,6 +570,9 @@ void worker_run() {
                 if (g.worker_stop.load(std::memory_order_relaxed)) break;
                 std::this_thread::sleep_for(std::chrono::microseconds(500));
             }
+            stamp_wait_us = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() -
+                                                                                 t_dequeue)
+                                .count();
         }
         if (g.worker_stop.load(std::memory_order_relaxed)) break;
         if (!stamped) {
@@ -545,6 +580,9 @@ void worker_run() {
             slot.state.store(static_cast<int>(State::SlotState::Dead), std::memory_order_release);
             std::lock_guard<std::mutex> lk(g.jobs_mtx);
             ++g.st.bridge_failures;
+            // Terminal events (020): four quarantined slots kill the ring for the rest of the process, so the
+            // window stats count every one of them - the <=4 log warnings above do not.
+            ++g.st.stamp_timeouts;
             static std::atomic<uint32_t> s_stamp_timeouts{0};
             if (s_stamp_timeouts.fetch_add(1, std::memory_order_relaxed) < 4) {
                 CYP_LOGW(kTag, "bridge: slot %d never stamped (counter %u); slot quarantined", job.slot, job.counter);
@@ -573,17 +611,36 @@ void worker_run() {
             ++g.st.frames;
             g.npu_us_sum += static_cast<int64_t>(npu_us);
             g.st.avg_npu_us = static_cast<double>(g.npu_us_sum) / static_cast<double>(g.st.frames);
+            // RTT split (021): transport = rtt - npu_us; the ceiling for new sources per second is 1/rtt (the
+            // worker is serial). Without these clocks that ceiling was unmeasurable in the live path.
+            const int64_t rtt_us =
+                std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t_dequeue)
+                    .count();
+            g.st.last_rtt_us = static_cast<double>(rtt_us);
+            g.rtt_sum_us += rtt_us;
+            g.stamp_wait_sum_us += stamp_wait_us;
+            ++g.rtt_n;
+            g.st.avg_rtt_us = static_cast<double>(g.rtt_sum_us) / static_cast<double>(g.rtt_n);
+            g.st.max_rtt_us = std::max(g.st.max_rtt_us, g.st.last_rtt_us);
+            g.st.avg_stamp_wait_us = static_cast<double>(g.stamp_wait_sum_us) / static_cast<double>(g.rtt_n);
+            g.st.max_stamp_wait_us = std::max(g.st.max_stamp_wait_us, static_cast<double>(stamp_wait_us));
+            g.win_rtt_sum_us += rtt_us;
+            g.win_stamp_sum_us += stamp_wait_us;
+            g.win_npu_sum_us += static_cast<int64_t>(npu_us);
+            ++g.win_rtt_n;
+            g.win_max_rtt_us = std::max(g.win_max_rtt_us, g.st.last_rtt_us);
+            g.win_max_stamp_us = std::max(g.win_max_stamp_us, static_cast<double>(stamp_wait_us));
         }
-        // The feature stamp also retires the previous post on this slot. Only now is
-        // it safe to overwrite its mapped parameters, even with immediate slot reuse.
-        std::memcpy(slot.post_params.mapped, &slot.params, sizeof(slot.params));
+        // Post parameters are no longer host-published here: run_frame records them into the command buffer via
+        // vkCmdUpdateBuffer when it claims the slot for the post pass (022), so no host write can race a
+        // still-executing post dispatch on held re-presentations.
         slot.state.store(static_cast<int>(State::SlotState::Ready), std::memory_order_release);
         {
             static std::atomic<uint32_t> s_dones{0};
             const uint32_t done = s_dones.fetch_add(1, std::memory_order_relaxed);
             if (done < 3 || (done % 300) == 0) {
-                CYP_LOGI(kTag, "worker: slot %d ready (npu %.0f us, round trip %llu)", job.slot,
-                         static_cast<double>(npu_us), static_cast<unsigned long long>(done));
+                CYP_LOGI(kTag, "worker: slot %d ready (npu %.0f us, rtt %.0f us, round trip %llu)", job.slot,
+                         static_cast<double>(npu_us), g.st.last_rtt_us, static_cast<unsigned long long>(done));
             }
         }
     }
@@ -709,7 +766,9 @@ bool init(const Init& cfg) {
                                    g.slots[i].out) &&
                        make_buffer(f32 * 2 * lr_w * lr_h, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, g.slots[i].mulr) &&
                        make_buffer(f32 * 2 * out_w * out_h, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, g.slots[i].rpj) &&
-                       make_buffer(sizeof(PostPush), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, g.slots[i].post_params);
+                       make_buffer(sizeof(PostPush),
+                                   VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                                   g.slots[i].post_params);
             if (slots_ok) {
                 std::memset(g.slots[i].rpj.mapped, 0, g.slots[i].rpj.size);
                 std::memset(g.slots[i].mulr.mapped, 0, g.slots[i].mulr.size);
@@ -723,7 +782,13 @@ bool init(const Init& cfg) {
     }
 
     const std::vector<VkDescriptorType> st = {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER};
-    std::vector<VkDescriptorType> feature_types = {st[0], st[0], st[0], st[0], st[0], st[0], st[0],
+    // Bindings 4 (u_motion) and 5 (u_color) are combined image samplers in the shader (verified against the
+    // embedded SPIR-V): declaring them STORAGE_BUFFER here made every per-frame sampler write a type-mismatched
+    // descriptor update - UB that Turnip happens to tolerate, but permanently poisoning any validation-layer run
+    // of the module (023).
+    std::vector<VkDescriptorType> feature_types = {st[0], st[0], st[0], st[0],
+                                                   VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+                                                   VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, st[0],
                                                    VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, st[0]};
     std::vector<VkDescriptorType> post_types = {st[0], st[0], st[0], st[0], st[0], st[0], st[0],
                                                 VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, st[0]};
@@ -741,12 +806,14 @@ bool init(const Init& cfg) {
         return false;
     }
 
+    // Pool budget with kPresentSets=8 and three sampler bindings per feature set (023/017): feature sets take
+    // 3 CIS each (12), present sets take 16 sets x (1 buffer + 1 image), post sets take 1 storage image each (4).
     VkDescriptorPoolSize sizes[4] = {{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 96},
-                                     {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 8},
-                                     {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 16},
+                                     {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 12},
+                                     {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 24},
                                      {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 4}};
     VkDescriptorPoolCreateInfo pci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
-    pci.maxSets = 24;
+    pci.maxSets = 32;
     pci.poolSizeCount = 4;
     pci.pPoolSizes = sizes;
     if (vkCreateDescriptorPool(g.device, &pci, nullptr, &g.pool) != VK_SUCCESS) return false;
@@ -963,6 +1030,15 @@ void shutdown() {
     g.frame_id = 0;
     g.held_idx = -1;
     g.npu_us_sum = 0;
+    g.rtt_sum_us = 0;
+    g.stamp_wait_sum_us = 0;
+    g.rtt_n = 0;
+    g.win_prev = Stats{};
+    g.win_rtt_sum_us = g.win_stamp_sum_us = g.win_npu_sum_us = 0;
+    g.win_rtt_n = 0;
+    g.win_max_rtt_us = g.win_max_stamp_us = g.win_max_age_ms = 0.0;
+    g.win_max_held_streak = 0;
+    g.frame_period_ns.store(0, std::memory_order_relaxed);
 }
 
 bool ready() { return g.is_ready; }
@@ -970,6 +1046,63 @@ bool ready() { return g.is_ready; }
 Stats stats() {
     std::lock_guard<std::mutex> lk(g.jobs_mtx);
     return g.st;
+}
+
+// Per-window snapshot for the periodic log (015): count deltas since the previous take, window averages and
+// peaks, then reset the window accumulators. A counter that went backwards means Stats was reset at shutdown:
+// that field's delta is the absolute value, not a huge unsigned wrap.
+WindowStats take_window_stats() {
+    std::lock_guard<std::mutex> lk(g.jobs_mtx);
+    auto delta = [](uint64_t cur, uint64_t prev) { return cur >= prev ? cur - prev : cur; };
+    WindowStats w{};
+    w.frames = delta(g.st.frames, g.win_prev.frames);
+    w.presented = delta(g.st.presented, g.win_prev.presented);
+    w.held_presented = delta(g.st.held_presented, g.win_prev.held_presented);
+    w.regressions = delta(g.st.regressions, g.win_prev.regressions);
+    w.stamp_timeouts =
+        g.st.stamp_timeouts >= g.win_prev.stamp_timeouts ? g.st.stamp_timeouts - g.win_prev.stamp_timeouts
+                                                         : g.st.stamp_timeouts;
+    w.bridge_failures =
+        g.st.bridge_failures >= g.win_prev.bridge_failures ? g.st.bridge_failures - g.win_prev.bridge_failures
+                                                           : g.st.bridge_failures;
+    w.missing_motion = delta(g.st.missing_motion, g.win_prev.missing_motion);
+    if (g.win_rtt_n > 0) {
+        w.avg_rtt_us = static_cast<double>(g.win_rtt_sum_us) / static_cast<double>(g.win_rtt_n);
+        w.avg_stamp_wait_us = static_cast<double>(g.win_stamp_sum_us) / static_cast<double>(g.win_rtt_n);
+        w.avg_npu_us = static_cast<double>(g.win_npu_sum_us) / static_cast<double>(g.win_rtt_n);
+    }
+    w.max_rtt_us = g.win_max_rtt_us;
+    w.max_stamp_wait_us = g.win_max_stamp_us;
+    w.max_source_age_ms = g.win_max_age_ms;
+    w.max_held_streak = g.win_max_held_streak;
+    g.win_prev = g.st;
+    g.win_rtt_sum_us = g.win_stamp_sum_us = g.win_npu_sum_us = 0;
+    g.win_rtt_n = 0;
+    g.win_max_rtt_us = g.win_max_stamp_us = g.win_max_age_ms = 0.0;
+    g.win_max_held_streak = 0;
+    return w;
+}
+
+// The seam retires images (011): drop this module's cached views of that image. Called from the seam's deferred
+// release path once the GPU is done with the image, before the image handle can be reused. Defined here with the
+// other header-visible functions: inside the anonymous namespace above it would get internal linkage and the
+// seam's call would stay undefined at link time.
+void evict_views(VkImage image) {
+    VkImageView stale = VK_NULL_HANDLE;
+    {
+        std::lock_guard<std::mutex> lk(g.view2d_mtx);
+        const auto it = g.view2d_cache.find(image);
+        if (it != g.view2d_cache.end()) {
+            stale = it->second;
+            g.view2d_cache.erase(it);
+        }
+    }
+    if (stale) vkDestroyImageView(g.device, stale, nullptr);
+}
+
+// The pacer's present period (020): the worker's stamp deadline scales with the real frame pacing. 0 = unset.
+void note_frame_period_ns(int64_t period_ns) {
+    if (period_ns > 0) g.frame_period_ns.store(period_ns, std::memory_order_relaxed);
 }
 
 bool matches(uint32_t lr_w, uint32_t lr_h, uint32_t out_w, uint32_t out_h) {
@@ -1132,6 +1265,13 @@ bool run_frame(VkCommandBuffer cmd, const Frame& frame) {
     // Without a storage output view there is nothing to present into; the seam then falls back to its own upscaler
     // rather than leaving the frame black.
     if (frame.out_view == VK_NULL_HANDLE) return false;
+    if (frame.motion_image == VK_NULL_HANDLE) {
+        // No motion texture this frame (025's untagged-input case): still a clean fallback, but count it - a
+        // run of these otherwise reads exactly like NPU/bridge failure in the window numbers.
+        std::lock_guard<std::mutex> lk(g.jobs_mtx);
+        ++g.st.missing_motion;
+        return false;
+    }
     const VkImageView color_view = view_2d(frame.lr_color_image, frame.lr_color_format);
     const VkImageView motion_view = view_2d(frame.motion_image, frame.motion_format);
     if (color_view == VK_NULL_HANDLE || motion_view == VK_NULL_HANDLE) return false;
@@ -1201,6 +1341,10 @@ bool run_frame(VkCommandBuffer cmd, const Frame& frame) {
     if (slot_idx >= 0) {
     Slot& slot = g.slots[slot_idx];
     slot.source_seq = ++g.next_source_seq;
+    // 012-lite: the source's steady-clock capture, for the window stats' max_source_age_ms.
+    slot.source_time_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                              std::chrono::steady_clock::now().time_since_epoch())
+                              .count();
     uint32_t counter = ++slot.counter;
     if (counter == 0) counter = ++slot.counter;  // 0 is the stamp buffer's initial value
 
@@ -1259,8 +1403,6 @@ bool run_frame(VkCommandBuffer cmd, const Frame& frame) {
     } stamp{counter, static_cast<uint32_t>(slot_idx)};
     vkCmdPushConstants(cmd, g.stamp.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(stamp), &stamp);
     vkCmdDispatch(cmd, 1, 1, 1);
-    slot.params = PostPush{frame.exposure, frame.jitter_x, frame.jitter_y, 0.0f, g.dims.out_w, g.dims.out_h,
-                           g.dims.lr_w, g.dims.lr_h, 1.0f, 0.0f, 0.0f, 0.0f};
     enqueue_job({slot_idx, counter});
     }  // slot acquired
 
@@ -1271,10 +1413,18 @@ bool run_frame(VkCommandBuffer cmd, const Frame& frame) {
     Slot& ready = g.slots[ready_idx];
     {
         // Refresh the parameters for THIS frame (jitter rotates per frame; a held result re-presented with its
-        // original frame's jitter swims by a subpixel). The slot is claimed, so no other writer touches it.
+        // original frame's jitter swims by a subpixel). Recorded INTO THE COMMAND BUFFER via vkCmdUpdateBuffer
+        // (022): the data is captured at record time, so no later host write can race a still-executing post
+        // dispatch - the old host memcpy raced exactly that on held re-presentations, where in_flight keeps the
+        // previous frame's post executing while this one records.
         PostPush pp{frame.exposure, frame.jitter_x, frame.jitter_y, 0.0f, g.dims.out_w, g.dims.out_h, g.dims.lr_w,
                     g.dims.lr_h, 1.0f, 0.0f, 0.0f, 0.0f};
-        std::memcpy(ready.post_params.mapped, &pp, sizeof(pp));
+        vkCmdUpdateBuffer(cmd, ready.post_params.buffer, 0, sizeof(PostPush), &pp);
+        VkMemoryBarrier pb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+        pb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        pb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &pb, 0,
+                             nullptr, 0, nullptr);
     }
 
     {
@@ -1350,9 +1500,23 @@ bool run_frame(VkCommandBuffer cmd, const Frame& frame) {
         bool regressed = false;
         std::lock_guard<std::mutex> lk(g.jobs_mtx);
         ++g.st.presented;
+        // 012-lite: how stale the asynchronous pipeline actually ran. Age is measured from the FEATURE record of
+        // the source whose result this post presents (a held re-presentation ages the same source again), so a
+        // long held streak shows up as a growing age - the visible symptom before any policy change is considered.
+        const int64_t now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                   std::chrono::steady_clock::now().time_since_epoch())
+                                   .count();
+        const double age_ms =
+            ready.source_time_ns > 0 ? static_cast<double>(now_ns - ready.source_time_ns) * 1e-6 : 0.0;
+        g.st.max_source_age_ms = std::max(g.st.max_source_age_ms, age_ms);
+        g.win_max_age_ms = std::max(g.win_max_age_ms, age_ms);
         if (from_held) {
             ++g.st.held_presented;
+            ++g.st.held_streak;
+            g.st.max_held_streak = std::max(g.st.max_held_streak, g.st.held_streak);
+            g.win_max_held_streak = std::max(g.win_max_held_streak, g.st.held_streak);
         } else {
+            g.st.held_streak = 0;
             regressed = ready.source_seq <= g.last_posted_seq;
             if (regressed) ++g.st.regressions;
             if (ready.source_seq > g.last_posted_seq) g.last_posted_seq = ready.source_seq;

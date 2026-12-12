@@ -65,7 +65,11 @@ struct Frame {
     float mv_scale_x = 0.0f, mv_scale_y = 0.0f;
     VkImage out_image = VK_NULL_HANDLE;      // the seam's output image (the module makes its own plain 2D view of it)
     VkFormat out_format = VK_FORMAT_UNDEFINED;  // the output image's format (selects the present pass variant)
-    VkImageView out_view = VK_NULL_HANDLE;   // the seam's MetalFX output storage view (written by the present pass)
+    // Applicability proof, not a view the module uses: the seam passes its storage_view only when the output has
+    // storage usage, and run_frame rejects a null here - that is what keeps the present pass's imageStore off
+    // non-storage outputs (the blit-dst-only case falls back to the seam's own upscaler). The present pass writes
+    // through its OWN cached 2D view of out_image; do not "clean up" this field without keeping the null check.
+    VkImageView out_view = VK_NULL_HANDLE;
     float jitter_x = 0.0f, jitter_y = 0.0f;
     bool reset = false;
     float exposure = 1.0f;
@@ -82,7 +86,58 @@ struct Stats {
     double last_npu_us = 0.0;
     double avg_npu_us = 0.0;
     uint32_t bridge_failures = 0;
+    // Worker-side wall clock (021): the round trip the worker sees (dequeue -> tensor back), and the part of it
+    // spent waiting for the GPU to stamp the input tensor. Distinct from npu_us, which the daemon measures.
+    double last_rtt_us = 0.0;
+    double avg_rtt_us = 0.0;
+    double max_rtt_us = 0.0;
+    double avg_stamp_wait_us = 0.0;
+    double max_stamp_wait_us = 0.0;
+    // Liveness of the asynchronous pipeline (012-lite): how long the oldest presented source had been in flight,
+    // and how many consecutive frames re-presented the held result. Render-thread values, published under the
+    // stats lock. Recorded posts, not display presents - SurfaceFlinger stays the ground truth for pacing.
+    double max_source_age_ms = 0.0;
+    uint64_t held_streak = 0;         // current consecutive held re-presentations
+    uint64_t max_held_streak = 0;
+    // Slots quarantined because their stamp never fired (020). Terminal events: four of them leave the ring dead
+    // for the rest of the process, so every one of these counts - the <=4 log warnings do not.
+    uint32_t stamp_timeouts = 0;
+    // Frames the seam handed over without a motion texture (025): run_frame falls back for the whole frame
+    // (silently, apart from the first few skip warnings), which can look exactly like an NPU problem in the
+    // window numbers unless the missing input is counted separately.
+    uint64_t missing_motion = 0;
 };
 Stats stats();
+
+// One diagnostics window (015): counts are deltas since the previous take, averages/peaks cover only this
+// window. Cumulative Stats alone cannot express the matrix thresholds (a scene-entry spike would poison every
+// later window's max), so the periodic log takes these instead and the take resets the window accumulators.
+struct WindowStats {
+    uint64_t frames = 0;            // worker round trips completed in the window
+    uint64_t presented = 0;         // post passes recorded in the window
+    uint64_t held_presented = 0;
+    uint64_t regressions = 0;
+    uint32_t stamp_timeouts = 0;
+    uint32_t bridge_failures = 0;
+    uint64_t missing_motion = 0;
+    double avg_rtt_us = 0.0;
+    double max_rtt_us = 0.0;
+    double avg_stamp_wait_us = 0.0;
+    double max_stamp_wait_us = 0.0;
+    double avg_npu_us = 0.0;
+    double max_source_age_ms = 0.0;
+    uint64_t max_held_streak = 0;
+};
+WindowStats take_window_stats();
+
+// The pacer's frame period (present pacing, 0 when unset): the worker scales its stamp deadline with it instead
+// of a fixed wall-clock guess, because at scene entry a legitimately executing frame can outlast any fixed bound
+// (020). Cheap, atomic, called from the present path.
+void note_frame_period_ns(int64_t period_ns);
+
+// The seam retires images (deferred release, after the GPU is done with them): drop this module's cached plain-2D
+// views of that image so a reused VkImage handle can never resolve to a stale view (011). Thread-safe against the
+// render thread's lookups.
+void evict_views(VkImage image);
 
 }  // namespace cyport::gfx::metal::fsr4

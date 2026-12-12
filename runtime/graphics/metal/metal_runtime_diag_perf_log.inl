@@ -882,6 +882,36 @@ void log_frame_pacing(uint64_t frames_now, uint64_t draws_now) {
                  secs, static_cast<unsigned long long>(t - s_prev_t), static_cast<unsigned long long>(s - s_prev_s),
                  static_cast<unsigned long long>(fi - s_prev_fi), static_cast<unsigned long long>(fiw - s_prev_fiw),
                  static_cast<unsigned long long>(fic - s_prev_fic), static_cast<unsigned long long>(fin - s_prev_fin));
+        // FSR4/NPU window (015/012-lite/020/021): the decision numbers for the asynchronous upscaler - new posts,
+        // held repeats, source regressions, stamp quarantines and the worker's own RTT split. "New" counts posts
+        // that advanced the newest presented source (presented - held - regressions deltas); posts are recorded
+        // encodes, NOT display presents - SurfaceFlinger remains the ground truth for pacing.
+        {
+            // Window values (take_window_stats): averages/peaks cover THIS window only, so a scene-entry spike
+            // cannot poison every later window's max (015 correctness fix).
+            const fsr4::WindowStats w = fsr4::take_window_stats();
+            if (fsr4::ready() &&
+                (w.presented != 0 || w.frames != 0 || w.stamp_timeouts != 0 || w.bridge_failures != 0 ||
+                 w.missing_motion != 0 || w.max_source_age_ms != 0.0 || w.max_held_streak != 0)) {
+                const double new_per_s = static_cast<double>(
+                                             w.presented > w.held_presented + w.regressions
+                                                 ? w.presented - w.held_presented - w.regressions
+                                                 : 0) /
+                                         secs;
+                CYP_LOGI(kTag,
+                         "FSR4/NPU %.1fs: posts=%llu (held %llu, regressions %llu, new %.2f/s) | worker round trips "
+                         "%llu, rtt avg %.1f max %.1f ms, stamp wait avg %.1f ms | npu avg %.1f ms | source age max "
+                         "%.0f ms, held streak max %llu | quarantined %u, bridge failures %llu, no-motion %llu",
+                         secs, static_cast<unsigned long long>(w.presented),
+                         static_cast<unsigned long long>(w.held_presented),
+                         static_cast<unsigned long long>(w.regressions), new_per_s,
+                         static_cast<unsigned long long>(w.frames), w.avg_rtt_us * 1e-3, w.max_rtt_us * 1e-3,
+                         w.avg_stamp_wait_us * 1e-3, w.avg_npu_us * 1e-3, w.max_source_age_ms,
+                         static_cast<unsigned long long>(w.max_held_streak), w.stamp_timeouts,
+                         static_cast<unsigned long long>(w.bridge_failures),
+                         static_cast<unsigned long long>(w.missing_motion));
+            }
+        }
         if (fi != s_prev_fi) {
             // 0.1.201: what made the game's generated frames, and the depth / motion copies they were made from.
             static uint64_t s_prev_l[2] = {};

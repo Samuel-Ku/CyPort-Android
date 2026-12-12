@@ -311,6 +311,9 @@ void reap_released_resources() CYP_EXCLUDES(g_init_mtx, g_submit_mtx) {
             freed_ids.push_back(0x10000001ULL + d.slot);
         }
         if (d.image != VK_NULL_HANDLE) {
+            // The FSR4 module caches plain 2D views of the seam's images: drop them before the handle can be
+            // reused (011). After this point the image and every view created on it are destroyed together.
+            fsr4::evict_views(d.image);
             {
                 // Render-target views are cached per VkImage; the handle value may be reused.
                 std::lock_guard lock(g_rt_view_mtx);

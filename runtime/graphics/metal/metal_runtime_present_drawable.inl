@@ -127,6 +127,9 @@ void pace_next_drawable() {
         const int64_t game_period = std::max<int64_t>(limit ? 1'000'000'000LL / limit : 0, eco_period);
         const int64_t period = game_period / (fg ? 2 : 1);
         g_paced_period_ns.store(period, std::memory_order_relaxed);
+        // The FSR4 worker scales its stamp deadline with the paced period (020): a fixed bound quarantined slots at
+        // scene entry, where frames legitimately run 100-300 ms.
+        fsr4::note_frame_period_ns(period);
         // A new limit, the first frame or a long gap (loading, pause): start the grid at "now" rather than racing to
         // catch up with frames that never happened.
         if (period != s_period_seen || s_target_ns == 0 || now - s_target_ns > 4 * period) {

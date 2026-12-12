@@ -144,6 +144,7 @@
     X(vkCmdSetStencilReference)                   \
     X(vkCmdSetStencilWriteMask)                   \
     X(vkCmdSetViewport)                           \
+    X(vkCmdUpdateBuffer)                          \
     X(vkCmdWaitEvents)                            \
     X(vkCmdWriteTimestamp)
 
