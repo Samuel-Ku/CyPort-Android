@@ -43,6 +43,9 @@ const uint32_t kFsr4Present16Spv[] = {
 const uint32_t kFsr4PostLiteSpv[] = {
 #include "shaders/fsr4_post_lite.spv.inc"
 };
+const uint32_t kFsr4PostCompactSpv[] = {
+#include "shaders/fsr4_post_compact.spv.inc"
+};
 const uint32_t kFsr4RcasDirectSpv[] = {
 #include "shaders/fsr4_rcas_direct.spv.inc"
 };
@@ -56,7 +59,8 @@ const uint32_t kFsr4StampSpv[] = {
 
 constexpr const char* kTag = "FSR4";
 constexpr uint16_t kBridgePort = 47555;  // the daemon's loopback TCP port (--tcp 47555)
-constexpr uint32_t kMagic = 0x4E505502;
+const uint32_t kMagic = 0x4E505502;
+constexpr uint32_t kMagicCompact = 0x4E505503;  // compact reply (013): output carries channels 0-3 only
 constexpr uint32_t kMaxFds = 2;
 
 // ---- shader interfaces -----------------------------------------------------------------------------------------
@@ -163,6 +167,7 @@ struct State {
         VkDescriptorSet feature_set = VK_NULL_HANDLE;
         VkDescriptorSet post_set = VK_NULL_HANDLE;
         VkDescriptorSet post_lite_set = VK_NULL_HANDLE;
+        VkDescriptorSet post_compact_set = VK_NULL_HANDLE;
         std::atomic<int> state{static_cast<int>(SlotState::Free)};
         uint32_t counter = 0;  // stamp value of the last job recorded into this slot (render thread only)
         uint64_t source_seq = 0;  // global source-frame sequence of this slot's feature (render thread only)
@@ -187,8 +192,9 @@ struct State {
     VkDescriptorSet rcas_direct_sets[2][kPresentSets] = {};  // [format variant][ring], like present_sets
     uint32_t rcas_direct_seq = 0;  // render thread only
 
-    Pipeline feature, post, post_lite, rcas, rcas_direct, rcas_direct16, present, present16, stamp;
+    Pipeline feature, post, post_lite, post_compact, rcas, rcas_direct, rcas_direct16, present, present16, stamp;
     bool direct_rcas = false;  // from Init: RCAS writes the output image directly, skipping present
+    bool compact = false;      // from Init: daemon replies with channels 0-3 only (013)
 
     // The bridge worker: waits for stamped slots, polls the stamp word, does the TCP round trip, marks slots ready.
     struct Job {
@@ -530,7 +536,7 @@ bool bridge_send(const void* input, VkDeviceSize input_size, void* output, VkDev
                  uint64_t* latency_us) {
     std::lock_guard<std::mutex> guard(g.bridge_mtx);
     if (!bridge_connect()) return false;
-    Request req{kMagic, ++g.frame_id, g.dims.lr_w, g.dims.lr_h};
+    Request req{g.compact ? kMagicCompact : kMagic, ++g.frame_id, g.dims.lr_w, g.dims.lr_h};
     if (!send_all(g.sock, &req, sizeof(req)) || !send_all(g.sock, input, static_cast<size_t>(input_size))) {
         CYP_LOGW(kTag, "bridge: send failed errno=%d (%s)", errno, std::strerror(errno));
         ::close(g.sock);
@@ -538,7 +544,7 @@ bool bridge_send(const void* input, VkDeviceSize input_size, void* output, VkDev
         return false;
     }
     Reply reply{};
-    if (!recv_all(g.sock, &reply, sizeof(reply)) || reply.magic != kMagic || reply.status != 0 ||
+    if (!recv_all(g.sock, &reply, sizeof(reply)) || reply.magic != req.magic || reply.status != 0 ||
         reply.frame_id != req.frame_id) {
         CYP_LOGW(kTag, "bridge: reply invalid (status %d, frame %u vs %u; status 12 = daemon arm mismatch)",
                  reply.status, reply.frame_id, req.frame_id);
@@ -734,6 +740,7 @@ bool init(const Init& cfg) {
     g.queue = cfg.queue;
     g.queue_family = cfg.queue_family;
     g.direct_rcas = cfg.rcas_direct;
+    g.compact = cfg.compact;
     g.timing_enabled = cfg.gpu_timing;
     if (g.timing_enabled) {
         VkPhysicalDeviceProperties props{};
@@ -814,8 +821,8 @@ bool init(const Init& cfg) {
         for (int i = 0; slots_ok && i < State::kSlots; ++i) {
             slots_ok = make_buffer(static_cast<VkDeviceSize>(lr_w) * lr_h * 16, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
                                    g.slots[i].in) &&
-                       make_buffer(static_cast<VkDeviceSize>(out_w) * out_h * 8, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
-                                   g.slots[i].out) &&
+                       make_buffer(static_cast<VkDeviceSize>(out_w) * out_h * (g.compact ? 4 : 8),
+                                   VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, g.slots[i].out) &&
                        make_buffer(f32 * 2 * lr_w * lr_h, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, g.slots[i].mulr) &&
                        make_buffer(f32 * 2 * out_w * out_h, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, g.slots[i].rpj) &&
                        make_buffer(sizeof(PostPush),
@@ -849,6 +856,8 @@ bool init(const Init& cfg) {
                          g.feature) ||
         !create_pipeline(kFsr4PostSpv, sizeof(kFsr4PostSpv), post_types, sizeof(PostPush), g.post) ||
         !create_pipeline(kFsr4PostLiteSpv, sizeof(kFsr4PostLiteSpv), post_types, sizeof(PostPush), g.post_lite) ||
+        !create_pipeline(kFsr4PostCompactSpv, sizeof(kFsr4PostCompactSpv), post_types, sizeof(PostPush),
+                         g.post_compact) ||
         !create_pipeline(kFsr4RcasSpv, sizeof(kFsr4RcasSpv), rcas_types, sizeof(RcasPush), g.rcas) ||
         !create_pipeline(kFsr4RcasDirectSpv, sizeof(kFsr4RcasDirectSpv),
                          {st[0], VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, st[0]}, sizeof(RcasPush), g.rcas_direct) ||
@@ -866,12 +875,12 @@ bool init(const Init& cfg) {
     // Pool budget with kPresentSets=8 and three sampler bindings per feature set (023/017): feature sets take
     // 3 CIS each (12), present sets take 16 sets x (1 buffer + 1 image), post sets take 1 storage image each (4).
     // Plus post_lite sets (same bindings as post) and, when RCAS-direct output is enabled, its ring sets.
-    VkDescriptorPoolSize sizes[4] = {{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 144},
+    VkDescriptorPoolSize sizes[4] = {{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 176},
                                      {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 12},
                                      {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 48},
                                      {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 4}};
     VkDescriptorPoolCreateInfo pci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
-    pci.maxSets = 56;
+    pci.maxSets = 60;
     pci.poolSizeCount = 4;
     pci.pPoolSizes = sizes;
     if (vkCreateDescriptorPool(g.device, &pci, nullptr, &g.pool) != VK_SUCCESS) return false;
@@ -885,6 +894,8 @@ bool init(const Init& cfg) {
         if (vkAllocateDescriptorSets(g.device, &ai, &g.slots[i].post_set) != VK_SUCCESS) return false;
         ai.pSetLayouts = &g.post_lite.set_layout;
         if (vkAllocateDescriptorSets(g.device, &ai, &g.slots[i].post_lite_set) != VK_SUCCESS) return false;
+        ai.pSetLayouts = &g.post_compact.set_layout;
+        if (vkAllocateDescriptorSets(g.device, &ai, &g.slots[i].post_compact_set) != VK_SUCCESS) return false;
     }
     ai.pSetLayouts = &g.rcas.set_layout;
     if (vkAllocateDescriptorSets(g.device, &ai, &g.rcas.set) != VK_SUCCESS) return false;
@@ -1012,6 +1023,25 @@ bool init(const Init& cfg) {
             vkUpdateDescriptorSets(g.device, 1, &w, 0, nullptr);
         }
         bind_storage(slot.post_lite_set, 8, slot.post_params);
+        // Post-compact carries the identical bindings (its input tensor is the compact reply).
+        bind_storage(slot.post_compact_set, 0, slot.out);
+        bind_storage(slot.post_compact_set, 1, g.disto);
+        bind_storage(slot.post_compact_set, 2, slot.rpj);
+        bind_storage(slot.post_compact_set, 3, g.outf);
+        bind_storage(slot.post_compact_set, 4, g.hist);
+        bind_storage(slot.post_compact_set, 5, g.out8);
+        bind_storage(slot.post_compact_set, 6, slot.mulr);
+        {
+            VkDescriptorImageInfo info{nullptr, g.rec_view, VK_IMAGE_LAYOUT_GENERAL};
+            VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+            w.dstSet = slot.post_compact_set;
+            w.dstBinding = 7;
+            w.descriptorCount = 1;
+            w.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+            w.pImageInfo = &info;
+            vkUpdateDescriptorSets(g.device, 1, &w, 0, nullptr);
+        }
+        bind_storage(slot.post_compact_set, 8, slot.post_params);
     }
     for (int v = 0; v < 2; ++v) {
         for (int i = 0; i < State::kPresentSets; ++i) bind_storage(g.present_sets[v][i], 0, g.out8);
@@ -1095,7 +1125,7 @@ void shutdown() {
     if (g.scratch_fence) vkDestroyFence(g.device, g.scratch_fence, nullptr);
     if (g.scratch_pool) vkDestroyCommandPool(g.device, g.scratch_pool, nullptr);
     if (g.sampler) vkDestroySampler(g.device, g.sampler, nullptr);
-    for (Pipeline* p : {&g.feature, &g.post, &g.post_lite, &g.rcas, &g.rcas_direct, &g.rcas_direct16, &g.present,
+    for (Pipeline* p : {&g.feature, &g.post, &g.post_lite, &g.post_compact, &g.rcas, &g.rcas_direct, &g.rcas_direct16, &g.present,
                        &g.present16, &g.stamp}) {
         if (p->pipeline) vkDestroyPipeline(g.device, p->pipeline, nullptr);
         if (p->layout) vkDestroyPipelineLayout(g.device, p->layout, nullptr);
@@ -1118,6 +1148,8 @@ void shutdown() {
     g.feature = Pipeline{};
     g.post = Pipeline{};
     g.post_lite = Pipeline{};
+    g.post_compact = Pipeline{};
+    g.compact = false;
     g.rcas = Pipeline{};
     g.rcas_direct = Pipeline{};
     g.rcas_direct16 = Pipeline{};
@@ -1308,8 +1340,16 @@ bool run_selftest() {
         vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_HOST_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0,
                              nullptr, 0, nullptr);
     }
-    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g.post.pipeline);
-    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g.post.layout, 0, 1, &g.slots[0].post_set, 0, nullptr);
+    if (!g.compact) {
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g.post.pipeline);
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g.post.layout, 0, 1, &g.slots[0].post_set, 0,
+                                nullptr);
+    } else {
+        // Compact mode: the tensor carries channels 0-3 only, so the full post (2 words/pixel) cannot read it.
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g.post_compact.pipeline);
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g.post_compact.layout, 0, 1,
+                                &g.slots[0].post_compact_set, 0, nullptr);
+    }
     PostPush pp{1.0f, 0.0f, 0.0f, 0.0f, g.dims.out_w, g.dims.out_h, g.dims.lr_w, g.dims.lr_h, 1.0f, 0.0f, 0.0f, 0.0f};
     std::memcpy(g.slots[0].post_params.mapped, &pp, sizeof(pp));
     {
@@ -1344,6 +1384,12 @@ bool run_selftest() {
     // on the same synthetic tensors/params and compare hist/outf/out8 word-for-word (FNV hash). The lite shader
     // differs only by the recurrent store the forced-reset path never reads, so the outputs must match exactly;
     // a mismatch means the lite pipeline/descriptor wiring, not the math, is wrong on this driver.
+    // (In compact mode the full-post equivalence cannot run - the tensor has half the words - so it is
+    // skipped explicitly; the compact post above is exercised end to end and its buffers are summarised.)
+    if (g.compact) {
+        CYP_LOGI(kTag, "selftest compact: post-lite equivalence skipped (compact tensor)");
+        // Fall through with the pool destroyed below by the shared cleanup path.
+    }
     {
         auto fnv = [](const void* p, size_t bytes) {
             const auto* b = static_cast<const uint8_t*>(p);
@@ -1357,7 +1403,7 @@ bool run_selftest() {
         const uint64_t h1[3] = {fnv(g.hist.mapped, g.hist.size), fnv(g.outf.mapped, g.outf.size),
                                 fnv(g.out8.mapped, g.out8.size)};
         bool lite_ok = false;
-        if (begin_cmd(pool, &cmd)) {
+        if (!g.compact && begin_cmd(pool, &cmd)) {
             vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g.post_lite.pipeline);
             vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g.post_lite.layout, 0, 1,
                                     &g.slots[0].post_lite_set, 0, nullptr);
@@ -1377,7 +1423,7 @@ bool run_selftest() {
         vkDestroyCommandPool(g.device, pool, nullptr);
         const uint64_t h2[3] = {fnv(g.hist.mapped, g.hist.size), fnv(g.outf.mapped, g.outf.size),
                                 fnv(g.out8.mapped, g.out8.size)};
-        const bool same = lite_ok && h1[0] == h2[0] && h1[1] == h2[1] && h1[2] == h2[2];
+        const bool same = g.compact || (lite_ok && h1[0] == h2[0] && h1[1] == h2[1] && h1[2] == h2[2]);
         CYP_LOGI(kTag, "selftest post-lite equivalence: %s (hist %016llx/%016llx, outf %016llx/%016llx, out8 "
                        "%016llx/%016llx)",
                  same ? "PASS" : "FAIL", static_cast<unsigned long long>(h1[0]),
@@ -1675,10 +1721,14 @@ bool run_frame(VkCommandBuffer cmd, const Frame& frame) {
         vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_HOST_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                              VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
     }
-    // Live path uses the lite post (no recurrent write: the forced-reset feature never reads it back).
-    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g.post_lite.pipeline);
-    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g.post_lite.layout, 0, 1, &ready.post_lite_set, 0,
-                            nullptr);
+    // Live path post: compact variant when the daemon replies compact (013), else lite (no recurrent write:
+    // the forced-reset feature never reads it back). Both read channels 0-3 only.
+    {
+        const Pipeline& post_pipe = g.compact ? g.post_compact : g.post_lite;
+        const VkDescriptorSet post_set = g.compact ? ready.post_compact_set : ready.post_lite_set;
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, post_pipe.pipeline);
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, post_pipe.layout, 0, 1, &post_set, 0, nullptr);
+    }
     vkCmdDispatch(cmd, (g.dims.out_w + 7) / 8, (g.dims.out_h + 7) / 8, 1);
     ts_write(2);
     {

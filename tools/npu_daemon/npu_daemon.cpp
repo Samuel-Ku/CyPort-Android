@@ -74,6 +74,7 @@ Arm g_arm = kArms[0];
 uint32_t kInW, kInH, kInC, kOutW, kOutH, kOutC;
 constexpr uint32_t kMaxOutputs = 4;
 constexpr uint32_t kMagic = 0x4E505502;
+constexpr uint32_t kMagicCompact = 0x4E505503;  // compact reply (013): client wants channels 0-3 only
 constexpr int kMaxFds = 2;
 
 using GetProvidersFn = uint64_t (*)(const void*** providerList, uint32_t* numProviders);
@@ -688,6 +689,7 @@ int serve_tcp(int port) {
     double win_total_us = 0, win_worst_us = 0;
     std::vector<uint8_t> in(static_cast<size_t>(kInW) * kInH * kInC);
     std::vector<uint8_t> out(static_cast<size_t>(kOutW) * kOutH * kOutC);
+    std::vector<uint8_t> packed(out.size() / 2);  // compact-reply scratch (013)
     for (;;) {
         const int client_fd = ::accept(server, nullptr, nullptr);
         if (client_fd < 0) continue;
@@ -706,7 +708,8 @@ int serve_tcp(int port) {
         for (;;) {
             Request req{};
             if (!recv_all(client_fd, &req, sizeof(req))) break;
-            if (req.magic != kMagic) break;
+            if (req.magic != kMagic && req.magic != kMagicCompact) break;
+            const bool compact = req.magic == kMagicCompact;
             if (req.width != kInW || req.height != kInH) {
                 // The client is running the other arm (its tensor is a different size): fail loudly and drop the
                 // connection instead of reading the wrong number of bytes and deadlocking with the client.
@@ -714,7 +717,7 @@ int serve_tcp(int port) {
                             "matching --arm); closing connection\n",
                             req.width, req.height, kInW, kInH);
                 Reply reply{};
-                reply.magic = kMagic;
+                reply.magic = req.magic;
                 reply.frame_id = req.frame_id;
                 reply.status = 12;  // size mismatch: wrong --arm on one side
                 send_all(client_fd, &reply, sizeof(reply));
@@ -735,7 +738,7 @@ int serve_tcp(int port) {
             tdm.v1.clientBuf.dataSize = static_cast<uint32_t>(npu.dummy_buffer.size());
             Qnn_Tensor_t outs[2] = {tout, tdm};
             Reply reply{};
-            reply.magic = kMagic;
+            reply.magic = req.magic;
             reply.frame_id = req.frame_id;
             const double t0 = now_us();
             const uint64_t rc = npu.api.graphExecute(npu.graph, &tin, 1, outs, 2, nullptr, nullptr);
@@ -744,7 +747,17 @@ int serve_tcp(int port) {
             reply.latency_us = static_cast<uint64_t>(dt);
             if (!send_all(client_fd, &reply, sizeof(reply))) break;
             if (reply.status != 0) break;
-            if (!send_all(client_fd, out.data(), out.size())) break;
+            if (compact) {
+                // Pack channels 0-3 (the first word of each pixel pair) into the front half of a scratch
+                // buffer and send that (013): the graph still writes the full tensor, only the wire shrinks.
+                const auto* words = reinterpret_cast<const uint32_t*>(out.data());
+                auto* packed_words = reinterpret_cast<uint32_t*>(packed.data());
+                const size_t npix = out.size() / 8;
+                for (size_t i = 0; i < npix; ++i) packed_words[i] = words[2 * i];
+                if (!send_all(client_fd, packed.data(), packed.size())) break;
+            } else {
+                if (!send_all(client_fd, out.data(), out.size())) break;
+            }
             ++frames;
             total += dt;
             if (dt > worst) worst = dt;
