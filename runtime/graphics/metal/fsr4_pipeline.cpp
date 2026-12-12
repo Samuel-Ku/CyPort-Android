@@ -241,9 +241,11 @@ struct State {
     struct TsSlot {
         bool valid = false;
         uint32_t tries = 0;
+        uint64_t armed = 0;  // arm sequence number (stale-availability guard in collect_ts)
     };
     TsSlot ts_ring[kTsSlots]{};
     uint32_t ts_next = 0;
+    uint64_t ts_arm_count = 0;
     double ts_sum_us[4] = {};
     uint64_t ts_count = 0;
 };
@@ -1105,6 +1107,7 @@ void shutdown() {
     g.ts_period_ns = 0.0;
     for (auto& s : g.ts_ring) s = State::TsSlot{};
     g.ts_next = 0;
+    g.ts_arm_count = 0;
     g.ts_sum_us[0] = g.ts_sum_us[1] = g.ts_sum_us[2] = g.ts_sum_us[3] = 0.0;
     g.ts_count = 0;
     g.is_ready = false;
@@ -1418,6 +1421,9 @@ void collect_ts() {
     for (uint32_t s = 0; s < State::kTsSlots; ++s) {
         State::TsSlot& slot = g.ts_ring[s];
         if (!slot.valid) continue;
+        // A reset recorded but not yet executed leaves the previous availability intact (spec stale-read
+        // window); wait at least two arms before trusting the flags, as Machlator's retirement does.
+        if (g.ts_arm_count - slot.armed < 2) continue;
         // Layout per spec/Machlator: each query yields (timestamp, availability) as two uint64_t; stride 16.
         uint64_t vals[10] = {};
         const VkResult r = vkGetQueryPoolResults(g.device, g.ts_pool, s * State::kTsPerFrame, State::kTsPerFrame,
@@ -1530,7 +1536,7 @@ bool run_frame(VkCommandBuffer cmd, const Frame& frame) {
             const uint32_t cand = (g.ts_next + k) % State::kTsSlots;
             if (!g.ts_ring[cand].valid) {
                 ts_base = cand * State::kTsPerFrame;
-                g.ts_ring[cand] = State::TsSlot{true, 0};
+                g.ts_ring[cand] = State::TsSlot{true, 0, ++g.ts_arm_count};
                 g.ts_next = cand + 1;
                 ts_on = true;
                 break;
