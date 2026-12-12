@@ -1702,7 +1702,7 @@ bool run_frame(VkCommandBuffer cmd, const Frame& frame) {
     // MV dump (048 candidate 2, gather diagnostics only): a tiny stats pass reduces the raw motion field
     // the feature pass is about to sample (same sampler binding update pattern as feature bindings 4/5).
     // Summaries are read back from a previous frame's counters - lag is fine for one-off diagnostics.
-    if (g.gather && g.mv_dump_buf.mapped && frame.motion != VK_NULL_HANDLE) {
+    if (g.gather && g.mv_dump_buf.mapped && motion_view != VK_NULL_HANDLE) {
         if (g.mv_stats_valid && ++g.mv_dump_tick >= 120) {
             g.mv_dump_tick = 0;
             const auto* v = static_cast<const volatile int32_t*>(g.mv_dump_buf.mapped);
@@ -1728,7 +1728,7 @@ bool run_frame(VkCommandBuffer cmd, const Frame& frame) {
                      bits_to_float(v[6]), bits_to_float(v[7]), frame.mv_scale_x, frame.mv_scale_y, hist_age);
         }
         {
-            VkDescriptorImageInfo info{g.sampler, frame.motion, frame.motion_layout};
+            VkDescriptorImageInfo info{g.sampler, motion_view, frame.motion_layout};
             VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
             w.dstSet = g.mvstats_set;
             w.dstBinding = 0;
