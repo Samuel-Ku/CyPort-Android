@@ -176,6 +176,12 @@ struct State {
     };
     Slot slots[kSlots];
     Buffer stamp_buf;  // one word per slot: the feature pass's completion stamp, polled by the worker
+    // MV dump diagnostics (048 candidate 2): staging for a whole-texture motion copy every 120th gather
+    // frame; stats are read back on a later run_frame (one dump of lag is fine for one-off diagnostics).
+    Buffer mv_dump_buf;
+    uint64_t mv_dump_seq = 0;    // dumps recorded
+    uint64_t mv_dump_read = 0;   // dumps already summarised
+    uint64_t mv_dump_tick = 0;   // gather frames since the last recorded dump
     // The slot whose result is re-presented on frames with no newly ready result. Alternating between this
     // pipeline's output and the seam's fallback upscaler strobed badly on the device, so once primed the pipeline
     // presents its own last result every frame and the seam fallback is used only for the first frames.
@@ -822,8 +828,7 @@ bool init(const Init& cfg) {
     }
 
     {
-        bool slots_ok = make_buffer(sizeof(uint32_t) * State::kSlots, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, g.stamp_buf);
-        for (int i = 0; slots_ok && i < State::kSlots; ++i) {
+        bool slots_ok = make_buffer(sizeof(uint32_t) * State::kSlots, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, g.stamp_buf);        for (int i = 0; slots_ok && i < State::kSlots; ++i) {
             slots_ok = make_buffer(static_cast<VkDeviceSize>(lr_w) * lr_h * 16, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
                                    g.slots[i].in) &&
                        make_buffer(static_cast<VkDeviceSize>(out_w) * out_h * (g.compact ? 4 : 8),
@@ -843,6 +848,11 @@ bool init(const Init& cfg) {
             return false;
         }
         std::memset(g.stamp_buf.mapped, 0, static_cast<size_t>(g.stamp_buf.size));
+        // MV dump staging (048): whole motion texture at LR size, RG16F.
+        if (!make_buffer(static_cast<VkDeviceSize>(lr_w) * lr_h * 8, VK_BUFFER_USAGE_TRANSFER_DST_BIT, g.mv_dump_buf)) {
+            CYP_LOGW(kTag, "mv dump buffer could not be allocated");
+            return false;
+        }
     }
 
     const std::vector<VkDescriptorType> st = {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER};
@@ -1111,6 +1121,8 @@ void shutdown() {
         g.slots[i].counter = 0;
     }
     destroy_buffer(g.stamp_buf);
+    destroy_buffer(g.mv_dump_buf);
+    g.mv_dump_seq = g.mv_dump_read = g.mv_dump_tick = 0;
     destroy_buffer(g.weights);
     if (g.lr_color_view) vkDestroyImageView(g.device, g.lr_color_view, nullptr);
     if (g.lr_color) vkDestroyImage(g.device, g.lr_color, nullptr);
@@ -1676,6 +1688,74 @@ bool run_frame(VkCommandBuffer cmd, const Frame& frame) {
                                           static_cast<int64_t>(g.next_source_seq + 1) - static_cast<int64_t>(g.hist_source_seq),
                                           1, 8))
                                     : 1.0f;
+    // MV dump (048 candidate 2, gather diagnostics only): every 120th gather frame, copy the whole motion
+    // texture to staging before the feature pass samples it; summarise a previous dump on the host here
+    // (one dump of lag is fine - the GPU has long finished with it by the next dump).
+    if (g.gather && g.mv_dump_buf.mapped && frame.motion_image != VK_NULL_HANDLE) {
+        if (g.mv_dump_read < g.mv_dump_seq) {
+            ++g.mv_dump_read;
+            const auto* px = static_cast<const uint16_t*>(g.mv_dump_buf.mapped);
+            const size_t n = static_cast<size_t>(g.dims.lr_w) * g.dims.lr_h;
+            auto half_to_float = [](uint16_t h) {
+                const uint32_t sign = (h >> 15) & 1u;
+                const uint32_t exp = (h >> 10) & 0x1fu;
+                uint32_t mant = h & 0x3ffu;
+                float v = 0.0f;
+                if (exp == 0) v = (mant / 1024.0f) * 5.9604644e-8f;
+                else if (exp == 31) v = mant ? std::numeric_limits<float>::quiet_NaN() : std::numeric_limits<float>::infinity();
+                else v = std::ldexp(1.0f + mant / 1024.0f, static_cast<int>(exp) - 15);
+                return sign ? -v : v;
+            };
+            float mnx = 1e30f, mxx = -1e30f, mny = 1e30f, mxy = -1e30f;
+            uint64_t zero = 0;
+            float cx = 1e30f, cy = 1e30f;  // centre texel
+            const size_t centre = (static_cast<size_t>(g.dims.lr_h / 2) * g.dims.lr_w + g.dims.lr_w / 2) * 2;
+            for (size_t i = 0; i < n; ++i) {
+                const float x = half_to_float(px[2 * i]);
+                const float y = half_to_float(px[2 * i + 1]);
+                if (x == 0.0f && y == 0.0f) ++zero;
+                if (x < mnx) mnx = x;
+                if (x > mxx) mxx = x;
+                if (y < mny) mny = y;
+                if (y > mxy) mxy = y;
+                if (2 * i == centre) { cx = x; cy = y; }
+            }
+            CYP_LOGI(kTag,
+                     "mvstats #%llu: lr %ux%u x in [%.5f, %.5f] y in [%.5f, %.5f] zero %.1f%% centre (%.5f, %.5f) mv_scale (%.4f, %.4f) age %.0f",
+                     static_cast<unsigned long long>(g.mv_dump_read), g.dims.lr_w, g.dims.lr_h, mnx, mxx, mny, mxy,
+                     100.0 * static_cast<double>(zero) / static_cast<double>(n ? n : 1), cx, cy, frame.mv_scale_x,
+                     frame.mv_scale_y, hist_age);
+        }
+        if (++g.mv_dump_tick >= 120) {
+            g.mv_dump_tick = 0;
+            ++g.mv_dump_seq;
+            VkImageMemoryBarrier ib{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+            ib.srcAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+            ib.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+            ib.oldLayout = frame.motion_layout;
+            ib.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+            ib.image = frame.motion_image;
+            ib.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+            vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                                 VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &ib);
+            VkBufferMemoryBarrier bb{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER};
+            bb.srcAccessMask = VK_ACCESS_HOST_WRITE_BIT;
+            bb.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+            vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_HOST_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 1,
+                                 &bb, 0, nullptr);
+            VkBufferImageCopy region{};
+            region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+            region.imageExtent = {g.dims.lr_w, g.dims.lr_h, 1};
+            vkCmdCopyImageToBuffer(cmd, frame.motion_image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, g.mv_dump_buf.buffer,
+                                   1, &region);
+            ib.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+            ib.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+            ib.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+            ib.newLayout = frame.motion_layout;
+            vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0,
+                                 nullptr, 0, nullptr, 1, &ib);
+        }
+    }
     FeaturePush fp{frame.jitter_x, frame.jitter_y, g.gather ? 0.0f : 1.0f, frame.exposure, 0.0f,
                    frame.mv_scale_x * hist_age * (g.gather ? g.gather_scale : 1.0f),
                    frame.mv_scale_y * hist_age * (g.gather ? g.gather_scale : 1.0f), g.dims.out_w, g.dims.out_h,
