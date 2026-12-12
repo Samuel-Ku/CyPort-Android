@@ -229,6 +229,23 @@ struct State {
     // The pacer's present period (020): the stamp deadline scales with it so a legitimately slow frame at scene
     // entry does not quarantine its slot. 0 until the first present.
     std::atomic<int64_t> frame_period_ns{0};
+
+    // 007 GPU stage timestamps (opt-in): ring of query slots recorded into the game's CB, read back
+    // non-blocking on the render thread once available. Boundaries: start, after feature+stamp, after post,
+    // after RCAS, after present/direct. A slot is reused only after its results were collected or dropped.
+    static constexpr uint32_t kTsSlots = 32;
+    static constexpr uint32_t kTsPerFrame = 5;
+    bool timing_enabled = false;
+    VkQueryPool ts_pool = VK_NULL_HANDLE;
+    double ts_period_ns = 0.0;
+    struct TsSlot {
+        bool valid = false;
+        uint32_t tries = 0;
+    };
+    TsSlot ts_ring[kTsSlots]{};
+    uint32_t ts_next = 0;
+    double ts_sum_us[4] = {};
+    uint64_t ts_count = 0;
 };
 
 State g;
@@ -713,6 +730,23 @@ bool init(const Init& cfg) {
     g.queue = cfg.queue;
     g.queue_family = cfg.queue_family;
     g.direct_rcas = cfg.rcas_direct;
+    g.timing_enabled = cfg.gpu_timing;
+    if (g.timing_enabled) {
+        VkPhysicalDeviceProperties props{};
+        vkGetPhysicalDeviceProperties(g.physical, &props);
+        g.ts_period_ns = props.limits.timestampPeriod;
+        VkQueryPoolCreateInfo qci{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
+        qci.queryType = VK_QUERY_TYPE_TIMESTAMP;
+        qci.queryCount = State::kTsSlots * State::kTsPerFrame;
+        if (g.ts_period_ns <= 0.0 ||
+            vkCreateQueryPool(g.device, &qci, nullptr, &g.ts_pool) != VK_SUCCESS) {
+            CYP_LOGW(kTag, "gpu timing: query pool unavailable (period %.1f); timing disabled", g.ts_period_ns);
+            g.timing_enabled = false;
+            g.ts_pool = VK_NULL_HANDLE;
+        } else {
+            CYP_LOGI(kTag, "gpu timing: on (period %.1f ns/tick, %u ring slots)", g.ts_period_ns, State::kTsSlots);
+        }
+    }
     g.dims = kDims[cfg.arm == Arm::Arm720p ? 1 : 0];
 
     const uint32_t lr_w = g.dims.lr_w, lr_h = g.dims.lr_h, out_w = g.dims.out_w, out_h = g.dims.out_h;
@@ -1065,6 +1099,14 @@ void shutdown() {
         if (p->shader) vkDestroyShaderModule(g.device, p->shader, nullptr);
     }
     if (g.pool) vkDestroyDescriptorPool(g.device, g.pool, nullptr);
+    if (g.ts_pool) vkDestroyQueryPool(g.device, g.ts_pool, nullptr);
+    g.ts_pool = VK_NULL_HANDLE;
+    g.timing_enabled = false;
+    g.ts_period_ns = 0.0;
+    for (auto& s : g.ts_ring) s = State::TsSlot{};
+    g.ts_next = 0;
+    g.ts_sum_us[0] = g.ts_sum_us[1] = g.ts_sum_us[2] = g.ts_sum_us[3] = 0.0;
+    g.ts_count = 0;
     g.is_ready = false;
     g.sock = -1;
     g.dims = ArmDims{};
@@ -1369,6 +1411,39 @@ bool run_selftest() {
     return true;
 }
 
+// 007: drain finished timestamp slots without blocking (availability flag per query). Averages print every
+// 600 collected frames and reset; slots that never complete are dropped after many polls so the ring cannot wedge.
+void collect_ts() {
+    if (!g.timing_enabled || g.ts_pool == VK_NULL_HANDLE) return;
+    for (uint32_t s = 0; s < State::kTsSlots; ++s) {
+        State::TsSlot& slot = g.ts_ring[s];
+        if (!slot.valid) continue;
+        uint64_t vals[10] = {};
+        const VkResult r = vkGetQueryPoolResults(g.device, g.ts_pool, s * State::kTsPerFrame, State::kTsPerFrame,
+                                                 sizeof(vals), vals, sizeof(vals[0]),
+                                                 VK_QUERY_RESULT_WITH_AVAILABILITY_BIT);
+        bool ready = r == VK_SUCCESS;
+        for (uint32_t q = 0; ready && q < State::kTsPerFrame; ++q) ready = vals[2 * q] != 0;
+        if (!ready) {
+            if (++slot.tries > 240) slot.valid = false;
+            continue;
+        }
+        slot.valid = false;
+        for (uint32_t i = 0; i < 4; ++i) {
+            const uint64_t d = vals[2 * (i + 1) + 1] - vals[2 * i + 1];
+            g.ts_sum_us[i] += static_cast<double>(d) * g.ts_period_ns * 1e-3;
+        }
+        if (++g.ts_count >= 600) {
+            const double n = static_cast<double>(g.ts_count);
+            CYP_LOGI(kTag, "gpu stages avg us: feature %.0f post %.0f rcas %.0f present %.0f (n=%llu)",
+                     g.ts_sum_us[0] / n, g.ts_sum_us[1] / n, g.ts_sum_us[2] / n, g.ts_sum_us[3] / n,
+                     static_cast<unsigned long long>(g.ts_count));
+            g.ts_sum_us[0] = g.ts_sum_us[1] = g.ts_sum_us[2] = g.ts_sum_us[3] = 0.0;
+            g.ts_count = 0;
+        }
+    }
+}
+
 bool run_frame(VkCommandBuffer cmd, const Frame& frame) {
     if (!g.is_ready || cmd == VK_NULL_HANDLE) return false;
     // Without a storage output view there is nothing to present into; the seam then falls back to its own upscaler
@@ -1444,6 +1519,30 @@ bool run_frame(VkCommandBuffer cmd, const Frame& frame) {
         }
         return false;
     }
+    // 007 timestamps: drain finished slots first, then arm a free ring slot for this frame's boundaries.
+    collect_ts();
+    uint32_t ts_base = 0;
+    bool ts_on = false;
+    bool ts_feature_done = false;
+    if (g.timing_enabled && g.ts_pool != VK_NULL_HANDLE) {
+        for (uint32_t k = 0; k < State::kTsSlots; ++k) {
+            const uint32_t cand = (g.ts_next + k) % State::kTsSlots;
+            if (!g.ts_ring[cand].valid) {
+                ts_base = cand * State::kTsPerFrame;
+                g.ts_ring[cand] = State::TsSlot{true, 0};
+                g.ts_next = cand + 1;
+                ts_on = true;
+                break;
+            }
+        }
+        if (ts_on) {
+            vkCmdResetQueryPool(cmd, g.ts_pool, ts_base, State::kTsPerFrame);
+            vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, g.ts_pool, ts_base);
+        }
+    }
+    auto ts_write = [&](uint32_t q) {
+        if (ts_on) vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, g.ts_pool, ts_base + q);
+    };
     // The feature pass runs only when a slot was acquired. With the worker behind the frame rate, this frame still
     // presents the claimed ready result (the post pass then reuses the last feature outputs) instead of stalling
     // the ring: consumption is what frees slots.
@@ -1512,13 +1611,19 @@ bool run_frame(VkCommandBuffer cmd, const Frame& frame) {
     } stamp{counter, static_cast<uint32_t>(slot_idx)};
     vkCmdPushConstants(cmd, g.stamp.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(stamp), &stamp);
     vkCmdDispatch(cmd, 1, 1, 1);
+    ts_write(1);
+    ts_feature_done = true;
     enqueue_job({slot_idx, counter});
     }  // slot acquired
 
     // 2. Post + RCAS + present from the claimed ready slot (an earlier frame's NPU result). With none ready yet the
     // seam falls back to its own upscaler for this frame; the feature dispatch recorded above still feeds the
     // pipeline, so the next frames have results to present.
-    if (ready_idx < 0) return false;
+    if (!ts_feature_done) ts_write(1);
+    if (ready_idx < 0) {
+        if (ts_on) g.ts_ring[ts_base / State::kTsPerFrame].valid = false;
+        return false;
+    }
     Slot& ready = g.slots[ready_idx];
     {
         // Refresh the parameters for THIS frame (jitter rotates per frame; a held result re-presented with its
@@ -1550,6 +1655,7 @@ bool run_frame(VkCommandBuffer cmd, const Frame& frame) {
     vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g.post_lite.layout, 0, 1, &ready.post_lite_set, 0,
                             nullptr);
     vkCmdDispatch(cmd, (g.dims.out_w + 7) / 8, (g.dims.out_h + 7) / 8, 1);
+    ts_write(2);
     {
         VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
         mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
@@ -1577,11 +1683,14 @@ bool run_frame(VkCommandBuffer cmd, const Frame& frame) {
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe.layout, 0, 1, &rcas_direct_set, 0, nullptr);
         vkCmdPushConstants(cmd, pipe.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(rp), &rp);
         vkCmdDispatch(cmd, (g.dims.out_w + 7) / 8, (g.dims.out_h + 7) / 8, 1);
+        ts_write(3);
+        ts_write(4);
     } else {
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g.rcas.pipeline);
     vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g.rcas.layout, 0, 1, &g.rcas.set, 0, nullptr);
     vkCmdPushConstants(cmd, g.rcas.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(rp), &rp);
     vkCmdDispatch(cmd, (g.dims.out_w + 7) / 8, (g.dims.out_h + 7) / 8, 1);
+    ts_write(3);
 
     // The seam expects the scaler's output texture to be written: present the finished RGBA8 frame into it, through
     // a rotating descriptor set (rewriting the binding of a set a previous command buffer may still be using is
@@ -1615,6 +1724,7 @@ bool run_frame(VkCommandBuffer cmd, const Frame& frame) {
         vkCmdPushConstants(cmd, present_pipe.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(present_push),
                            &present_push);
         vkCmdDispatch(cmd, (g.dims.out_w + 7) / 8, (g.dims.out_h + 7) / 8, 1);
+        ts_write(4);
     }
     }  // direct_rcas / present
 
