@@ -29,7 +29,7 @@ import zlib
 
 signal.signal(signal.SIGPIPE, signal.SIG_DFL)  # die quietly when stdout is piped to `tail`
 
-SERIAL = "192.168.1.13:5555"
+SERIAL = "192.168.2.233:5555"
 DEV_BIN = "/data/local/tmp/vpad_inject"
 ROOT = __import__("pathlib").Path(__file__).resolve().parent.parent
 BUTTONS = {"a", "b", "x", "y", "lb", "rb", "lt", "rt", "l3", "r3", "back", "start", "mode",
