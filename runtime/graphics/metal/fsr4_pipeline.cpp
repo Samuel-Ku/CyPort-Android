@@ -216,6 +216,7 @@ struct State {
     struct Job {
         int slot = -1;
         uint32_t counter = 0;
+        bool recovery_trial = false;  // slot was Dead (quarantined); stamp success re-admits it
     };
     std::mutex jobs_mtx;
     std::condition_variable jobs_cv;
@@ -691,6 +692,9 @@ void worker_run() {
         // vkCmdUpdateBuffer when it claims the slot for the post pass (022), so no host write can race a
         // still-executing post dispatch on held re-presentations.
         slot.state.store(static_cast<int>(State::SlotState::Ready), std::memory_order_release);
+        if (job.recovery_trial) {
+            CYP_LOGI(kTag, "worker: slot %d recovered from quarantine (stamp landed, round trip ok)", job.slot);
+        }
         {
             static std::atomic<uint32_t> s_dones{0};
             const uint32_t done = s_dones.fetch_add(1, std::memory_order_relaxed);
@@ -1712,12 +1716,28 @@ bool run_frame(VkCommandBuffer cmd, const Frame& frame) {
         }
     }
     int slot_idx = -1;
+    bool slot_recovery_trial = false;
     for (int i = 0; i < State::kSlots; ++i) {
         int expected = static_cast<int>(State::SlotState::Free);
         if (g.slots[i].state.compare_exchange_strong(expected, static_cast<int>(State::SlotState::InFlight),
                                                      std::memory_order_acquire)) {
             slot_idx = i;
             break;
+        }
+    }
+    if (slot_idx < 0) {
+        // Quarantine recovery (029): a Dead slot re-enters only as a trial job. Safe because the worker
+        // sends the tensor solely after this job's own stamp lands, and same-queue CB ordering means the
+        // timed-out dispatch that quarantined it has long completed before this feature dispatch runs.
+        // A trial that times out again simply re-quarantines (worker's stamp path is state-agnostic).
+        for (int i = 0; i < State::kSlots; ++i) {
+            int expected = static_cast<int>(State::SlotState::Dead);
+            if (g.slots[i].state.compare_exchange_strong(expected, static_cast<int>(State::SlotState::InFlight),
+                                                         std::memory_order_acquire)) {
+                slot_idx = i;
+                slot_recovery_trial = true;
+                break;
+            }
         }
     }
     if (slot_idx < 0 && ready_idx < 0) {
@@ -1890,7 +1910,7 @@ bool run_frame(VkCommandBuffer cmd, const Frame& frame) {
     vkCmdDispatch(cmd, 1, 1, 1);
     ts_write(1);
     ts_feature_done = true;
-    enqueue_job({slot_idx, counter});
+    enqueue_job({slot_idx, counter, slot_recovery_trial});
     }  // slot acquired
 
     // 2. Post + RCAS + present from the claimed ready slot (an earlier frame's NPU result). With none ready yet the
