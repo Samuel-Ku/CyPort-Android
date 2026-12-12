@@ -16,10 +16,12 @@
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
+#include <chrono>
 #include <cstring>
 #include <filesystem>
 #include <mutex>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "../core/logger.hpp"
@@ -28,6 +30,8 @@ namespace cyport::darwin {
 namespace {
 
 constexpr const char* kTag = "CYP_FS";
+
+std::string fd_host_path(int fd);  // defined below (first-use fcntl logs)
 
 thread_local int g_darwin_errno = 0;
 
@@ -713,14 +717,100 @@ extern "C" int darwin_open(const char* path, int oflag, ...) {
     return darwin_open_mode(path, oflag, mode);
 }
 
+// Bounded archive-read aggregates (measurement only, per astra-storage.md): which path a slow read belongs to
+// decides whether scene-entry freezes are storage, CPU scheduling or memory. Classification is per fd, learned
+// once from the host path (fd reuse is handled by erasing on close); only .archive descriptors are timed into
+// the aggregates. Durations land in fixed buckets so p95/p99 can be read off later without per-call logging.
+struct FdTrack {
+    bool known = false;
+    bool archive = false;
+    int64_t last_end = -1;
+};
+std::mutex g_fd_track_mtx;
+std::unordered_map<int, FdTrack> g_fd_tracks;
+std::atomic<uint64_t> g_arc_calls{0}, g_arc_bytes_req{0}, g_arc_bytes_got{0}, g_arc_time_ns{0};
+
 extern "C" int darwin_close(int fd) {
+    {
+        std::lock_guard lk(g_fd_track_mtx);
+        g_fd_tracks.erase(fd);
+    }
     int r = ::close(fd);
     if (r < 0) sync_darwin_errno_from_host();
     return r;
 }
+std::atomic<uint64_t> g_arc_buckets[6] = {};  // <10us, <100us, <1ms, <10ms, <50ms, >=50ms
+std::atomic<uint64_t> g_arc_seq{0}, g_arc_rand{0}, g_arc_slow{0};
+
+int64_t fs_mono_ns() {
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(
+               std::chrono::steady_clock::now().time_since_epoch())
+        .count();
+}
+
+void note_archive_read(int fd, bool is_pread, int64_t off, size_t want, ssize_t got, int64_t dur_ns,
+                       int64_t start_ns) {
+    bool archive = false;
+    {
+        std::lock_guard lk(g_fd_track_mtx);
+        FdTrack& t = g_fd_tracks[fd];
+        if (!t.known) {
+            t.known = true;
+            t.archive = fd_host_path(fd).find(".archive") != std::string::npos;
+        }
+        archive = t.archive;
+        if (archive && is_pread && off >= 0 && got >= 0) {
+            if (t.last_end >= 0) {
+                if (off == t.last_end) {
+                    g_arc_seq.fetch_add(1, std::memory_order_relaxed);
+                } else {
+                    g_arc_rand.fetch_add(1, std::memory_order_relaxed);
+                }
+            }
+            t.last_end = off + got;
+        }
+    }
+    if (!archive) return;
+    const uint64_t calls = g_arc_calls.fetch_add(1, std::memory_order_relaxed) + 1;
+    g_arc_bytes_req.fetch_add(want, std::memory_order_relaxed);
+    if (got > 0) g_arc_bytes_got.fetch_add(static_cast<uint64_t>(got), std::memory_order_relaxed);
+    g_arc_time_ns.fetch_add(static_cast<uint64_t>(std::max<int64_t>(dur_ns, 0)), std::memory_order_relaxed);
+    const int bucket = dur_ns < 10'000     ? 0 : dur_ns < 100'000  ? 1 : dur_ns < 1'000'000 ? 2
+                       : dur_ns < 10'000'000 ? 3 : dur_ns < 50'000'000 ? 4 : 5;
+    g_arc_buckets[bucket].fetch_add(1, std::memory_order_relaxed);
+    if (dur_ns >= 5'000'000) {
+        const uint64_t slow = g_arc_slow.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (slow <= 32 || (slow % 64) == 0) {
+            CYP_LOGI(kTag, "slow %s fd=%d off=%lld want=%zu got=%zd dur=%.2f ms mono_ns=%lld (#%llu)",
+                     is_pread ? "pread" : "read", fd, static_cast<long long>(off), want, got,
+                     static_cast<double>(dur_ns) * 1e-6, static_cast<long long>(start_ns),
+                     static_cast<unsigned long long>(slow));
+        }
+    }
+    if ((calls % 8192) == 0) {
+        CYP_LOGI(kTag,
+                 "archive reads %llu: req %.1f MiB got %.1f MiB avg %.1f us buckets us<10:%llu <100:%llu "
+                 "<1000:%llu <10000:%llu <50000:%llu >=50000:%llu pread seq %llu rand %llu slow>=5ms %llu",
+                 static_cast<unsigned long long>(calls),
+                 static_cast<double>(g_arc_bytes_req.load(std::memory_order_relaxed)) / 1048576.0,
+                 static_cast<double>(g_arc_bytes_got.load(std::memory_order_relaxed)) / 1048576.0,
+                 static_cast<double>(g_arc_time_ns.load(std::memory_order_relaxed)) / static_cast<double>(calls) / 1e3,
+                 static_cast<unsigned long long>(g_arc_buckets[0].load(std::memory_order_relaxed)),
+                 static_cast<unsigned long long>(g_arc_buckets[1].load(std::memory_order_relaxed)),
+                 static_cast<unsigned long long>(g_arc_buckets[2].load(std::memory_order_relaxed)),
+                 static_cast<unsigned long long>(g_arc_buckets[3].load(std::memory_order_relaxed)),
+                 static_cast<unsigned long long>(g_arc_buckets[4].load(std::memory_order_relaxed)),
+                 static_cast<unsigned long long>(g_arc_buckets[5].load(std::memory_order_relaxed)),
+                 static_cast<unsigned long long>(g_arc_seq.load(std::memory_order_relaxed)),
+                 static_cast<unsigned long long>(g_arc_rand.load(std::memory_order_relaxed)),
+                 static_cast<unsigned long long>(g_arc_slow.load(std::memory_order_relaxed)));
+    }
+}
 
 extern "C" ssize_t darwin_read(int fd, void* buf, size_t n) {
+    const int64_t t0 = fs_mono_ns();
     ssize_t r = ::read(fd, buf, n);
+    note_archive_read(fd, false, -1, n, r, fs_mono_ns() - t0, t0);
     if (r < 0) sync_darwin_errno_from_host();
     return r;
 }
@@ -735,7 +825,9 @@ extern "C" ssize_t darwin_write(int fd, const void* buf, size_t n) {
 }
 
 extern "C" ssize_t darwin_pread(int fd, void* buf, size_t n, off_t off) {
+    const int64_t t0 = fs_mono_ns();
     ssize_t r = ::pread(fd, buf, n, off);
+    note_archive_read(fd, true, static_cast<int64_t>(off), n, r, fs_mono_ns() - t0, t0);
     if (r < 0) sync_darwin_errno_from_host();
     return r;
 }
