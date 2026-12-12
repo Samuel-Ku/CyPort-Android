@@ -38,5 +38,7 @@ if [ -x "$NDK_CLANG" ]; then
 else
     echo "== daemon syntax SKIPPED (NDK clang++ not found at $NDK_CLANG) =="
 fi
+echo "== zero-copy spike shape (host, 042 phase B) =="
+cc -O2 -Wall -Wextra -o /tmp/zc_spike_hostcheck probes/npu_probe/zerocopy_spike_host.c && /tmp/zc_spike_hostcheck
 
 echo "HOST CHECKS: PASS"
