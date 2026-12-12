@@ -51,5 +51,8 @@ c++ -std=c++20 -Wall -Wextra -I probes/npu_probe -o /tmp/pool_guard_hostcheck \
 echo "== device-tier selection policy (053, spec preset tiers) =="
 c++ -std=c++20 -Wall -Wextra -I probes/npu_probe -o /tmp/device_tier_hostcheck \
     probes/npu_probe/device_tier_test.cpp && /tmp/device_tier_hostcheck
+echo "== FG gate policy (056, spec frame-generation gating) =="
+c++ -std=c++20 -Wall -Wextra -I probes/npu_probe -o /tmp/fg_gate_hostcheck \
+    probes/npu_probe/fg_gate_test.cpp && /tmp/fg_gate_hostcheck
 
 echo "HOST CHECKS: PASS"
