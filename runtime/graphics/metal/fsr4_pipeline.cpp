@@ -1149,9 +1149,15 @@ bool init(const Init& cfg) {
                 CYP_LOGW(kTag, "zc-probe listen: bind/listen errno=%d (%s)", errno, std::strerror(errno));
                 ::close(lfd);
             } else {
-                CYP_LOGI(kTag, "zc-probe listen: bound abstract cyp_zc_probe2, accepting (20 s window)");
+                CYP_LOGI(kTag, "zc-probe listen: bound abstract cyp_zc_probe2, accepting (60 s window)");
                 pollfd pfd{lfd, POLLIN, 0};
-                if (::poll(&pfd, 1, 20000) <= 0) {
+                int poll_rc = 0;
+                for (int waited_ms = 0; waited_ms < 60000 && poll_rc == 0;) {
+                    poll_rc = ::poll(&pfd, 1, 5000);
+                    if (poll_rc < 0 && errno == EINTR) poll_rc = 0;  // signals interrupt poll often here
+                    waited_ms += 5000;
+                }
+                if (poll_rc <= 0) {
                     CYP_LOGW(kTag, "zc-probe listen: accept timeout errno=%d", errno);
                 } else {
                     const int cfd = ::accept(lfd, nullptr, nullptr);
