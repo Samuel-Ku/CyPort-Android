@@ -32,9 +32,9 @@ python3 tools/shaders_rebuild.py --check fsr4_features_tex fsr4_post fsr4_rcas \
 
 NDK_CLANG="${NDK_CLANG:-/home/stealth/src/CyPort-Android/.deps/android-sdk/ndk/26.3.11579264/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android34-clang++}"
 if [ -x "$NDK_CLANG" ]; then
-    echo "== daemon syntax (NDK clang++) =="
-    "$NDK_CLANG" -std=c++17 -fsyntax-only tools/npu_daemon/npu_daemon.cpp -I work/qairt/include 2>/dev/null
-    echo "daemon syntax OK"
+    echo "== daemon link (NDK clang++) =="
+    "$NDK_CLANG" -O2 -std=c++17 -o /tmp/npu_daemon_hostcheck tools/npu_daemon/npu_daemon.cpp -I work/qairt/include -landroid -ldl -llog
+    echo "daemon link OK"
 else
     echo "== daemon syntax SKIPPED (NDK clang++ not found at $NDK_CLANG) =="
 fi
