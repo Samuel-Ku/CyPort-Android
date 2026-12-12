@@ -162,3 +162,41 @@ Full records live next to Astra's notes as `work/astra-ember/NNN-result.md` (006
   192.168.2.0/24; no :5555 anywhere, old 192.168.1.13 unroutable). Axis pan test pending reconnect.
   Host checks (`probes/host_checks.sh`: governor, MV mirror, layout/pool, SPIR-V freshness, daemon
   syntax, matrix reader) all PASS on the current tree.
+
+## Rounds 17-25: gather diagnosis closed, phase-A gates run
+
+Full records in `work/astra-ember/015-result.md` to `023-result.md`. Headlines:
+
+- **Axis pans executed (`015-result`)**: after reconnecting the phone (USB `tcpip` enable, Wi-Fi at
+  192.168.2.233), scripted stick pans in free roam show the gather-off baseline clean and gather-on
+  catastrophically speckled. Astra's host mirror then quantified the history-age skew (async ring
+  posts sources behind; unscaled gather errs by `(age-1) x displacement`).
+- **Age-scaled gather (`017-result`)**: tracking `hist_source_seq` and scaling displacement by
+  history age improves silhouettes only marginally; fast pans still dissolve into full-frame speckle.
+- **Sign/scale grid (`019-result`)**: gather multipliers +1, -1 and +0.5 all speckle on the bench
+  flythrough - no scalar MV convention rescues the gather input.
+- **Raw MV facts (`020-result`)**: an in-module stats reduction (over an earlier whole-texture copy
+  attempt that faulted the GPU) shows the seam motion field is dense (99.6-100% nonzero), directional
+  and UV-scaled plausibly (max |v| ~0.045/0.064 during the flythrough). Units/sign/pairing at the
+  texture level are not the primary failure. During the first dump attempt the game SIGSEGV-crashed;
+  the checker/copy path was replaced by the sampler-based stats shader.
+- **Zero-displacement separation test (`021-result`)**: gather_scale=0 produces black frames, not
+  merely ghosting. That separates the suspects: our `g.hist` content/domain (mu-law post output of
+  reset-forced frames, rewritten by Held repeats) is incompatible with what the feature pass expects
+  as history. Gather therefore stays OFF until an rpj reprojection pass writes correctly-aged,
+  correctly-domained history (sequenced after the zero-copy transport work).
+- **007 GPU stage timings (`022-result`)**: at 1080p, feature 0.58-0.84 ms, post 1.06-1.45 ms,
+  rcas 0.71-1.25 ms, present 0.33-0.44 ms. present+rcas is 1.0-1.7 ms, below the ~3 ms gate in 043,
+  so RCAS-direct does not get a 1080p pair (it remains marker-gated from the 720p measurement).
+- **Phase-B device facts (`022-result`)**: `/dev/dma_heap/system` is openable and an 8 MiB
+  FORMAT_BLOB AHardwareBuffer with GPU_DATA_BUFFER allocates/locks/writes from the shell domain;
+  `/dev/dma_buf` is not openable. In-app Vulkan import, fence export and app-domain SELinux posture
+  remain the real spike gates.
+- **Daemon power profiles (`016-result` + addendum)**: eco doubles HTP execute time (~25 ms vs
+  ~13 ms fixed) in every batch. Bench averages swung more with leg order/thermal state (25.06 hot
+  first fixed leg, 32.17 eco, 30.18 fixed after cooldown) than with profile, so eco's supposed
+  GPU-headroom benefit remains unproven; fixed stays default.
+- **Low Latency clean pair (`023-result`)**: OFF avg 30.68 vs ON 29.27 fps; trimmed heavy windows
+  31.00 vs 29.09 fps mean. In the same core windows ON cuts commit->present 48.74 -> 36.43 ms and
+  previous-frame wait 16.54 -> 5.05 ms (weighted). The mechanism works as documented - roughly
+  2 fps of heavy-scene throughput for ~12 ms of latency - and the persisted ON setting was restored.
