@@ -42,5 +42,8 @@ echo "== zero-copy spike shape (host, 042 phase B) =="
 cc -O2 -Wall -Wextra -o /tmp/zc_spike_hostcheck probes/npu_probe/zerocopy_spike_host.c && /tmp/zc_spike_hostcheck
 echo "== M1 per-pool parser self-test (041 buffer-burst legs) =="
 python3 probes/npu_probe/m1_pool_parse.py --self-test
+echo "== compile-budget scheduler policy (049, spec pipeline budgeting) =="
+c++ -std=c++20 -Wall -Wextra -I probes/npu_probe -o /tmp/compile_budget_hostcheck \
+    probes/npu_probe/compile_budget_test.cpp && /tmp/compile_budget_hostcheck
 
 echo "HOST CHECKS: PASS"
