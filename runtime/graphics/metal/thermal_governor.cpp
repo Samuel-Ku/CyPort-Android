@@ -18,6 +18,12 @@ constexpr const char* kTag = "ThermalGov";
 
 constexpr uint32_t kModeQuality = 0;  // ours: TAAU + RCAS
 constexpr uint32_t kModeLight = 1;    // SGSR 2
+// The upscaler implementations (mtlfx::kImplOurs..kImplFsr4): the governor's two targets are 0 and 1, and 4 is
+// a governable baseline anchor (016). 2 and 3 are parked paths that set_mtlfx_upscaler cannot safely restore
+// (2 is a silent no-op, unconfigured 3 silently remaps to ours) - the governor disarms on those instead.
+constexpr uint32_t kImplFsr4 = 4;
+constexpr uint32_t kImplNpuLegacy = 2;
+constexpr uint32_t kImplGpuCnn = 3;
 
 struct State {
     Config cfg;  // thresholds and sample counts for this run
@@ -25,6 +31,7 @@ struct State {
     std::atomic<bool> stop{false};
     std::atomic<uint32_t> desired{kModeQuality};
     std::atomic<uint64_t> applied{kModeQuality};
+    std::atomic<uint32_t> baseline_impl{kModeQuality};  // the player's upscaler at the first frame (016)
     std::atomic<float> last_headroom{NAN};
     std::atomic<float> last_frame_ms{NAN};
     std::atomic<uint64_t> frame_us_total{0};
@@ -58,8 +65,23 @@ std::mutex& sampler_mtx() {
     return m;
 }
 
-const char* mode_name(uint32_t mode) {
-    return mode == kModeLight ? "SGSR2" : "TAAU";
+// Honest names for every implementation id (016): "anything != SGSR2 is TAAU" mislabelled FSR4 in the baseline
+// and manual-switch lines, which is exactly where a long log gets misread.
+const char* impl_name(uint32_t impl) {
+    switch (impl) {
+        case kModeQuality: return "TAAU";
+        case kModeLight: return "SGSR2";
+        case kImplNpuLegacy: return "NPU-legacy";
+        case kImplGpuCnn: return "GPU-CNN";
+        case kImplFsr4: return "FSR4/NPU";
+    }
+    return "?";
+}
+
+// The "quality" the governor gives back on cool-down: the player's own baseline when that baseline was FSR4
+// (otherwise the first thermal cycle silently and permanently displaced the player's choice), ours otherwise.
+uint32_t upgrade_target(const State& s) {
+    return s.baseline_impl.load(std::memory_order_relaxed) == kImplFsr4 ? kImplFsr4 : kModeQuality;
 }
 
 // One sampling step (once a second; the API rejects faster calls). Pure decision, no renderer calls.
@@ -102,14 +124,17 @@ void sample_once(int64_t now) {
                (std::isnan(frame_ms) || frame_ms < cfg.fast_below_ms)) {
         const int streak = s.cool_streak.fetch_add(1, std::memory_order_relaxed) + 1;
         s.hot_streak.store(0, std::memory_order_relaxed);
-        if (streak >= cfg.upgrade_samples && s.desired.load(std::memory_order_relaxed) != kModeQuality) {
+        // The upgrade target is the player's baseline (016): with FSR4 as the baseline the cool-down returns to
+        // FSR4, not to ours - otherwise the first thermal cycle silently and permanently displaced the choice.
+        const uint32_t target = upgrade_target(s);
+        if (streak >= cfg.upgrade_samples && s.desired.load(std::memory_order_relaxed) != target) {
             const int64_t since = now - s.last_switch_ns.load(std::memory_order_relaxed);
             if (since >= int64_t(cfg.cooldown_sec) * 1'000'000'000) {
-                s.desired.store(kModeQuality, std::memory_order_relaxed);
+                s.desired.store(target, std::memory_order_relaxed);
                 CYP_LOGI(kTag,
-                         "decision: cool and fast (headroom %.2f < %.2f, frame %.1f ms < %.1f, %d samples) -> quality "
-                         "mode pending",
-                         headroom, cfg.upgrade_below, frame_ms, cfg.fast_below_ms, streak);
+                         "decision: cool and fast (headroom %.2f < %.2f, frame %.1f ms < %.1f, %d samples) -> %s "
+                         "pending",
+                         headroom, cfg.upgrade_below, frame_ms, cfg.fast_below_ms, streak, impl_name(target));
             }
         }
     } else {
@@ -175,9 +200,22 @@ void poll_apply(uint64_t frame) {
     // not a manual change (the launcher's saved setting is applied before the first frame, so reading it later would
     // otherwise look like a hand switch).
     if (!s.baseline_taken.exchange(true)) {
+        // Parked implementations are not governable (016): set_mtlfx_upscaler(2) is a silent no-op and an
+        // unconfigured 3 silently remaps to ours - "restoring" either would desync the record from reality and
+        // look like a manual switch. Disarm honestly instead.
+        if (chosen == kImplNpuLegacy || chosen == kImplGpuCnn) {
+            s.applied.store(chosen, std::memory_order_relaxed);
+            s.desired.store(chosen, std::memory_order_relaxed);
+            s.manual_override.store(true, std::memory_order_relaxed);
+            CYP_LOGI(kTag, "baseline: %s (a parked path: set_mtlfx_upscaler cannot restore it); automatic "
+                            "switching disabled for this session",
+                     impl_name(chosen));
+            return;
+        }
         s.applied.store(chosen, std::memory_order_relaxed);
         s.desired.store(chosen, std::memory_order_relaxed);
-        CYP_LOGI(kTag, "baseline: %s (the player's current upscaler); automatic switching armed", mode_name(chosen));
+        s.baseline_impl.store(chosen, std::memory_order_relaxed);
+        CYP_LOGI(kTag, "baseline: %s (the player's current upscaler); automatic switching armed", impl_name(chosen));
         return;
     }
 
@@ -186,7 +224,7 @@ void poll_apply(uint64_t frame) {
     const uint32_t applied = static_cast<uint32_t>(s.applied.load(std::memory_order_relaxed));
     if (chosen != applied) {
         if (!s.manual_override.exchange(true)) {
-            CYP_LOGI(kTag, "manual switch to %s; automatic switching disabled for this session", mode_name(chosen));
+            CYP_LOGI(kTag, "manual switch to %s; automatic switching disabled for this session", impl_name(chosen));
         }
         return;
     }
@@ -203,8 +241,8 @@ void poll_apply(uint64_t frame) {
     s.switches.fetch_add(1, std::memory_order_relaxed);
     const float headroom = s.last_headroom.load(std::memory_order_relaxed);
     const int streak = (desired == kModeLight ? s.hot_streak.load() : s.cool_streak.load());
-    CYP_LOGI(kTag, "switch: %s -> %s | headroom=%.2f | streak=%ds | frame=%llu", mode_name(applied),
-             mode_name(desired), headroom, streak, static_cast<unsigned long long>(frame));
+    CYP_LOGI(kTag, "switch: %s -> %s | headroom=%.2f | streak=%ds | frame=%llu", impl_name(applied),
+             impl_name(desired), headroom, streak, static_cast<unsigned long long>(frame));
 }
 
 std::string status_text() {
@@ -215,7 +253,7 @@ std::string status_text() {
     const float frame_ms = s.last_frame_ms.load(std::memory_order_relaxed);
     std::snprintf(buffer, sizeof(buffer),
                   "%s, headroom %.2f, frame %.1f ms, hot %d/%d cool %d/%d, switches %u%s",
-                  mode_name(s.applied.load(std::memory_order_relaxed)), headroom, frame_ms,
+                  impl_name(static_cast<uint32_t>(s.applied.load(std::memory_order_relaxed))), headroom, frame_ms,
                   s.hot_streak.load(std::memory_order_relaxed), s.cfg.downgrade_samples,
                   s.cool_streak.load(std::memory_order_relaxed), s.cfg.upgrade_samples,
                   s.switches.load(std::memory_order_relaxed),

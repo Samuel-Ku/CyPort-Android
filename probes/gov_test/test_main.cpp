@@ -77,6 +77,58 @@ int main() {
     }
     expect(s.desired.load() == 1, "9x16 ms + 1x80 ms per window on a cool device: stutter downgrades");
 
+    // 7. FSR4/NPU baseline (016): the player's own implementation is the upgrade target. Heat downgrades
+    // FSR4 -> SGSR2; cooling must return to FSR4 (4), not to TAAU (0).
+    {
+        constexpr uint32_t kFsr4 = 4;
+        cyport::gfx::metal::g_test_chosen = kFsr4;
+        s.baseline_taken.store(false);
+        s.manual_override.store(false);
+        s.baseline_impl.store(0);
+        s.applied.store(0);
+        s.desired.store(0);
+        s.switches.store(0);
+        s.hot_streak.store(0);
+        s.cool_streak.store(0);
+        s.last_switch_ns.store(0);
+        poll_apply(1000);
+        expect(s.applied.load() == kFsr4 && s.desired.load() == kFsr4 && s.baseline_impl.load() == kFsr4,
+               "FSR4 baseline: applied/desired/baseline all anchor at FSR4");
+
+        for (int i = 200; i < 203; ++i) { feed(0.95f, 16.0f); sample_once(T0 + i * 1'000'000'000LL); }
+        expect(s.desired.load() == 1, "FSR4 baseline: heat downgrades to SGSR2");
+        poll_apply(1003);
+        expect(s.switches.load() == 1 && s.applied.load() == 1 &&
+                   cyport::gfx::metal::g_test_chosen == 1,
+               "FSR4 baseline: downgrade is applied through the upscaler hook");
+
+        s.last_switch_ns.store(T0 + 203'000'000'000LL);
+        for (int i = 220; i < 240; ++i) { feed(0.30f, 16.0f); sample_once(T0 + i * 1'000'000'000LL); }
+        expect(s.desired.load() == kFsr4, "FSR4 baseline: cooling upgrades back to FSR4, not TAAU");
+    }
+
+    // 8. Parked baselines (016): implementations that set_mtlfx_upscaler cannot safely restore must disarm the
+    // governor honestly instead of desyncing its record from the seam's actual choice.
+    for (const uint32_t parked : {2u, 3u}) {
+        cyport::gfx::metal::g_test_chosen = parked;
+        s.baseline_taken.store(false);
+        s.manual_override.store(false);
+        s.applied.store(0);
+        s.desired.store(0);
+        s.baseline_impl.store(0);
+        s.switches.store(0);
+        s.hot_streak.store(0);
+        s.cool_streak.store(0);
+        poll_apply(2000 + parked);
+        const uint32_t switches0 = s.switches.load();
+        for (int i = 240; i < 244; ++i) { feed(0.95f, 40.0f); sample_once(T0 + i * 1'000'000'000LL); }
+        poll_apply(2010 + parked);
+        expect(s.applied.load() == parked && s.manual_override.load() && s.desired.load() == parked &&
+                   s.switches.load() == switches0 && cyport::gfx::metal::g_test_chosen == parked,
+               parked == 2 ? "parked legacy NPU baseline: governor disarms without switching"
+                           : "parked GPU-CNN baseline: governor disarms without switching");
+    }
+
     std::printf("\n%s\n", failures == 0 ? "VERDICT=PASS" : "VERDICT=FAIL");
     return failures == 0 ? 0 : 1;
 }
