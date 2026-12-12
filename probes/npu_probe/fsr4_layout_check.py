@@ -163,6 +163,72 @@ def check_writes(slot, want, observed):
     return bad
 
 
+def strip_comments(s):
+    return re.sub(r"//[^\n]*", "", re.sub(r"/\*.*?\*/", "", s, flags=re.S))
+
+
+def expand_glsl(decls):
+    out = []
+    for d in decls:
+        m = re.match(r"(vec2|vec3|vec4|float|uint)\s+(\w+)$", d.strip())
+        if not m:
+            continue
+        typ, name = m.groups()
+        if typ == "float":
+            out.append((name, "F"))
+        elif typ == "uint":
+            out.append((name, "U"))
+        else:
+            n = int(typ[-1])
+            out += [(f"{name}_{s}", "F") for s in ["x", "y", "z", "w"][:n]]
+    return out
+
+
+def glsl_push(path):
+    text = strip_comments(path.read_text())
+    m = re.search(r"layout\(push_constant\)\s*uniform\s+Push\s*\{([^}]*)\}", text)
+    return expand_glsl(m.group(1).split(";")) if m else []
+
+
+def cpp_fields(decls):
+    out = []
+    for d in decls:
+        m = re.match(r"(float|uint32_t)\s+(.+)$", d.strip())
+        if not m:
+            continue
+        kind = "F" if m.group(1) == "float" else "U"
+        out += [(n.strip(), kind) for n in m.group(2).split(",")]
+    return out
+
+
+def cpp_struct(text, name):
+    m = re.search(r"struct\s+" + name + r"\s*\{([^}]*)\}", strip_comments(text))
+    return cpp_fields(m.group(1).split(";")) if m else []
+
+
+def cpp_inline(text, var):
+    m = re.search(r"struct\s*\{([^}]*)\}\s*" + var + r"\s*\{", strip_comments(text))
+    return cpp_fields(m.group(1).split(";")) if m else []
+
+
+def post_param_kinds(shader_text):
+    seg = re.search(r"void load_params\(\)\s*\{([^}]*)\}", shader_text, re.S).group(1)
+    floats = {int(i) for i in re.findall(r"uintBitsToFloat\(par\[(\d+)\]\)", seg)}
+    idx = sorted({int(i) for i in re.findall(r"par\[(\d+)\]", seg)})
+    return ["F" if i in floats else "U" for i in idx]
+
+
+def compare_pairs(name, want, got, names=True):
+    bad = []
+    wk = [k for _, k in want]
+    gk = [k for _, k in got]
+    if wk != gk:
+        bad.append(f"{name} push kinds: shader={wk} cpp={gk}")
+    if names and [n for n, _ in want] != [n for n, _ in got]:
+        bad.append(f"{name} push names: shader={[n for n,_ in want]} cpp={[n for n,_ in got]}")
+    return bad
+
+
 def compare(name, want, got):
     bad = []
     if len(want) != len(got):
@@ -183,7 +249,9 @@ def self_test():
     assert check_writes("synthetic", [SB, CIS], {0: SB, 1: SB})
     assert check_writes("synthetic", [SB, CIS], {0: SB})
     assert not check_writes("synthetic", [SB, CIS], {0: SB, 1: CIS})
-    print("self-test PASS (flags type mismatch, pool overflow, bad/missing writes; accepts matches)")
+    assert compare_pairs("synthetic", [("expo", "F"), ("reset", "F")], [("reset", "F"), ("expo", "F")])
+    assert not compare_pairs("synthetic", [("expo", "F")], [("expo", "F")])
+    print("self-test PASS (flags type/pool/write/push-order mismatches; accepts matches)")
 
 
 def main():
@@ -213,6 +281,17 @@ def main():
     failures += compare_pool(demand, pool, sets, max_sets)
     short = {t.split("_TYPE_")[-1]: f"{demand.get(t, 0)}/{pool.get(t, 0)}" for t in sorted(set(demand) | set(pool))}
     print(f"     pool demand/pool: {short} sets {sets}/{max_sets}")
+    # Push-constant / post-params word order: sizes are static_asserted in C++, order is not.
+    failures += compare_pairs("feature", glsl_push(SHADERS / "fsr4_features_tex.comp"), cpp_struct(text, "FeaturePush"))
+    failures += compare_pairs("rcas", glsl_push(SHADERS / "fsr4_rcas.comp"), cpp_struct(text, "RcasPush"))
+    failures += compare_pairs("present", glsl_push(SHADERS / "fsr4_present.comp"), cpp_inline(text, "present_push"), names=False)
+    failures += compare_pairs("present16", glsl_push(SHADERS / "fsr4_present16.comp"), cpp_inline(text, "present_push"), names=False)
+    failures += compare_pairs("stamp", glsl_push(SHADERS / "fsr4_stamp.comp"), cpp_inline(text, "stamp"))
+    post_want = post_param_kinds((SHADERS / "fsr4_post.comp").read_text())
+    post_got = [k for _, k in cpp_struct(text, "PostPush")][: len(post_want)]
+    if post_want != post_got:
+        failures.append(f"post params kinds: shader={post_want} cpp={post_got}")
+    print("     push blocks: feature/rcas/present/present16/stamp + post SSBO words checked")
     if failures:
         print("\nMISMATCHES:")
         for f in failures:
