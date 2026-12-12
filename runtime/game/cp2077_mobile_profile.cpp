@@ -9,6 +9,7 @@
 #include <string>
 #include <vector>
 
+#include "../core/device_info.hpp"
 #include "../core/logger.hpp"
 
 namespace cyport::game {
@@ -22,13 +23,22 @@ struct Setting {
     int index;          // position in the option's value list (the game stores it next to the value)
 };
 
-// The profile: only settings that are cheap to lose on a phone. Textures, colour precision and the MetalFX quality stay
-// as the player set them - those are the picture, and the phone has the memory for them.
-constexpr Setting kSettings[] = {
+// Tier tables (053 integration of the device-tier policy, probes/npu_probe/device_tier.hpp):
+// option literals/indices verified against the donor mac options.json (CrowdDensity
+// Low/Medium/High, MotionBlur Off/Low/High, Anisotropy 1/4/8/16, HDDMode Off/On/Auto).
+// At profile-apply time sustained capability is unproven, so the policy ceilings at Mid;
+// the Low boundary mirrors it (RAM < 7 GiB). Mid is byte-identical to the historical profile.
+constexpr Setting kSettingsMid[] = {
     {"CrowdDensity", "\"Medium\"", 1},   // crowds cost CPU and draw calls; Medium keeps the city alive
     {"MotionBlur", "\"Off\"", 0},        // a full-screen pass that a 60 Hz presented stream does not need
     {"Anisotropy", "8", 2},              // free on Adreno, sharper roads; the game caps at 16
     {"HDDMode", "\"Auto\"", 2},          // stream instead of holding the whole district in memory
+};
+constexpr Setting kSettingsLow[] = {
+    {"CrowdDensity", "\"Low\"", 0},
+    {"MotionBlur", "\"Off\"", 0},
+    {"Anisotropy", "1", 0},
+    {"HDDMode", "\"Auto\"", 2},
 };
 
 std::string user_settings_path(const std::string& data_dir) {
@@ -118,8 +128,15 @@ int apply_mobile_profile(const std::string& data_dir, bool enabled) {
         }
         CYP_LOGI(kTag, "mobile profile: original settings saved to '%s'", backup.c_str());
     }
+    const uint64_t ram = device::info().ram_bytes;
+    const bool low_tier = ram != 0 && ram < (7ULL << 30);
+    const Setting* table = low_tier ? kSettingsLow : kSettingsMid;
+    const size_t table_n = low_tier ? sizeof(kSettingsLow) / sizeof(Setting)
+                                    : sizeof(kSettingsMid) / sizeof(Setting);
+    CYP_LOGI(kTag, "mobile profile: tier=%s (RAM %llu MiB)", low_tier ? "low" : "mid",
+             static_cast<unsigned long long>(ram >> 20));
     int changed = 0;
-    for (const Setting& s : kSettings) changed += replace_option(&text, s);
+    for (size_t i = 0; i < table_n; ++i) changed += replace_option(&text, table[i]);
     if (changed == 0) {
         CYP_LOGI(kTag, "mobile profile: already applied (nothing to change)");
         return 0;

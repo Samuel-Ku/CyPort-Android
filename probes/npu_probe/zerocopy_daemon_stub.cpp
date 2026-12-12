@@ -14,7 +14,9 @@
 //     GPU pre-pass (one-shot binary semaphore -> sync_fd). CPU poll is enough (037).
 //  4. Watchdog: execute has no cancel; soft-timeout -> tell client to fall back,
 //     hard-timeout -> _exit(75) and let the launcher restart the daemon.
-//  5. Kick value: low bits pack slot index (ping-pong), upper bits the sequence.
+//  5. Kick value: bit0 packs slot index (ping-pong), upper bits the sequence. The encoded
+//     value MUST be nonzero (eventfd write of 0 is a no-op that deadlocks frame 0/slot 0):
+//     encode (seq+1)<<1 | slot (measured on device, 025-result); done echoes the kick value.
 //
 // Build check only (host): aarch64-linux-android26-clang++ -fsyntax-only -std=c++20
 //   -I work/qairt/include zerocopy_daemon_stub.cpp
