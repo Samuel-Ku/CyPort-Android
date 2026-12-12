@@ -95,7 +95,10 @@ def self_test():
     stage_line = "gpu stages avg us: feature 900 post 700 rcas 300 present 100 (n=600)"
     m = re.search(r"gpu stages avg us: feature ([0-9.]+) post ([0-9.]+) rcas ([0-9.]+) present ([0-9.]+)", stage_line)
     assert m and float(m.group(1)) == 900.0
-    print("self-test PASS (bridge/stale/regression/vote classifications, gpu-stages parse)")
+    db = re.search(r"Descriptor buffer \(query only, not enabled\): descriptorBuffer=(\d)", 
+                   "Descriptor buffer (query only, not enabled): descriptorBuffer=1 captureReplay=1 imageLayoutIgnored=1 pushDescriptors=1")
+    assert db and db.group(1) == "1"
+    print("self-test PASS (bridge/stale/regression/vote classifications, gpu-stages + descriptor-buffer parse)")
 
 
 def main():
@@ -120,6 +123,12 @@ def main():
         over50 = sum(int(m[3]) for m in minutes)
         print(f"daemon minutes={len(minutes)} worst={worst:.0f}ms total>50ms={over50} "
               f"({'tail spikes expected; read via rtt max/held streak' if worst > 50 else 'no >50ms tail'})")
+    db = re.search(r"Descriptor buffer \(query only, not enabled\): descriptorBuffer=(\d) captureReplay=(\d) "
+                   r"imageLayoutIgnored=(\d) pushDescriptors=(\d)", text)
+    if db:
+        print(f"descriptor-buffer probe: buffer={db.group(1)} captureReplay={db.group(2)} "
+              f"imageLayoutIgnored={db.group(3)} pushDescriptors={db.group(4)} "
+              f"({'available for a rewrite' if db.group(1) == '1' else 'NOT available'})")
     stages = re.findall(r"gpu stages avg us: feature ([0-9.]+) post ([0-9.]+) rcas ([0-9.]+) present ([0-9.]+)", text)
     if stages:
         med = [statistics.median(float(s[i]) for s in stages) for i in range(4)]
