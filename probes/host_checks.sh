@@ -40,6 +40,11 @@ else
 fi
 echo "== zero-copy spike shape (host, 042 phase B) =="
 cc -O2 -Wall -Wextra -o /tmp/zc_spike_hostcheck probes/npu_probe/zerocopy_spike_host.c && /tmp/zc_spike_hostcheck
+if [ -x "$NDK_CLANG" ]; then
+    echo "== zero-copy daemon stub syntax (NDK, 030 transport revision) =="
+    "$NDK_CLANG" -fsyntax-only -std=c++20 -I work/qairt/include probes/npu_probe/zerocopy_daemon_stub.cpp
+    echo "stub syntax OK"
+fi
 echo "== M1 per-pool parser self-test (041 buffer-burst legs) =="
 python3 probes/npu_probe/m1_pool_parse.py --self-test
 echo "== compile-budget scheduler policy (049, spec pipeline budgeting) =="

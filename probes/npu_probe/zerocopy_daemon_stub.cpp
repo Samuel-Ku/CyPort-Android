@@ -6,7 +6,10 @@
 // can be validated on the phone before any QNN registration exists.
 //
 // What Ember must adapt when merging into tools/npu_daemon:
-//  1. Socket: abstract AF_UNIX (same UID domain; TOML-check SELinux denials in logcat).
+//  1. Transport (revised 026/028/030): AF_UNIX across the app<->shell domain boundary is denied
+//     BOTH ways (errno 13 / never-connect), so the socket shape below only works same-domain.
+//     Primary path per 030: in-process (app-domain QNN probe gate first) -- no socket at all,
+//     slots imported via Vulkan AHB in the game process, this serve loop becomes a worker thread.
 //  2. Registration: mmap each slot fd (dma-buf) and qnnMemRegister QNN_HTP_MEM_SHARED_BUFFER
 //     at the tensor offsets -- buffer start alignment ~4 KiB; slot buffers must be AHB/
 //     dma-heap, NEVER rpcmem tied to this process's FastRPC session lifetime.
@@ -94,9 +97,12 @@ int zerocopy_stub_serve(int sock, size_t slot_bytes, int in_off, int out_off, in
         }
     }
     const int kick = fds[2], done = fds[3];
+    auto encode_kick = [](uint64_t seq, unsigned slot) { return ((seq + 1) << 1) | (slot & 1u); };
+    (void)encode_kick;  // client-side contract (025): value is never 0; done echoes it verbatim
     for (int frame = 0; frame < max_frames; ++frame) {
         uint64_t v = 0;
         if (!read_evfd(kick, v)) return frame;  // EOF/error: client went away
+        if (v == 0) return frame;               // protocol violation: eventfd can never deliver 0
         Slot& s = slots[v & 1u];
         // TODO(spike step 2): poll the frame's sync_file here, then QnnGraph_execute
         // on this thread with SHARED_BUFFER tensors registered at in_off/out_off.
