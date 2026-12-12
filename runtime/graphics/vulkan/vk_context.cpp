@@ -522,6 +522,17 @@ bool VkContext::init(ANativeWindow* window, uint32_t width, uint32_t height, con
         *query_tail = &as_feat;
         query_tail = &rq_feat.pNext;
     }
+    // Descriptor buffers (query only): Turnip on Adreno advertises VK_EXT_descriptor_buffer and several independent
+    // Android renderers report it working, while this port still pays per-frame vkUpdateDescriptorSets for the
+    // FSR4 present/feature bindings. Querying the features costs nothing and makes the next device log say
+    // definitively whether a descriptor-buffer rewrite is even available here; nothing is enabled yet.
+    const bool descbuf_ext = avail_set.count(VK_EXT_DESCRIPTOR_BUFFER_EXTENSION_NAME) != 0;
+    VkPhysicalDeviceDescriptorBufferFeaturesEXT descbuf_feat{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_BUFFER_FEATURES_EXT};
+    if (descbuf_ext) {
+        *query_tail = &descbuf_feat;
+        query_tail = &descbuf_feat.pNext;
+    }
     VkPhysicalDeviceFeatures2 feat2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
     feat2.pNext = &vk12;
     vkGetPhysicalDeviceFeatures2(physical_device_, &feat2);
@@ -544,6 +555,29 @@ bool VkContext::init(ANativeWindow* window, uint32_t width, uint32_t height, con
              ptiming_feat.presentTiming ? 1u : 0u, ptiming_feat.presentAtAbsoluteTime ? 1u : 0u,
              ptiming_feat.presentAtRelativeTime ? 1u : 0u, present_timing_requested_ ? 1u : 0u);
     has_bda_ = (vk12.bufferDeviceAddress == VK_TRUE);
+    if (descbuf_ext) {
+        CYP_LOGI(kTag,
+                 "Descriptor buffer (query only, not enabled): descriptorBuffer=%u captureReplay=%u "
+                 "imageLayoutIgnored=%u pushDescriptors=%u",
+                 descbuf_feat.descriptorBuffer ? 1u : 0u, descbuf_feat.descriptorBufferCaptureReplay ? 1u : 0u,
+                 descbuf_feat.descriptorBufferImageLayoutIgnored ? 1u : 0u,
+                 descbuf_feat.descriptorBufferPushDescriptors ? 1u : 0u);
+        // Sizes/alignment in the same run, so a positive features answer is immediately actionable without a
+        // second device cycle spent re-probing properties.
+        VkPhysicalDeviceDescriptorBufferPropertiesEXT descbuf_props{
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_BUFFER_PROPERTIES_EXT};
+        VkPhysicalDeviceProperties2 props2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
+        props2.pNext = &descbuf_props;
+        vkGetPhysicalDeviceProperties2(physical_device_, &props2);
+        CYP_LOGI(kTag,
+                 "Descriptor buffer sizes: offsetAlign=%llu maxBindings=%u combinedSampler=%zu sampledImage=%zu "
+                 "storageImage=%zu sampler=%zu storageBuffer=%zu robustStorageBuffer=%zu",
+                 static_cast<unsigned long long>(descbuf_props.descriptorBufferOffsetAlignment),
+                 descbuf_props.maxDescriptorBufferBindings, descbuf_props.combinedImageSamplerDescriptorSize,
+                 descbuf_props.sampledImageDescriptorSize, descbuf_props.storageImageDescriptorSize,
+                 descbuf_props.samplerDescriptorSize, descbuf_props.storageBufferDescriptorSize,
+                 descbuf_props.robustStorageBufferDescriptorSize);
+    }
 
     {
         // Wave width of translated shaders (kTranslatorWave, vk_context.hpp). Adreno 8xx: 64 only (min == max ==

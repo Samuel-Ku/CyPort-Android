@@ -1,0 +1,36 @@
+#!/usr/bin/env bash
+# Lightweight host checks for the 018 batch (no device, no APK build): governor
+# state machine, MV-calibration mirror, FSR4 descriptor layout + pool budget,
+# embedded-SPIR-V freshness, and daemon syntax. The heavy Android whole-tree
+# syntax/link checks stay manual (tools/build_apk.py; see work/astra-ember/028).
+set -eu
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+cd "$ROOT"
+
+echo "== governor harness =="
+probes/gov_test/run.sh | tail -1
+
+echo "== MV calibration mirror (025) =="
+python3 probes/npu_probe/mv_calibration_test.py | tail -1
+
+echo "== FSR4 descriptor layout + pool budget (023) =="
+python3 probes/npu_probe/fsr4_layout_check.py --self-test
+python3 probes/npu_probe/fsr4_layout_check.py | tail -1
+
+echo "== 018 matrix reader self-test =="
+python3 probes/npu_probe/matrix018_check.py --self-test
+
+echo "== embedded SPIR-V freshness (fsr4 shaders) =="
+python3 tools/shaders_rebuild.py --check fsr4_features_tex fsr4_post fsr4_rcas \
+    fsr4_present fsr4_present16 fsr4_stamp
+
+NDK_CLANG="${NDK_CLANG:-/home/stealth/src/CyPort-Android/.deps/android-sdk/ndk/26.3.11579264/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android34-clang++}"
+if [ -x "$NDK_CLANG" ]; then
+    echo "== daemon syntax (NDK clang++) =="
+    "$NDK_CLANG" -std=c++17 -fsyntax-only tools/npu_daemon/npu_daemon.cpp -I work/qairt/include 2>/dev/null
+    echo "daemon syntax OK"
+else
+    echo "== daemon syntax SKIPPED (NDK clang++ not found at $NDK_CLANG) =="
+fi
+
+echo "HOST CHECKS: PASS"
