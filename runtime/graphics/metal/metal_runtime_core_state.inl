@@ -383,8 +383,12 @@ void log_device_thermal_state() {
     const float headroom = vk::perf_hint::thermal_headroom();
     char hb[24] = "n/a";
     if (!std::isnan(headroom)) std::snprintf(hb, sizeof(hb), "%.2f", headroom);
-    CYP_LOGI(kTag, "Device state: thermal status %s, headroom %s | GPU clock %s (cap %s)",
-             st >= 0 && st <= 6 ? kStatus[st] : "n/a", hb, clk, capb);
+    // CPU clock (spec harness: clocks explain thermal drops): cpu0 scaling_cur_freq is kHz.
+    const long long cpu_khz = read_sysfs_ll("/sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq");
+    char cpub[24] = "n/a";
+    if (cpu_khz > 0) std::snprintf(cpub, sizeof(cpub), "%lld MHz", cpu_khz / 1000);
+    CYP_LOGI(kTag, "Device state: thermal status %s, headroom %s | GPU clock %s (cap %s) | CPU0 clock %s",
+             st >= 0 && st <= 6 ? kStatus[st] : "n/a", hb, clk, capb, cpub);
 }
 
 // <shader_cache>/hot_pipelines.txt: the pipeline cache lives in a per-shader-cache-version directory
