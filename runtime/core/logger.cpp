@@ -257,7 +257,7 @@ void log_msg(LogLevel level, const char* tag, const char* fmt, ...) {
     if (static_cast<int>(level) < static_cast<int>(g_min_level)) {
         return;
     }
-    char buf[2048];
+    char buf[4096];  // M1 allocator lines exceed 2048 and truncated the img-pool segment (024)
     va_list args;
     va_start(args, fmt);
     std::vsnprintf(buf, sizeof(buf), fmt, args);
