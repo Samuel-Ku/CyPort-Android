@@ -199,21 +199,8 @@ struct State {
     std::condition_variable jobs_cv;
     std::deque<Job> jobs;
     std::atomic<bool> worker_stop{false};
-    std::thread worker_thread;    // feeder: stamp poll + input send
-    std::thread receiver_thread;  // receiver: reply/output recv + slot-ready publication
-    // In-flight jobs between feeder and receiver (FIFO; replies arrive in send order). Pipelining the send
-    // and receive sides overlaps the transfers with each other and with the daemon's execute, instead of
-    // paying send+exec+recv serially per frame (53 ms RTT at the 1080p arm, 018-result).
-    struct Inflight {
-        int slot = -1;
-        uint32_t frame_id = 0;
-        std::chrono::steady_clock::time_point t_dequeue{};
-        int64_t stamp_wait_us = 0;
-    };
-    std::mutex inflight_mtx;
-    std::condition_variable inflight_cv;
-    std::deque<Inflight> inflight;
-    std::mutex bridge_mtx;  // serialises the socket between the worker threads and the self-test
+    std::thread worker_thread;
+    std::mutex bridge_mtx;  // serialises the socket between the worker and the self-test
 
     // Scratch submission for the feature pass (the bridge needs the tensor on the host before the game's command
     // buffer is submitted, so the feature pass runs on its own queue submission and is waited on).
@@ -568,63 +555,23 @@ bool bridge_send(const void* input, VkDeviceSize input_size, void* output, VkDev
     return true;
 }
 
-// Pipelined halves of bridge_send (feeder sends, receiver recvs; replies stay in send order on one socket).
-bool bridge_send_input(const void* input, VkDeviceSize input_size, uint32_t* frame_id_out) {
-    std::lock_guard<std::mutex> guard(g.bridge_mtx);
-    if (!bridge_connect()) return false;
-    Request req{kMagic, ++g.frame_id, g.dims.lr_w, g.dims.lr_h};
-    if (!send_all(g.sock, &req, sizeof(req)) || !send_all(g.sock, input, static_cast<size_t>(input_size))) {
-        CYP_LOGW(kTag, "bridge: send failed errno=%d (%s)", errno, std::strerror(errno));
-        ::close(g.sock);
-        g.sock = -1;
-        return false;
-    }
-    if (frame_id_out) *frame_id_out = req.frame_id;
-    return true;
-}
-
-bool bridge_recv_output(void* output, VkDeviceSize output_size, uint32_t expect_id, uint64_t* latency_us) {
-    Reply reply{};
-    if (!recv_all(g.sock, &reply, sizeof(reply)) || reply.magic != kMagic || reply.status != 0 ||
-        reply.frame_id != expect_id) {
-        CYP_LOGW(kTag, "bridge: reply invalid (status %d, frame %u vs %u; status 12 = daemon arm mismatch)",
-                 reply.status, reply.frame_id, expect_id);
-        std::lock_guard<std::mutex> guard(g.bridge_mtx);
-        if (g.sock >= 0) ::close(g.sock);
-        g.sock = -1;
-        return false;
-    }
-    if (!recv_all(g.sock, output, static_cast<size_t>(output_size))) {
-        std::lock_guard<std::mutex> guard(g.bridge_mtx);
-        if (g.sock >= 0) ::close(g.sock);
-        g.sock = -1;
-        return false;
-    }
-    if (latency_us) *latency_us = reply.latency_us;
-    return true;
-}
-
 // ---- the bridge worker ----------------------------------------------------------------------------------------
 // Owns the TCP round trip. A job is enqueued by run_frame right after the stamp dispatch is recorded; the worker
 // polls the slot's stamp word (written by the GPU after the feature dispatch in the same command buffer), copies the
 // tensor to the daemon and marks the slot ready for a later frame's post pass. Nothing here touches the graphics
 // queue, and the render thread never waits.
-void pin_thread(int cpu, const char* name) {
-    ::pthread_setname_np(::pthread_self(), name);
-    cpu_set_t set;
-    CPU_ZERO(&set);
-    CPU_SET(cpu, &set);
-    ::sched_setaffinity(0, sizeof(set), &set);
-}
-
-// Feeder half of the bridge worker: waits for stamped slots, polls the stamp word (written by the GPU after
-// the feature dispatch in the same command buffer), sends the tensor, hands the job to the receiver thread.
-// Splitting send and receive overlaps the transfers with the daemon's execute instead of paying
-// send+exec+recv serially per frame (the 1080p arm measured a 53 ms serial RTT, 018-result).
-void feeder_run() {
+void worker_run() {
     // Named for M2 "Thread scheduling" (019): an unnamed thread inherits its creator's comm and its core
     // placement / run time cannot be audited from the logs at all.
-    pin_thread(0, "cyp-fsr4-feed");
+    ::pthread_setname_np(::pthread_self(), "cyp-fsr4-bridge");
+    // Keep off the cores the game renders on: the reference daemon pins its socket/NPU threads to little cores for
+    // the same reason (measured there as a large fence-wait win). One quiet core is plenty for a 25 MB copy loop.
+    {
+        cpu_set_t set;
+        CPU_ZERO(&set);
+        CPU_SET(0, &set);
+        ::sched_setaffinity(0, sizeof(set), &set);
+    }
     const auto* flags = g.stamp_buf.mapped ? static_cast<const volatile uint32_t*>(g.stamp_buf.mapped) : nullptr;
     while (!g.worker_stop.load(std::memory_order_relaxed)) {
         State::Job job;
@@ -635,6 +582,9 @@ void feeder_run() {
             job = g.jobs.front();
             g.jobs.pop_front();
         }
+        // Wall clock for the RTT split (021): dequeue -> stamp is the GPU's latency to reach the stamp dispatch,
+        // dequeue -> tensor back is the round trip the worker pays. Worker-side numbers; npu_us is the daemon's
+        // own graphExecute timing and says nothing about either.
         const auto t_dequeue = std::chrono::steady_clock::now();
         Slot& slot = g.slots[job.slot];
         bool stamped = false;
@@ -679,8 +629,8 @@ void feeder_run() {
                 CYP_LOGI(kTag, "worker: slot %d stamped, sending to daemon", job.slot);
             }
         }
-        uint32_t frame_id = 0;
-        if (!bridge_send_input(slot.in.mapped, slot.in.size, &frame_id)) {
+        uint64_t npu_us = 0;
+        if (!bridge_send(slot.in.mapped, slot.in.size, slot.out.mapped, slot.out.size, &npu_us)) {
             // The stamp proved the input tensor complete, so the slot is reusable: a failed round trip (daemon
             // down, arm mismatch) frees it instead of quarantining it, and the pipeline recovers on its own when
             // the daemon returns. Only a stamp timeout (tensor possibly half-written by the GPU) quarantines.
@@ -690,76 +640,34 @@ void feeder_run() {
             continue;
         }
         {
-            std::lock_guard<std::mutex> lk(g.inflight_mtx);
-            g.inflight.push_back(State::Inflight{job.slot, frame_id, t_dequeue, stamp_wait_us});
-        }
-        g.inflight_cv.notify_one();
-    }
-}
-
-// Receiver half: takes jobs in send order, reads the daemon reply and output tensor, publishes the slot
-// ready. On a transport failure the connection is dead, so every queued in-flight job is freed without
-// waiting for replies that will never arrive; the feeder reconnects on the next job.
-void receiver_run() {
-    pin_thread(1, "cyp-fsr4-recv");
-    while (!g.worker_stop.load(std::memory_order_relaxed)) {
-        State::Inflight job;
-        {
-            std::unique_lock<std::mutex> lk(g.inflight_mtx);
-            g.inflight_cv.wait(lk, [] {
-                return g.worker_stop.load(std::memory_order_relaxed) || !g.inflight.empty();
-            });
-            if (g.worker_stop.load(std::memory_order_relaxed)) break;
-            if (g.inflight.empty()) continue;
-            job = g.inflight.front();
-            g.inflight.pop_front();
-        }
-        Slot& slot = g.slots[job.slot];
-        uint64_t npu_us = 0;
-        if (!bridge_recv_output(slot.out.mapped, slot.out.size, job.frame_id, &npu_us)) {
-            slot.state.store(static_cast<int>(State::SlotState::Free), std::memory_order_release);
-            {
-                std::lock_guard<std::mutex> lk(g.jobs_mtx);
-                ++g.st.bridge_failures;
-            }
-            // Drain the rest of the in-flight queue: their replies died with the connection.
-            std::lock_guard<std::mutex> lk(g.inflight_mtx);
-            while (!g.inflight.empty()) {
-                const int s = g.inflight.front().slot;
-                g.inflight.pop_front();
-                g.slots[s].state.store(static_cast<int>(State::SlotState::Free), std::memory_order_release);
-            }
-            continue;
-        }
-        {
             std::lock_guard<std::mutex> lk(g.jobs_mtx);
             g.st.last_npu_us = static_cast<double>(npu_us);
             ++g.st.frames;
             g.npu_us_sum += static_cast<int64_t>(npu_us);
             g.st.avg_npu_us = static_cast<double>(g.npu_us_sum) / static_cast<double>(g.st.frames);
-            // RTT split (021): transport = rtt - npu_us; with the pipelined halves the ceiling for new sources
-            // per second is no longer 1/rtt (send and receive overlap), it is the slowest stage. The rtt
-            // clock still measures dequeue -> tensor back, i.e. how long a source frame waits end to end.
+            // RTT split (021): transport = rtt - npu_us; the ceiling for new sources per second is 1/rtt (the
+            // worker is serial). Without these clocks that ceiling was unmeasurable in the live path.
             const int64_t rtt_us =
-                std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() -
-                                                                      job.t_dequeue)
+                std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t_dequeue)
                     .count();
             g.st.last_rtt_us = static_cast<double>(rtt_us);
             g.rtt_sum_us += rtt_us;
-            g.stamp_wait_sum_us += job.stamp_wait_us;
+            g.stamp_wait_sum_us += stamp_wait_us;
             ++g.rtt_n;
             g.st.avg_rtt_us = static_cast<double>(g.rtt_sum_us) / static_cast<double>(g.rtt_n);
             g.st.max_rtt_us = std::max(g.st.max_rtt_us, g.st.last_rtt_us);
             g.st.avg_stamp_wait_us = static_cast<double>(g.stamp_wait_sum_us) / static_cast<double>(g.rtt_n);
-            g.st.max_stamp_wait_us = std::max(g.st.max_stamp_wait_us, static_cast<double>(job.stamp_wait_us));
+            g.st.max_stamp_wait_us = std::max(g.st.max_stamp_wait_us, static_cast<double>(stamp_wait_us));
             g.win_rtt_sum_us += rtt_us;
-            g.win_stamp_sum_us += job.stamp_wait_us;
+            g.win_stamp_sum_us += stamp_wait_us;
             g.win_npu_sum_us += static_cast<int64_t>(npu_us);
             ++g.win_rtt_n;
             g.win_max_rtt_us = std::max(g.win_max_rtt_us, g.st.last_rtt_us);
-            g.win_max_stamp_us = std::max(g.win_max_stamp_us, static_cast<double>(job.stamp_wait_us));
+            g.win_max_stamp_us = std::max(g.win_max_stamp_us, static_cast<double>(stamp_wait_us));
         }
-        // Post parameters are published by run_frame via vkCmdUpdateBuffer at claim time (022).
+        // Post parameters are no longer host-published here: run_frame records them into the command buffer via
+        // vkCmdUpdateBuffer when it claims the slot for the post pass (022), so no host write can race a
+        // still-executing post dispatch on held re-presentations.
         slot.state.store(static_cast<int>(State::SlotState::Ready), std::memory_order_release);
         {
             static std::atomic<uint32_t> s_dones{0};
@@ -776,8 +684,7 @@ void start_worker() {
     if (g.worker_thread.joinable()) return;
     CYP_LOGI(kTag, "bridge worker starting");
     g.worker_stop.store(false, std::memory_order_relaxed);
-    g.worker_thread = std::thread(feeder_run);
-    g.receiver_thread = std::thread(receiver_run);
+    g.worker_thread = std::thread(worker_run);
 }
 
 void enqueue_job(State::Job job) {
@@ -1153,14 +1060,12 @@ void shutdown() {
     // the queue wait, so the join below terminates instead of hanging teardown.
     g.worker_stop.store(true, std::memory_order_relaxed);
     g.jobs_cv.notify_all();
-    g.inflight_cv.notify_all();
     if (g.sock >= 0) {
         ::shutdown(g.sock, SHUT_RDWR);
         ::close(g.sock);
     }
     g.sock = -1;
     if (g.worker_thread.joinable()) g.worker_thread.join();
-    if (g.receiver_thread.joinable()) g.receiver_thread.join();
     for (int i = 0; i < State::kSlots; ++i) {
         destroy_buffer(g.slots[i].in);
         destroy_buffer(g.slots[i].out);

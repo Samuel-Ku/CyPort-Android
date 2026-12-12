@@ -35,11 +35,6 @@
 
 #include <chrono>
 #include <thread>
-#include <atomic>
-#include <condition_variable>
-#include <deque>
-#include <memory>
-#include <mutex>
 #include <cstdio>
 #include <cstring>
 #include <vector>
@@ -664,30 +659,6 @@ int serve(int /*unused*/) {
 
 // TCP bridge: the game process cannot open a unix socket into the shell domain (SELinux EACCES), but a loopback TCP
 // connection is allowed for apps. The tensors are copied instead of shared; the port measures the cost.
-// Diagnostic recv: counts calls and the worst gap between consecutive returns (a large gap = the sender
-// had nothing to give, not a slow reader).
-struct RecvDiag {
-    uint64_t calls = 0;
-    double max_gap_us = 0;
-};
-
-bool recv_all_diag(int fd, void* data, size_t size, RecvDiag& d) {
-    auto* p = static_cast<uint8_t*>(data);
-    size_t got = 0;
-    double last = now_us();
-    while (got < size) {
-        const ssize_t n = ::recv(fd, p + got, size - got, 0);
-        const double now = now_us();
-        if (n <= 0) return false;
-        const double gap = now - last;
-        if (gap > d.max_gap_us) d.max_gap_us = gap;
-        last = now;
-        ++d.calls;
-        got += static_cast<size_t>(n);
-    }
-    return true;
-}
-
 int serve_tcp(int port) {
     Npu npu;
     if (!npu.init()) {
@@ -732,111 +703,32 @@ int serve_tcp(int port) {
         ::setsockopt(client_fd, SOL_SOCKET, SO_SNDTIMEO, &io_timeout, sizeof(io_timeout));
         int frames = 0;
         double total = 0, worst = 0;
-        // Stage wall times (018 follow-up): printed every 500 frames. With the pipelined loop below the
-        // stages overlap, so these are per-stage service times, not a round-trip decomposition.
-        double st_recv_us = 0, st_exec_us = 0, st_send_us = 0;
-        uint64_t st_count = 0;
-        RecvDiag recv_diag;
-        // Pipelined serve loop: a reader thread drains the socket into a small ring of frame buffers while
-        // this thread executes and sends. The serial loop measured recv 29 ms (mostly waiting on the
-        // sender's scheduling gaps) + exec 13 ms + send 6 ms per frame; overlapping the stages bounds the
-        // period by the slowest stage instead of their sum.
-        struct Pipe {
-            std::mutex m;
-            std::condition_variable cv;
-            struct Frame {
-                uint32_t frame_id = 0;
-                std::vector<uint8_t> in, out;
-            };
-            std::deque<std::shared_ptr<Frame>> ready_q, free_q;
-            bool reader_done = false;
-            bool mismatch = false;
-            uint32_t mismatch_id = 0;
-        };
-        Pipe pipe;
-        constexpr int kPipeBufs = 3;
-        for (int i = 0; i < kPipeBufs; ++i) {
-            auto f = std::make_shared<Pipe::Frame>();
-            f->in.assign(static_cast<size_t>(kInW) * kInH * kInC, 0);
-            f->out.assign(static_cast<size_t>(kOutW) * kOutH * kOutC, 0);
-            pipe.free_q.push_back(f);
-        }
-        std::atomic<bool> pipe_stop{false};
-        std::mutex stage_mtx;
-        std::thread reader([&]() {
-            for (;;) {
-                std::shared_ptr<Pipe::Frame> fr;
-                {
-                    std::unique_lock<std::mutex> lk(pipe.m);
-                    pipe.cv.wait(lk, [&]() { return pipe_stop.load() || !pipe.free_q.empty(); });
-                    if (pipe_stop.load() || pipe.free_q.empty()) break;
-                    fr = pipe.free_q.front();
-                    pipe.free_q.pop_front();
-                }
-                const double r0 = now_us();
-                Request req{};
-                bool ok = recv_all(client_fd, &req, sizeof(req)) && req.magic == kMagic;
-                if (ok && (req.width != kInW || req.height != kInH)) {
-                    std::lock_guard<std::mutex> lk(pipe.m);
-                    pipe.mismatch = true;
-                    pipe.mismatch_id = req.frame_id;
-                    ok = false;
-                } else if (ok) {
-                    ok = recv_all_diag(client_fd, fr->in.data(), fr->in.size(), recv_diag);
-                }
-                if (!ok) {
-                    std::lock_guard<std::mutex> lk(pipe.m);
-                    pipe.free_q.push_back(fr);
-                    break;
-                }
-                {
-                    std::lock_guard<std::mutex> stage_lk(stage_mtx);
-                    st_recv_us += now_us() - r0;
-                }
-                fr->frame_id = req.frame_id;
-                {
-                    std::lock_guard<std::mutex> lk(pipe.m);
-                    pipe.ready_q.push_back(fr);
-                }
-                pipe.cv.notify_all();
+        for (;;) {
+            Request req{};
+            if (!recv_all(client_fd, &req, sizeof(req))) break;
+            if (req.magic != kMagic) break;
+            if (req.width != kInW || req.height != kInH) {
+                // The client is running the other arm (its tensor is a different size): fail loudly and drop the
+                // connection instead of reading the wrong number of bytes and deadlocking with the client.
+                std::printf("tcp: size mismatch: client sent %ux%u, this daemon expects %ux%u (start it with the "
+                            "matching --arm); closing connection\n",
+                            req.width, req.height, kInW, kInH);
+                Reply reply{};
+                reply.magic = kMagic;
+                reply.frame_id = req.frame_id;
+                reply.status = 12;  // size mismatch: wrong --arm on one side
+                send_all(client_fd, &reply, sizeof(reply));
+                break;
             }
-            {
-                std::lock_guard<std::mutex> lk(pipe.m);
-                pipe.reader_done = true;
-            }
-            pipe.cv.notify_all();
-        });
-        bool pipe_failed = false;
-        while (!pipe_failed) {
-            std::shared_ptr<Pipe::Frame> fr;
-            {
-                std::unique_lock<std::mutex> lk(pipe.m);
-                pipe.cv.wait(lk, [&]() { return pipe_stop.load() || !pipe.ready_q.empty() || pipe.reader_done || pipe.mismatch; });
-                if (pipe.mismatch) {
-                    Reply reply{};
-                    reply.magic = kMagic;
-                    reply.frame_id = pipe.mismatch_id;
-                    reply.status = 12;  // size mismatch: wrong --arm on one side
-                    send_all(client_fd, &reply, sizeof(reply));
-                    std::printf("tcp: size mismatch (frame %u): this daemon expects %ux%u; closing connection\n",
-                                pipe.mismatch_id, kInW, kInH);
-                    break;
-                }
-                if (pipe.ready_q.empty()) {
-                    if (pipe.reader_done || pipe_stop.load()) break;
-                    continue;
-                }
-                fr = pipe.ready_q.front();
-                pipe.ready_q.pop_front();
-            }
+            if (!recv_all(client_fd, in.data(), in.size())) break;
             Qnn_Tensor_t tin = npu.input_tensor;
             tin.v1.memType = QNN_TENSORMEMTYPE_RAW;
-            tin.v1.clientBuf.data = fr->in.data();
-            tin.v1.clientBuf.dataSize = static_cast<uint32_t>(fr->in.size());
+            tin.v1.clientBuf.data = in.data();
+            tin.v1.clientBuf.dataSize = static_cast<uint32_t>(in.size());
             Qnn_Tensor_t tout = npu.main_out;
             tout.v1.memType = QNN_TENSORMEMTYPE_RAW;
-            tout.v1.clientBuf.data = fr->out.data();
-            tout.v1.clientBuf.dataSize = static_cast<uint32_t>(fr->out.size());
+            tout.v1.clientBuf.data = out.data();
+            tout.v1.clientBuf.dataSize = static_cast<uint32_t>(out.size());
             Qnn_Tensor_t tdm = npu.dummy_out;
             tdm.v1.memType = QNN_TENSORMEMTYPE_RAW;
             tdm.v1.clientBuf.data = npu.dummy_buffer.data();
@@ -844,41 +736,15 @@ int serve_tcp(int port) {
             Qnn_Tensor_t outs[2] = {tout, tdm};
             Reply reply{};
             reply.magic = kMagic;
-            reply.frame_id = fr->frame_id;
+            reply.frame_id = req.frame_id;
             const double t0 = now_us();
             const uint64_t rc = npu.api.graphExecute(npu.graph, &tin, 1, outs, 2, nullptr, nullptr);
             const double dt = now_us() - t0;
             reply.status = rc == 0 ? 0 : 11;
             reply.latency_us = static_cast<uint64_t>(dt);
-            const double s0 = now_us();
-            bool send_ok = send_all(client_fd, &reply, sizeof(reply));
-            if (send_ok && reply.status == 0) send_ok = send_all(client_fd, fr->out.data(), fr->out.size());
-            {
-                std::lock_guard<std::mutex> stage_lk(stage_mtx);
-                st_exec_us += dt;
-                st_send_us += now_us() - s0;
-                if (++st_count >= 500) {
-                    std::printf("tcp stages: recv avg %.2f ms, exec avg %.2f ms, send avg %.2f ms (n=%llu) | "
-                                "payload recv calls/frame %.1f, worst gap %.1f ms\n",
-                                st_recv_us / st_count / 1000.0, st_exec_us / st_count / 1000.0,
-                                st_send_us / st_count / 1000.0, static_cast<unsigned long long>(st_count),
-                                static_cast<double>(recv_diag.calls) / static_cast<double>(st_count),
-                                recv_diag.max_gap_us / 1000.0);
-                    std::fflush(stdout);
-                    st_recv_us = st_exec_us = st_send_us = 0;
-                    st_count = 0;
-                    recv_diag = RecvDiag{};
-                }
-            }
-            {
-                std::lock_guard<std::mutex> lk(pipe.m);
-                pipe.free_q.push_back(fr);
-            }
-            pipe.cv.notify_all();
-            if (!send_ok || reply.status != 0) {
-                pipe_failed = true;
-                break;
-            }
+            if (!send_all(client_fd, &reply, sizeof(reply))) break;
+            if (reply.status != 0) break;
+            if (!send_all(client_fd, out.data(), out.size())) break;
             ++frames;
             total += dt;
             if (dt > worst) worst = dt;
@@ -905,10 +771,6 @@ int serve_tcp(int port) {
                 win_total_us = win_worst_us = 0;
             }
         }
-        pipe_stop.store(true);
-        pipe.cv.notify_all();
-        ::shutdown(client_fd, SHUT_RDWR);  // unblock a reader parked in recv
-        if (reader.joinable()) reader.join();
         if (frames > 0) std::printf("tcp client done: %d frames, npu avg %.0f us, worst %.0f us\n", frames,
                                     total / frames, worst);
         ::close(client_fd);
