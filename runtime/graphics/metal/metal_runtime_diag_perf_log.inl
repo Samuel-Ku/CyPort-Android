@@ -880,6 +880,29 @@ void log_frame_pacing(uint64_t frames_now, uint64_t draws_now) {
                  f_p99 = pct(cur.phist, prev.phist, 0.99);
     const double d_p50 = pct(cur.chist, prev.chist, 0.50), d_p95 = pct(cur.chist, prev.chist, 0.95),
                  d_p99 = pct(cur.chist, prev.chist, 0.99);
+    // Spec harness: one run-identity record per session (comparisons only valid when
+    // device/driver/backend/scale match except the variable under test). Impl names
+    // mirror thermal_gov::impl_name (internal linkage there).
+    static bool s_identity_logged = false;
+    if (!s_identity_logged) {
+        s_identity_logged = true;
+        auto impl_name = [](uint32_t impl) -> const char* {
+            switch (impl) {
+                case 0: return "TAAU";
+                case 1: return "SGSR2";
+                case 2: return "NPU-legacy";
+                case 3: return "GPU-CNN";
+                case 4: return "FSR4/NPU";
+            }
+            return "?";
+        };
+        MtlfxUpscaleState ups{};
+        get_mtlfx_upscale_state(ups);
+        const auto& di = device::info();
+        CYP_LOGI(kTag, "Run identity: device %s %s (%s), GPU %s, backend chosen=%s impl=%s active=%d, scale %ux%u->%ux%u",
+                 di.manufacturer.c_str(), di.model.c_str(), di.soc_model.c_str(), device::gpu_label().c_str(),
+                 impl_name(ups.chosen), impl_name(ups.impl), ups.active ? 1 : 0, ups.in_w, ups.in_h, ups.out_w, ups.out_h);
+    }
     CYP_LOGI(kTag,
              "Frame pacing %.1fs: frames=%llu (%.2f fps, %.0f ms/frame) draws/frame=%.1f | frame ms p50 %.1f p95 %.1f "
              "p99 %.1f | done-cadence ms p50 %.1f p95 %.1f p99 %.1f | GPU busy %.0f%% (%.1f ms/frame, "
