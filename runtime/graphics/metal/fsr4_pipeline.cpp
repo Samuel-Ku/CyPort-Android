@@ -885,6 +885,13 @@ bool run_selftest() {
 
 bool run_frame(VkCommandBuffer cmd, const Frame& frame) {
     if (!g.is_ready || cmd == VK_NULL_HANDLE) return false;
+    // The live path is disabled until the bridge is asynchronous: it submits the feature pass on the graphics queue
+    // and waits for its fence from inside the game's frame recording, which deadlocks against the runtime's own
+    // queue synchronisation (observed as a frame stall on the device). The self-test proves the chain; the seam
+    // integration needs the feature pass recorded into the game's command buffer with the NPU round trip done by a
+    // worker thread on the previous frame's tensor.
+    static const bool live = std::getenv("CYPORT_FSR4_LIVE") != nullptr;
+    if (!live) return false;
     // Without a storage output view there is nothing to present into; the seam then falls back to its own upscaler
     // rather than leaving the frame black.
     if (frame.out_view == VK_NULL_HANDLE) return false;
