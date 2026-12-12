@@ -416,6 +416,11 @@ bool bridge_connect() {
     const int buf = 4 * 1024 * 1024;
     ::setsockopt(s, SOL_SOCKET, SO_SNDBUF, &buf, sizeof(buf));
     ::setsockopt(s, SOL_SOCKET, SO_RCVBUF, &buf, sizeof(buf));
+    // Bound every wait: a daemon running the other arm (or a wedged one) must fail the slot, not park the worker.
+    timeval io_timeout{};
+    io_timeout.tv_sec = 2;
+    ::setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &io_timeout, sizeof(io_timeout));
+    ::setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, &io_timeout, sizeof(io_timeout));
     sockaddr_in addr{};
     addr.sin_family = AF_INET;
     addr.sin_port = htons(static_cast<uint16_t>(kBridgePort));
@@ -466,8 +471,10 @@ bool bridge_send(const void* input, VkDeviceSize input_size, void* output, VkDev
         return false;
     }
     Reply reply{};
-    if (!recv_all(g.sock, &reply, sizeof(reply)) || reply.magic != kMagic || reply.status != 0) {
-        CYP_LOGW(kTag, "bridge: reply invalid (status %d)", reply.status);
+    if (!recv_all(g.sock, &reply, sizeof(reply)) || reply.magic != kMagic || reply.status != 0 ||
+        reply.frame_id != req.frame_id) {
+        CYP_LOGW(kTag, "bridge: reply invalid (status %d, frame %u vs %u; status 12 = daemon arm mismatch)",
+                 reply.status, reply.frame_id, req.frame_id);
         ::close(g.sock);
         g.sock = -1;
         return false;
@@ -538,7 +545,10 @@ void worker_run() {
         }
         uint64_t npu_us = 0;
         if (!bridge_send(slot.in.mapped, slot.in.size, slot.out.mapped, slot.out.size, &npu_us)) {
-            slot.state.store(static_cast<int>(State::SlotState::Dead), std::memory_order_release);
+            // The stamp proved the input tensor complete, so the slot is reusable: a failed round trip (daemon
+            // down, arm mismatch) frees it instead of quarantining it, and the pipeline recovers on its own when
+            // the daemon returns. Only a stamp timeout (tensor possibly half-written by the GPU) quarantines.
+            slot.state.store(static_cast<int>(State::SlotState::Free), std::memory_order_release);
             std::lock_guard<std::mutex> lk(g.jobs_mtx);
             ++g.st.bridge_failures;
             continue;

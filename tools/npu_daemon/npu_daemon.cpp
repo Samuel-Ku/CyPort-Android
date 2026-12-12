@@ -665,12 +665,30 @@ int serve_tcp(int port) {
         const int buf = 4 * 1024 * 1024;
         ::setsockopt(client_fd, SOL_SOCKET, SO_SNDBUF, &buf, sizeof(buf));
         ::setsockopt(client_fd, SOL_SOCKET, SO_RCVBUF, &buf, sizeof(buf));
+        // A mismatched client (the other arm) would otherwise park both sides in recv forever; bound every wait.
+        timeval io_timeout{};
+        io_timeout.tv_sec = 2;
+        ::setsockopt(client_fd, SOL_SOCKET, SO_RCVTIMEO, &io_timeout, sizeof(io_timeout));
+        ::setsockopt(client_fd, SOL_SOCKET, SO_SNDTIMEO, &io_timeout, sizeof(io_timeout));
         int frames = 0;
         double total = 0, worst = 0;
         for (;;) {
             Request req{};
             if (!recv_all(client_fd, &req, sizeof(req))) break;
             if (req.magic != kMagic) break;
+            if (req.width != kInW || req.height != kInH) {
+                // The client is running the other arm (its tensor is a different size): fail loudly and drop the
+                // connection instead of reading the wrong number of bytes and deadlocking with the client.
+                std::printf("tcp: size mismatch: client sent %ux%u, this daemon expects %ux%u (start it with the "
+                            "matching --arm); closing connection\n",
+                            req.width, req.height, kInW, kInH);
+                Reply reply{};
+                reply.magic = kMagic;
+                reply.frame_id = req.frame_id;
+                reply.status = 12;  // size mismatch: wrong --arm on one side
+                send_all(client_fd, &reply, sizeof(reply));
+                break;
+            }
             if (!recv_all(client_fd, in.data(), in.size())) break;
             Qnn_Tensor_t tin = npu.input_tensor;
             tin.v1.memType = QNN_TENSORMEMTYPE_RAW;
