@@ -92,7 +92,10 @@ def self_test():
     assert classify_window(parse_windows(regr)[0]).startswith("REGRESSION")
     assert classify_vote("HTP vote corner=0x60 rc=0x32c9", [], "1080p").startswith("INVALID")
     assert classify_vote("HTP vote corner=0x60 rc=0x0", parse_windows(good), "1080p") is None
-    print("self-test PASS (bridge/stale/regression/vote classifications)")
+    stage_line = "gpu stages avg us: feature 900 post 700 rcas 300 present 100 (n=600)"
+    m = re.search(r"gpu stages avg us: feature ([0-9.]+) post ([0-9.]+) rcas ([0-9.]+) present ([0-9.]+)", stage_line)
+    assert m and float(m.group(1)) == 900.0
+    print("self-test PASS (bridge/stale/regression/vote classifications, gpu-stages parse)")
 
 
 def main():
@@ -117,6 +120,13 @@ def main():
         over50 = sum(int(m[3]) for m in minutes)
         print(f"daemon minutes={len(minutes)} worst={worst:.0f}ms total>50ms={over50} "
               f"({'tail spikes expected; read via rtt max/held streak' if worst > 50 else 'no >50ms tail'})")
+    stages = re.findall(r"gpu stages avg us: feature ([0-9.]+) post ([0-9.]+) rcas ([0-9.]+) present ([0-9.]+)", text)
+    if stages:
+        med = [statistics.median(float(s[i]) for s in stages) for i in range(4)]
+        names = ["feature", "post", "rcas", "present"]
+        dom = names[med.index(max(med))]
+        print(f"gpu stages (007, median of {len(stages)}): feature {med[0]:.0f}us post {med[1]:.0f}us "
+              f"rcas {med[2]:.0f}us present {med[3]:.0f}us; dominant={dom}")
     if re.search(r"ThermalGov.*switch:", text):
         print("note: governor switch lines present - score FSR4 only on segments between switches")
     return 0
