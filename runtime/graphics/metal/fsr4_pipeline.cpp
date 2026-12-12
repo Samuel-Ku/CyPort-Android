@@ -197,6 +197,7 @@ struct State {
     bool direct_rcas = false;  // from Init: RCAS writes the output image directly, skipping present
     bool compact = false;      // from Init: daemon replies with channels 0-3 only (013)
     bool gather = false;       // from Init: history gather enabled (025 device MV test); implies full reply+post
+    float gather_scale = 1.0f; // from Init: MV displacement multiplier on top of history age
 
     // The bridge worker: waits for stamped slots, polls the stamp word, does the TCP round trip, marks slots ready.
     struct Job {
@@ -744,6 +745,7 @@ bool init(const Init& cfg) {
     g.direct_rcas = cfg.rcas_direct;
     g.compact = cfg.compact && !cfg.gather;  // gather needs the recurrent channels: compact cannot coexist
     g.gather = cfg.gather;
+    g.gather_scale = cfg.gather_scale;
     g.timing_enabled = cfg.gpu_timing;
     if (g.timing_enabled) {
         VkPhysicalDeviceProperties props{};
@@ -1675,7 +1677,8 @@ bool run_frame(VkCommandBuffer cmd, const Frame& frame) {
                                           1, 8))
                                     : 1.0f;
     FeaturePush fp{frame.jitter_x, frame.jitter_y, g.gather ? 0.0f : 1.0f, frame.exposure, 0.0f,
-                   frame.mv_scale_x * hist_age, frame.mv_scale_y * hist_age, g.dims.out_w, g.dims.out_h,
+                   frame.mv_scale_x * hist_age * (g.gather ? g.gather_scale : 1.0f),
+                   frame.mv_scale_y * hist_age * (g.gather ? g.gather_scale : 1.0f), g.dims.out_w, g.dims.out_h,
                    g.dims.lr_w, g.dims.lr_h};
     vkCmdPushConstants(cmd, g.feature.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(fp), &fp);
     vkCmdDispatch(cmd, (g.dims.lr_w + 7) / 8, (g.dims.lr_h + 7) / 8, 1);

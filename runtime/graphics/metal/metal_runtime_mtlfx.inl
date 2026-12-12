@@ -1061,6 +1061,16 @@ void encode(CypMTLFXScaler* s, CypMTLCommandBuffer* cb) {
                 cfg.rcas_direct = ::access("/storage/emulated/0/Download/games/cyport_fsr4_rcas_direct", F_OK) == 0;
                 cfg.compact = ::access("/storage/emulated/0/Download/games/cyport_fsr4_compact", F_OK) == 0;
                 cfg.gather = ::access("/storage/emulated/0/Download/games/cyport_fsr4_gather", F_OK) == 0;
+                if (cfg.gather) {
+                    // Optional float in the marker file: MV displacement multiplier for sign/units diagnosis
+                    // (e.g. "-1" flips the convention, "2" doubles it for the NDC case). Default 1.
+                    FILE* gf = ::fopen("/storage/emulated/0/Download/games/cyport_fsr4_gather", "r");
+                    if (gf) {
+                        float v = 1.0f;
+                        if (::fscanf(gf, "%f", &v) == 1 && v != 0.0f) cfg.gather_scale = v;
+                        ::fclose(gf);
+                    }
+                }
                 cfg.gpu_timing = ::access("/storage/emulated/0/Download/games/cyport_fsr4_timing", F_OK) == 0;
                 fsr4::init(cfg);
             }
