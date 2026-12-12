@@ -8,6 +8,18 @@
 #include <sys/un.h>
 #include <poll.h>
 #include <sys/mman.h>
+#if defined(__has_include) && __has_include("QnnInterface.h")
+#include <dlfcn.h>
+#include "QnnBackend.h"
+#include "QnnCommon.h"
+#include "QnnContext.h"
+#include "QnnDevice.h"
+#include "QnnGraph.h"
+#include "QnnHtpDevice.h"
+#include "QnnInterface.h"
+#include "QnnTypes.h"
+#define CYP_QNN_PROBE_HEADERS 1
+#endif
 #include <unistd.h>
 
 #include <atomic>
@@ -1213,6 +1225,74 @@ bool init(const Init& cfg) {
             }
         }
     }
+#ifdef CYP_QNN_PROBE_HEADERS
+    // App-domain QNN gate probe (030): can THIS process (untrusted_app) create an HTP backend/device/context?
+    // The daemon proves the shell domain can; the historical 0x3f1 wall was measured with an older runtime.
+    // Marker-gated one-off; reads the context binary from shared storage.
+    if (::access("/storage/emulated/0/Download/games/cyport_qnn_probe", F_OK) == 0) {
+        void* htp = ::dlopen("libQnnHtp.so", RTLD_NOW | RTLD_LOCAL);
+        if (!htp) htp = ::dlopen("libQairtHtp.so", RTLD_NOW | RTLD_LOCAL);
+        if (!htp) {
+            CYP_LOGW(kTag, "qnn-probe: dlopen HTP backend failed (%s)", std::strerror(errno));
+        } else {
+            using GetProvidersFn = uint64_t (*)(const void*** providerList, uint32_t* numProviders);
+            auto get_providers = reinterpret_cast<GetProvidersFn>(::dlsym(htp, "QnnInterface_getProviders"));
+            const void** providers = nullptr;
+            uint32_t count = 0;
+            const uint64_t gp_rc = get_providers ? get_providers(&providers, &count) : 1;
+            CYP_LOGI(kTag, "qnn-probe: getProviders rc=0x%llx count=%u",
+                     static_cast<unsigned long long>(gp_rc), count);
+            if (gp_rc == 0 && providers && count > 0) {
+                const QNN_INTERFACE_VER_TYPE& api =
+                    static_cast<const QnnInterface_t*>(providers[0])->QNN_INTERFACE_VER_NAME;
+                Qnn_BackendHandle_t backend = nullptr;
+                const uint64_t be_rc = api.backendCreate(nullptr, nullptr, &backend);
+                CYP_LOGI(kTag, "qnn-probe: backendCreate rc=0x%llx backend=%p",
+                         static_cast<unsigned long long>(be_rc), static_cast<void*>(backend));
+                QnnHtpDevice_CustomConfig_t htp_cfg{};
+                htp_cfg.option = QNN_HTP_DEVICE_CONFIG_OPTION_ARCH;
+                htp_cfg.arch.deviceId = 0;
+                htp_cfg.arch.arch = QNN_HTP_DEVICE_ARCH_V81;
+                QnnDevice_Config_t dev_cfg = QNN_DEVICE_CONFIG_INIT;
+                dev_cfg.option = QNN_DEVICE_CONFIG_OPTION_CUSTOM;
+                dev_cfg.customConfig = &htp_cfg;
+                const QnnDevice_Config_t* dev_cfgs[] = {&dev_cfg, nullptr};
+                Qnn_DeviceHandle_t device = nullptr;
+                const uint64_t dev_rc = backend ? api.deviceCreate(nullptr, dev_cfgs, &device) : 1;
+                CYP_LOGI(kTag, "qnn-probe: deviceCreate rc=0x%llx device=%p",
+                         static_cast<unsigned long long>(dev_rc), static_cast<void*>(device));
+                // Context binary from shared storage (copied there by the operator; app-readable).
+                std::vector<uint8_t> binary;
+                if (FILE* f = std::fopen("/storage/emulated/0/Download/games/fsr4_720.bin", "rb")) {
+                    std::fseek(f, 0, SEEK_END);
+                    const long sz = std::ftell(f);
+                    std::fseek(f, 0, SEEK_SET);
+                    if (sz > 0) {
+                        binary.resize(static_cast<size_t>(sz));
+                        binary.resize(std::fread(binary.data(), 1, binary.size(), f));
+                    }
+                    std::fclose(f);
+                }
+                CYP_LOGI(kTag, "qnn-probe: context binary %zu bytes from shared storage", binary.size());
+                Qnn_ContextHandle_t context = nullptr;
+                const uint64_t ctx_rc = (device && !binary.empty())
+                                            ? api.contextCreateFromBinary(backend, device, nullptr, binary.data(),
+                                                                        binary.size(), &context, nullptr)
+                                            : 1;
+                CYP_LOGI(kTag, "qnn-probe: contextCreateFromBinary rc=0x%llx context=%p",
+                         static_cast<unsigned long long>(ctx_rc), static_cast<void*>(context));
+                Qnn_GraphHandle_t graph = nullptr;
+                const uint64_t gr_rc = context ? api.graphRetrieve(context, "fsr4_model", &graph) : 1;
+                CYP_LOGI(kTag, "qnn-probe: graphRetrieve rc=0x%llx graph=%p",
+                         static_cast<unsigned long long>(gr_rc), static_cast<void*>(graph));
+                CYP_LOGI(kTag, "qnn-probe: VERDICT=%s", (gr_rc == 0 && graph) ? "PASS (app-domain QNN works)"
+                                                                             : "FAIL (see rc chain above)");
+                // Intentionally leaked (probe-only, marker-gated): freeing mid-session risks destabilizing the
+                // game for zero benefit; the process exits with the session anyway.
+            }
+        }
+    }
+#endif
     start_worker();
     g.is_ready = true;
     CYP_LOGI(kTag, "pipeline ready: arm %s, %ux%u -> %ux%u, NPU buffers in %.1f MB out %.1f MB (x%d slots)",
