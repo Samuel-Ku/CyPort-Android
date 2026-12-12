@@ -206,3 +206,7 @@ Full records in `work/astra-ember/015-result.md` to `023-result.md`. Headlines:
   and the worst single wait grows (375 -> 611 -> 1820 ms), so burst refill stays OFF. The M1 line
   also truncates in the 2048-byte logger buffer before the img-pool segment - header totals were
   used; buf0 (buffer pool) is where the waits sit.
+- **Eco on the 720p arm (`027-result`, 047 queue)**: exec penalty +45% (6.1 -> 8.6-9.3 ms) vs +90% at
+  1080p; bench avg nominally higher again (37.41 -> 38.68) but inside the ±20% thermal/order swing
+  established in 016. Eco remains unproven on both arms; fixed stays default. Device restored to
+  1080p render + fixed-profile 1080p daemon after the pair.
