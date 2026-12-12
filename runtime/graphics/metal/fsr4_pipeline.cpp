@@ -1418,19 +1418,20 @@ void collect_ts() {
     for (uint32_t s = 0; s < State::kTsSlots; ++s) {
         State::TsSlot& slot = g.ts_ring[s];
         if (!slot.valid) continue;
+        // Layout per spec/Machlator: each query yields (timestamp, availability) as two uint64_t; stride 16.
         uint64_t vals[10] = {};
         const VkResult r = vkGetQueryPoolResults(g.device, g.ts_pool, s * State::kTsPerFrame, State::kTsPerFrame,
-                                                 sizeof(vals), vals, sizeof(vals[0]),
-                                                 VK_QUERY_RESULT_WITH_AVAILABILITY_BIT);
+                                                 sizeof(vals), vals, 2 * sizeof(uint64_t),
+                                                 VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WITH_AVAILABILITY_BIT);
         bool ready = r == VK_SUCCESS;
-        for (uint32_t q = 0; ready && q < State::kTsPerFrame; ++q) ready = vals[2 * q] != 0;
+        for (uint32_t q = 0; ready && q < State::kTsPerFrame; ++q) ready = vals[2 * q + 1] != 0;
         if (!ready) {
             if (++slot.tries > 240) slot.valid = false;
             continue;
         }
         slot.valid = false;
         for (uint32_t i = 0; i < 4; ++i) {
-            const uint64_t d = vals[2 * (i + 1) + 1] - vals[2 * i + 1];
+            const uint64_t d = vals[2 * (i + 1)] - vals[2 * i];
             g.ts_sum_us[i] += static_cast<double>(d) * g.ts_period_ns * 1e-3;
         }
         if (++g.ts_count >= 600) {
