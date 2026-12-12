@@ -1080,6 +1080,7 @@ void encode(CypMTLFXScaler* s, CypMTLCommandBuffer* cb) {
                 f.exposure = s->pre_exposure > 0.0f ? s->pre_exposure : 1.0f;
                 f.sharpness = 0.35f;
                 f.out_image = s->output->vk_img.image;
+                f.out_format = s->output->vk_img.format;
                 f.out_view = direct_out ? s->output->storage_view : VK_NULL_HANDLE;
                 if (fsr4::run_frame(cb->cmd, f)) {
                     note_temporal(kImplFsr4, static_cast<uint32_t>(s->color->width),

@@ -63,7 +63,8 @@ struct Frame {
     // Velocity scale in the feature shader's units: texture value * scale = UV displacement (the seam converts its
     // pixel-space motionVectorScale by dividing by the content size).
     float mv_scale_x = 0.0f, mv_scale_y = 0.0f;
-    VkImage out_image = VK_NULL_HANDLE;      // storage image, output resolution, rgba8
+    VkImage out_image = VK_NULL_HANDLE;      // the seam's output image (the module makes its own plain 2D view of it)
+    VkFormat out_format = VK_FORMAT_UNDEFINED;  // the output image's format (selects the present pass variant)
     VkImageView out_view = VK_NULL_HANDLE;   // the seam's MetalFX output storage view (written by the present pass)
     float jitter_x = 0.0f, jitter_y = 0.0f;
     bool reset = false;
@@ -76,6 +77,8 @@ bool run_frame(VkCommandBuffer cmd, const Frame& frame);
 struct Stats {
     uint64_t frames = 0;      // NPU round trips completed by the worker
     uint64_t presented = 0;   // frames whose post pass was recorded from a ready slot
+    uint64_t held_presented = 0;  // of those, re-presentations of the held result (no new NPU result that frame)
+    uint64_t regressions = 0;     // post source generations that did not increase (out-of-order presentation)
     double last_npu_us = 0.0;
     double avg_npu_us = 0.0;
     uint32_t bridge_failures = 0;

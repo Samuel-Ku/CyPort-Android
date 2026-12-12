@@ -1,0 +1,22 @@
+// FSR4 present, RGBA16F-output variant: copies the finished RGBA8 frame into the game's MetalFX output texture
+// when that texture is half-float (the usual MetalFX HDR output). Same conversion as fsr4_present.comp, but the
+// storage image format qualifier matches the image instead of relying on the driver ignoring the mismatch.
+#version 450
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(binding = 0) readonly buffer Src { uint src[]; };
+layout(binding = 1, rgba16f) writeonly uniform image2D u_dst;
+
+layout(push_constant) uniform Push {
+    uint out_w;
+    uint out_h;
+} pc;
+
+void main() {
+    const uvec2 tid = gl_GlobalInvocationID.xy;
+    if (tid.x >= pc.out_w || tid.y >= pc.out_h) return;
+    const uint v = src[tid.y * pc.out_w + tid.x];
+    imageStore(u_dst, ivec2(tid), vec4(float(v & 0xffu) / 255.0, float((v >> 8u) & 0xffu) / 255.0,
+                                       float((v >> 16u) & 0xffu) / 255.0, float((v >> 24u) & 0xffu) / 255.0));
+}

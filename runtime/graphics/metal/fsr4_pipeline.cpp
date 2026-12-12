@@ -37,6 +37,9 @@ const uint32_t kFsr4RcasSpv[] = {
 const uint32_t kFsr4PresentSpv[] = {
 #include "shaders/fsr4_present.spv.inc"
 };
+const uint32_t kFsr4Present16Spv[] = {
+#include "shaders/fsr4_present16.spv.inc"
+};
 const uint32_t kFsr4StampSpv[] = {
 #include "shaders/fsr4_stamp.spv.inc"
 };
@@ -153,6 +156,7 @@ struct State {
         VkDescriptorSet post_set = VK_NULL_HANDLE;
         std::atomic<int> state{static_cast<int>(SlotState::Free)};
         uint32_t counter = 0;  // stamp value of the last job recorded into this slot (render thread only)
+        uint64_t source_seq = 0;  // global source-frame sequence of this slot's feature (render thread only)
     };
     Slot slots[kSlots];
     Buffer stamp_buf;  // one word per slot: the feature pass's completion stamp, polled by the worker
@@ -160,8 +164,18 @@ struct State {
     // pipeline's output and the seam's fallback upscaler strobed badly on the device, so once primed the pipeline
     // presents its own last result every frame and the seam fallback is used only for the first frames.
     int held_idx = -1;  // render thread only
+    uint64_t next_source_seq = 0;   // render thread only
+    uint64_t last_posted_seq = 0;   // newest source generation actually presented (render thread only)
+    // Present descriptor sets rotate (4 per format variant): updating a set another frame's command buffer may
+    // still be using is forbidden, and a 4-deep rotation means a set is only rewritten long after retirement.
+    static constexpr int kPresentSets = 4;
+    VkDescriptorSet present_sets[2][kPresentSets] = {};
+    uint32_t present_seq = 0;  // render thread only
+    // Plain 2D storage views of the seam's output images (its storage_view is 2D_ARRAY, which an image2D present
+    // pass must not use). Cached per image.
+    std::unordered_map<VkImage, VkImageView> out_view_cache;
 
-    Pipeline feature, post, rcas, present, stamp;
+    Pipeline feature, post, rcas, present, present16, stamp;
 
     // The bridge worker: waits for stamped slots, polls the stamp word, does the TCP round trip, marks slots ready.
     struct Job {
@@ -720,17 +734,19 @@ bool init(const Init& cfg) {
         !create_pipeline(kFsr4RcasSpv, sizeof(kFsr4RcasSpv), rcas_types, sizeof(RcasPush), g.rcas) ||
         !create_pipeline(kFsr4PresentSpv, sizeof(kFsr4PresentSpv),
                          {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE}, 8, g.present) ||
+        !create_pipeline(kFsr4Present16Spv, sizeof(kFsr4Present16Spv),
+                         {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE}, 8, g.present16) ||
         !create_pipeline(kFsr4StampSpv, sizeof(kFsr4StampSpv), {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER}, 8, g.stamp)) {
         CYP_LOGW(kTag, "pipeline creation failed");
         return false;
     }
 
-    VkDescriptorPoolSize sizes[4] = {{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 80},
+    VkDescriptorPoolSize sizes[4] = {{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 96},
                                      {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 8},
-                                     {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 8},
+                                     {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 16},
                                      {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 4}};
     VkDescriptorPoolCreateInfo pci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
-    pci.maxSets = 16;
+    pci.maxSets = 24;
     pci.poolSizeCount = 4;
     pci.pPoolSizes = sizes;
     if (vkCreateDescriptorPool(g.device, &pci, nullptr, &g.pool) != VK_SUCCESS) return false;
@@ -745,8 +761,12 @@ bool init(const Init& cfg) {
     }
     ai.pSetLayouts = &g.rcas.set_layout;
     if (vkAllocateDescriptorSets(g.device, &ai, &g.rcas.set) != VK_SUCCESS) return false;
-    ai.pSetLayouts = &g.present.set_layout;
-    if (vkAllocateDescriptorSets(g.device, &ai, &g.present.set) != VK_SUCCESS) return false;
+    for (int v = 0; v < 2; ++v) {
+        ai.pSetLayouts = &(v == 0 ? g.present.set_layout : g.present16.set_layout);
+        for (int i = 0; i < State::kPresentSets; ++i) {
+            if (vkAllocateDescriptorSets(g.device, &ai, &g.present_sets[v][i]) != VK_SUCCESS) return false;
+        }
+    }
     ai.pSetLayouts = &g.stamp.set_layout;
     if (vkAllocateDescriptorSets(g.device, &ai, &g.stamp.set) != VK_SUCCESS) return false;
 
@@ -841,7 +861,9 @@ bool init(const Init& cfg) {
         }
         bind_storage(slot.post_set, 8, slot.post_params);
     }
-    bind_storage(g.present.set, 0, g.out8);
+    for (int v = 0; v < 2; ++v) {
+        for (int i = 0; i < State::kPresentSets; ++i) bind_storage(g.present_sets[v][i], 0, g.out8);
+    }
     bind_storage(g.stamp.set, 0, g.stamp_buf);
     // RCAS: hist in, out8, outf.
     bind_storage(g.rcas.set, 0, g.hist);
@@ -915,7 +937,7 @@ void shutdown() {
     if (g.scratch_fence) vkDestroyFence(g.device, g.scratch_fence, nullptr);
     if (g.scratch_pool) vkDestroyCommandPool(g.device, g.scratch_pool, nullptr);
     if (g.sampler) vkDestroySampler(g.device, g.sampler, nullptr);
-    for (Pipeline* p : {&g.feature, &g.post, &g.rcas, &g.present, &g.stamp}) {
+    for (Pipeline* p : {&g.feature, &g.post, &g.rcas, &g.present, &g.present16, &g.stamp}) {
         if (p->pipeline) vkDestroyPipeline(g.device, p->pipeline, nullptr);
         if (p->layout) vkDestroyPipelineLayout(g.device, p->layout, nullptr);
         if (p->set_layout) vkDestroyDescriptorSetLayout(g.device, p->set_layout, nullptr);
@@ -929,7 +951,14 @@ void shutdown() {
     g.post = Pipeline{};
     g.rcas = Pipeline{};
     g.present = Pipeline{};
+    g.present16 = Pipeline{};
     g.stamp = Pipeline{};
+    for (int v = 0; v < 2; ++v) {
+        for (int i = 0; i < State::kPresentSets; ++i) g.present_sets[v][i] = VK_NULL_HANDLE;
+    }
+    g.present_seq = 0;
+    g.next_source_seq = 0;
+    g.last_posted_seq = 0;
     g.st = Stats{};
     g.frame_id = 0;
     g.held_idx = -1;
@@ -1106,6 +1135,14 @@ bool run_frame(VkCommandBuffer cmd, const Frame& frame) {
     const VkImageView color_view = view_2d(frame.lr_color_image, frame.lr_color_format);
     const VkImageView motion_view = view_2d(frame.motion_image, frame.motion_format);
     if (color_view == VK_NULL_HANDLE || motion_view == VK_NULL_HANDLE) return false;
+    // The present target is our own plain 2D view of the seam's output image, in a format one of the two present
+    // pipeline variants matches. Anything else falls back before anything is recorded.
+    if (frame.out_image == VK_NULL_HANDLE ||
+        (frame.out_format != VK_FORMAT_R8G8B8A8_UNORM && frame.out_format != VK_FORMAT_R16G16B16A16_SFLOAT)) {
+        return false;
+    }
+    const VkImageView out_view2d = view_2d(frame.out_image, frame.out_format);
+    if (out_view2d == VK_NULL_HANDLE) return false;
 
     // 1. Claim a ready slot for this frame's post pass FIRST, then acquire a free slot for the feature pass. The
     // order matters: acquiring first deadlocks the ring when every slot is Ready or InFlight, because the ready
@@ -1113,12 +1150,25 @@ bool run_frame(VkCommandBuffer cmd, const Frame& frame) {
     // tensor, so updating the sampler bindings below cannot disturb a command buffer still executing.
     int ready_idx = -1;
     bool from_held = false;
-    for (int i = 0; i < State::kSlots; ++i) {
+    // Oldest ready result first (FIFO by source generation): picking by slot index can present a newer result and
+    // then an older one, i.e. post going backwards in time and rewriting history with a stale frame.
+    for (int attempt = 0; attempt < 2 && ready_idx < 0; ++attempt) {
+        int best = -1;
+        uint64_t best_seq = 0;
+        for (int i = 0; i < State::kSlots; ++i) {
+            if (g.slots[i].state.load(std::memory_order_acquire) != static_cast<int>(State::SlotState::Ready)) {
+                continue;
+            }
+            if (best < 0 || g.slots[i].source_seq < best_seq) {
+                best = i;
+                best_seq = g.slots[i].source_seq;
+            }
+        }
+        if (best < 0) break;
         int expected = static_cast<int>(State::SlotState::Ready);
-        if (g.slots[i].state.compare_exchange_strong(expected, static_cast<int>(State::SlotState::InUse),
-                                                     std::memory_order_acquire)) {
-            ready_idx = i;
-            break;
+        if (g.slots[best].state.compare_exchange_strong(expected, static_cast<int>(State::SlotState::InUse),
+                                                        std::memory_order_acquire)) {
+            ready_idx = best;
         }
     }
     if (ready_idx < 0 && g.held_idx >= 0) {
@@ -1150,6 +1200,7 @@ bool run_frame(VkCommandBuffer cmd, const Frame& frame) {
     // the ring: consumption is what frees slots.
     if (slot_idx >= 0) {
     Slot& slot = g.slots[slot_idx];
+    slot.source_seq = ++g.next_source_seq;
     uint32_t counter = ++slot.counter;
     if (counter == 0) counter = ++slot.counter;  // 0 is the stamp buffer's initial value
 
@@ -1184,8 +1235,10 @@ bool run_frame(VkCommandBuffer cmd, const Frame& frame) {
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g.feature.pipeline);
     vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g.feature.layout, 0, 1, &slot.feature_set, 0, nullptr);
     // History gather stays off until the reprojection pass lands: measured on the device, gathering from the raw
-    // post history with the seam's motion vectors speckles the whole frame, while skipping it is clean (the model's
-    // recurrent state still carries temporal detail). Re-enable when rpj is actually reprojected.
+    // post history with the seam's motion vectors speckles the whole frame, while skipping it is clean. Note the
+    // forced reset also disables the recurrent feedback (feat_px then uses rec=0), so under this mode the model
+    // output above is computed and written by post but read by nobody - re-enabling gather needs MV calibration
+    // and a source-age check first, not just flipping this.
     FeaturePush fp{frame.jitter_x, frame.jitter_y, 1.0f, frame.exposure, 0.0f,
                    frame.mv_scale_x, frame.mv_scale_y, g.dims.out_w, g.dims.out_h, g.dims.lr_w, g.dims.lr_h};
     vkCmdPushConstants(cmd, g.feature.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(fp), &fp);
@@ -1249,16 +1302,22 @@ bool run_frame(VkCommandBuffer cmd, const Frame& frame) {
     vkCmdPushConstants(cmd, g.rcas.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(rp), &rp);
     vkCmdDispatch(cmd, (g.dims.out_w + 7) / 8, (g.dims.out_h + 7) / 8, 1);
 
-    // The seam expects the scaler's output texture to be written: present the finished RGBA8 frame into it.
+    // The seam expects the scaler's output texture to be written: present the finished RGBA8 frame into it, through
+    // a rotating descriptor set (rewriting the binding of a set a previous command buffer may still be using is
+    // forbidden; the 4-deep rotation rewrites a set only long after its last use retired).
     {
-        VkDescriptorImageInfo info{nullptr, frame.out_view, VK_IMAGE_LAYOUT_GENERAL};
+        const int variant = frame.out_format == VK_FORMAT_R16G16B16A16_SFLOAT ? 1 : 0;
+        const Pipeline& present_pipe = variant ? g.present16 : g.present;
+        VkDescriptorSet present_set = g.present_sets[variant][g.present_seq % State::kPresentSets];
+        VkDescriptorImageInfo info{nullptr, out_view2d, VK_IMAGE_LAYOUT_GENERAL};
         VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
-        w.dstSet = g.present.set;
+        w.dstSet = present_set;
         w.dstBinding = 1;
         w.descriptorCount = 1;
         w.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
         w.pImageInfo = &info;
         vkUpdateDescriptorSets(g.device, 1, &w, 0, nullptr);
+        ++g.present_seq;
         {
             VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
             mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
@@ -1266,13 +1325,14 @@ bool run_frame(VkCommandBuffer cmd, const Frame& frame) {
             vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0,
                                  1, &mb, 0, nullptr, 0, nullptr);
         }
-        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g.present.pipeline);
-        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g.present.layout, 0, 1, &g.present.set, 0,
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, present_pipe.pipeline);
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, present_pipe.layout, 0, 1, &present_set, 0,
                                 nullptr);
         struct {
             uint32_t w, h;
         } present_push{g.dims.out_w, g.dims.out_h};
-        vkCmdPushConstants(cmd, g.present.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(present_push), &present_push);
+        vkCmdPushConstants(cmd, present_pipe.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(present_push),
+                           &present_push);
         vkCmdDispatch(cmd, (g.dims.out_w + 7) / 8, (g.dims.out_h + 7) / 8, 1);
     }
 
@@ -1287,8 +1347,24 @@ bool run_frame(VkCommandBuffer cmd, const Frame& frame) {
     }
     ready.state.store(static_cast<int>(State::SlotState::Held), std::memory_order_release);
     {
+        bool regressed = false;
         std::lock_guard<std::mutex> lk(g.jobs_mtx);
         ++g.st.presented;
+        if (from_held) {
+            ++g.st.held_presented;
+        } else {
+            regressed = ready.source_seq <= g.last_posted_seq;
+            if (regressed) ++g.st.regressions;
+            if (ready.source_seq > g.last_posted_seq) g.last_posted_seq = ready.source_seq;
+        }
+        if (regressed) {
+            static std::atomic<uint32_t> s_regressions{0};
+            if (s_regressions.fetch_add(1, std::memory_order_relaxed) < 4) {
+                CYP_LOGW(kTag, "post source regression: presented source %llu after %llu (slot %d)",
+                         static_cast<unsigned long long>(ready.source_seq),
+                         static_cast<unsigned long long>(g.last_posted_seq), ready_idx);
+            }
+        }
     }
     return true;
 }

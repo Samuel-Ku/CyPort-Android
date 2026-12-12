@@ -122,12 +122,12 @@ void main() {
  vec3 fc = clamp(removeMuLaw(pix) / pc.expo, vec3(0.0), vec3(64000.0));
 
  if (pc.out16 > 0.5) { /* F1: fp16 frame only for the u8out=0 path */
- uint obase = (tid.y * 1920u + tid.x) * 2u;
+ uint obase = (tid.y * pc.out_w + tid.x) * 2u;
  outf[obase] = packHalf2x16(vec2(fc.x, fc.y));
  outf[obase + 1u] = packHalf2x16(vec2(fc.z, 1.0));
  }
  vec3 s = fc * 255.0 + vec3(0.5);
  uvec3 q = uvec3(clamp(floor(s), vec3(0.0), vec3(255.0)));
- out8w[tid.y * 1920u + tid.x] =
+ out8w[tid.y * pc.out_w + tid.x] =
  (q.r & 0xffu) | ((q.g & 0xffu) << 8u) | ((q.b & 0xffu) << 16u) | 0xff000000u;
 }
