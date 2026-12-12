@@ -312,9 +312,9 @@ def bench_flow(package="com.cyport.android", upscaler="fsr4"):
         if f"{package}/.MainActivity" in r.stdout or f"{package}/com.cyport.android.MainActivity" in r.stdout:
             break
         time.sleep(2)
-    time.sleep(3)
+    time.sleep(5)
     tap(134, 2447)  # GRA tab (the launcher restores the last-used tab; START lives there)
-    time.sleep(1)
+    time.sleep(3)  # tab content swap takes a moment; tapping START into the old page loses the press
     tap(600, 1325)  # launcher START button centre
     # Title advance: with a gamepad connected the prompt asks for Start (the ≡ glyph) - proven on device
     # 2026-12-12 (menu within seconds). A also worked once when touch was the active device. Detect the
