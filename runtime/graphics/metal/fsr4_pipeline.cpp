@@ -181,6 +181,7 @@ struct State {
     // presents its own last result every frame and the seam fallback is used only for the first frames.
     int held_idx = -1;  // render thread only
     uint64_t next_source_seq = 0;   // render thread only
+    uint64_t hist_source_seq = 0;   // source seq whose post last wrote g.hist (render thread only)
     uint64_t last_posted_seq = 0;   // newest source generation actually presented (render thread only)
     uint32_t epoch = 1;             // bumped on every seam impl switch (016B); render thread only
     // Present descriptor sets rotate (8 per format variant): updating a set another frame's command buffer may
@@ -1168,6 +1169,7 @@ void shutdown() {
     g.rcas_direct_seq = 0;
     g.present_seq = 0;
     g.next_source_seq = 0;
+    g.hist_source_seq = 0;
     g.last_posted_seq = 0;
     g.epoch = 1;
     g.st = Stats{};
@@ -1664,8 +1666,17 @@ bool run_frame(VkCommandBuffer cmd, const Frame& frame) {
     // forced reset also disables the recurrent feedback (feat_px then uses rec=0), so under this mode the model
     // output above is computed and written by post but read by nobody - re-enabling gather needs MV calibration
     // and a source-age check first, not just flipping this.
+    // Gather displacement must be scaled by the HISTORY AGE (052fe63 mirror): the async ring posts sources
+    // 2-3 frames behind, so g.hist belongs to an older source than the previous frame; an unscaled
+    // gather under-displaces by (age-1)*MV and smears (device-verified speckle, 015-result). Age is in
+    // source-frame units between the hist writer and this feature's source (assigned just below).
+    const float hist_age = g.gather ? static_cast<float>(std::clamp<int64_t>(
+                                          static_cast<int64_t>(g.next_source_seq + 1) - static_cast<int64_t>(g.hist_source_seq),
+                                          1, 8))
+                                    : 1.0f;
     FeaturePush fp{frame.jitter_x, frame.jitter_y, g.gather ? 0.0f : 1.0f, frame.exposure, 0.0f,
-                   frame.mv_scale_x, frame.mv_scale_y, g.dims.out_w, g.dims.out_h, g.dims.lr_w, g.dims.lr_h};
+                   frame.mv_scale_x * hist_age, frame.mv_scale_y * hist_age, g.dims.out_w, g.dims.out_h,
+                   g.dims.lr_w, g.dims.lr_h};
     vkCmdPushConstants(cmd, g.feature.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(fp), &fp);
     vkCmdDispatch(cmd, (g.dims.lr_w + 7) / 8, (g.dims.lr_h + 7) / 8, 1);
     {
@@ -1734,6 +1745,7 @@ bool run_frame(VkCommandBuffer cmd, const Frame& frame) {
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, post_pipe.layout, 0, 1, &post_set, 0, nullptr);
     }
     vkCmdDispatch(cmd, (g.dims.out_w + 7) / 8, (g.dims.out_h + 7) / 8, 1);
+    g.hist_source_seq = ready.source_seq;  // this post rewrites g.hist from that source (age tracking above)
     ts_write(2);
     {
         VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
