@@ -47,6 +47,30 @@ def parse_windows(text):
     return wins
 
 
+PACE_RE = re.compile(
+    r"Frame pacing ([0-9.]+)s: frames=(\d+) \(([0-9.]+) fps, [0-9.]+ ms/frame\) draws/frame=([0-9.]+) "
+    r"\| frame ms p50 ([0-9.]+) p95 ([0-9.]+) p99 ([0-9.]+) \| done-cadence ms p50 ([0-9.]+) p95 ([0-9.]+) p99 ([0-9.]+) "
+    r"\| GPU busy ([0-9.]+)% .*?pipeline compile ([0-9.]+) ms \((\d+) new\)")
+IDENT_RE = re.compile(
+    r"Run identity: device (.+?) \(([^)]*)\), GPU (.+?), backend chosen=(\S+) impl=(\S+) active=(\d), "
+    r"scale (\d+)x(\d+)->(\d+)x(\d+), preset tier=(\S+) fp=(0x[0-9a-fA-F]+)")
+DEVSTATE_RE = re.compile(
+    r"Device state: thermal status (\S+), headroom (\S+) \| GPU clock (\S+) MHz \(cap (\S+) MHz\) \| CPU0 clock (\S+)")
+
+
+def parse_pacing(text):
+    out = []
+    for m in PACE_RE.finditer(text):
+        out.append({
+            "secs": float(m.group(1)), "frames": int(m.group(2)), "fps": float(m.group(3)),
+            "draws": float(m.group(4)), "f_p50": float(m.group(5)), "f_p95": float(m.group(6)),
+            "f_p99": float(m.group(7)), "d_p50": float(m.group(8)), "d_p95": float(m.group(9)),
+            "d_p99": float(m.group(10)), "gpu_busy": float(m.group(11)),
+            "compile_ms": float(m.group(12)), "compile_new": int(m.group(13)),
+        })
+    return out
+
+
 def classify_vote(text, wins, arm):
     m = re.search(r"HTP vote (?:profile=\S+ )?corner=(0x[0-9a-fA-F]+) rc=(0x[0-9a-fA-F]+)", text)
     vote_rc = int(m.group(2), 16) if m else None
@@ -101,6 +125,15 @@ def self_test():
     dbs = re.search(r"Descriptor buffer sizes: offsetAlign=(\d+) maxBindings=(\d+)",
                     "Descriptor buffer sizes: offsetAlign=64 maxBindings=4 combinedSampler=128 sampledImage=64 storageImage=64 sampler=64 storageBuffer=128 robustStorageBuffer=128")
     assert dbs and dbs.group(1) == "64" and dbs.group(2) == "4"
+    pace = ("Frame pacing 10.0s: frames=300 (30.00 fps, 33 ms/frame) draws/frame=2500.0 | frame ms p50 31.0 p95 38.0 p99 52.0 "
+            "| done-cadence ms p50 30.0 p95 37.0 p99 51.0 | GPU busy 98% (32.0 ms/frame, 300 cmdbufs, max submit->done 40.0 ms) "
+            "| CPU stalls: waitUntilCompleted 10 x 2.0 ms, pipeline compile 120 ms (4 new), AIR->SPIR-V 30 ms | handlers: completed=1 scheduled=1 presented=1 listeners=0 event signals=0")
+    rows = parse_pacing(pace)
+    assert rows and rows[0]["f_p95"] == 38.0 and rows[0]["d_p99"] == 51.0 and rows[0]["compile_new"] == 4
+    ident = IDENT_RE.search("Run identity: device Xiaomi POCO F8 Ultra (SM8850), GPU Adreno 825, backend chosen=FSR4/NPU impl=FSR4/NPU active=1, scale 960x540->1920x1080, preset tier=mid fp=0x0123456789abcdef")
+    assert ident and ident.group(4) == "FSR4/NPU" and ident.group(11) == "mid"
+    dev = DEVSTATE_RE.search("Device state: thermal status moderate, headroom 0.85 | GPU clock 900 MHz (cap 1200 MHz) | CPU0 clock 2400")
+    assert dev and dev.group(1) == "moderate" and dev.group(3) == "900"
     print("self-test PASS (bridge/stale/regression/vote classifications, gpu-stages + descriptor-buffer parse)")
 
 
@@ -147,6 +180,21 @@ def main():
               f"rcas {med[2]:.0f}us present {med[3]:.0f}us; dominant={dom}")
     if re.search(r"ThermalGov.*switch:", text):
         print("note: governor switch lines present - score FSR4 only on segments between switches")
+    ident = IDENT_RE.search(text)
+    if ident:
+        print(f"run identity: {ident.group(1)} ({ident.group(2)}), GPU {ident.group(3)}, backend {ident.group(4)}/{ident.group(5)}, "
+              f"scale {ident.group(7)}x{ident.group(8)}->{ident.group(9)}x{ident.group(10)}, tier={ident.group(11)} fp={ident.group(12)}")
+    pacing = parse_pacing(text)
+    if pacing:
+        heavy = [p for p in pacing if p["draws"] > 500] or pacing
+        med = lambda k: statistics.median(p[k] for p in heavy)
+        print(f"pacing (n={len(pacing)}, heavy={len(heavy)}): fps med {med('fps'):.2f} | frame ms p50 {med('f_p50'):.0f} "
+              f"p95 {med('f_p95'):.0f} p99 {med('f_p99'):.0f} | done-cadence p95 {med('d_p95'):.0f} p99 {med('d_p99'):.0f} | "
+              f"GPU busy med {med('gpu_busy'):.0f}% | compile total {sum(p['compile_ms'] for p in pacing):.0f} ms ({sum(p['compile_new'] for p in pacing)} new)")
+    devs = DEVSTATE_RE.findall(text)
+    if devs:
+        statuses = sorted({d[0] for d in devs})
+        print(f"device state: windows={len(devs)} thermal={','.join(statuses)} gpuclk={devs[0][2]}..{devs[-1][2]} MHz")
     return 0
 
 
