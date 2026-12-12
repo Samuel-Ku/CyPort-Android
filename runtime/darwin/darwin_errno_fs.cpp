@@ -810,8 +810,13 @@ void note_archive_read(int fd, bool is_pread, int64_t off, size_t want, ssize_t 
 extern "C" ssize_t darwin_read(int fd, void* buf, size_t n) {
     const int64_t t0 = fs_mono_ns();
     ssize_t r = ::read(fd, buf, n);
+    if (r < 0) {
+        // Diagnostics must not touch a failed call (014): classifying/logging can itself alter errno (e.g.
+        // readlink on an unknown fd yields ENOENT where the read gave EBADF).
+        sync_darwin_errno_from_host();
+        return r;
+    }
     note_archive_read(fd, false, -1, n, r, fs_mono_ns() - t0, t0);
-    if (r < 0) sync_darwin_errno_from_host();
     return r;
 }
 
@@ -827,8 +832,12 @@ extern "C" ssize_t darwin_write(int fd, const void* buf, size_t n) {
 extern "C" ssize_t darwin_pread(int fd, void* buf, size_t n, off_t off) {
     const int64_t t0 = fs_mono_ns();
     ssize_t r = ::pread(fd, buf, n, off);
+    if (r < 0) {
+        // Same contract as darwin_read (014): a failed read returns its own errno, not diagnostics noise.
+        sync_darwin_errno_from_host();
+        return r;
+    }
     note_archive_read(fd, true, static_cast<int64_t>(off), n, r, fs_mono_ns() - t0, t0);
-    if (r < 0) sync_darwin_errno_from_host();
     return r;
 }
 
