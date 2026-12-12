@@ -123,6 +123,7 @@ struct State {
     Buffer disto;    // compact chroma distance, 1 word/texel
     Buffer outf;     // final colour fp16 RGBA, 2 words/texel
     Buffer out8;     // RGBA8 mirror, 1 word/texel
+    Buffer post_params;  // 48 bytes: the post pass's parameters (uniform buffer instead of push constants)
     VkImage rec_image = VK_NULL_HANDLE;
     VkDeviceMemory rec_memory = VK_NULL_HANDLE;
     VkImageView rec_view = VK_NULL_HANDLE;
@@ -457,12 +458,26 @@ bool init(const Init& cfg) {
         make_buffer(f32 * 2 * out_w * out_h, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, g.hist) &&
         make_buffer(f32 * 2 * out_w * out_h, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, g.rpj) &&
         make_buffer(f32 * 2 * out_w * out_h, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, g.outf) &&
-        make_buffer(f32 * out_w * out_h, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, g.out8);
+        make_buffer(f32 * out_w * out_h, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, g.out8) &&
+        make_buffer(sizeof(PostPush), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, g.post_params);
     if (!buffers_ok) {
         CYP_LOGW(kTag, "buffer allocation failed");
         return false;
     }
-    std::memset(g.weights.mapped, 0, g.weights.size);  // the caller fills it from pass0_wb.raw
+    // The model's pass-0 weights (tools/fsr4_gen_weights.py emits pass0_wb.raw, 264 words). They are AMD's weights, so
+    // they are not in the repository: the runner drops the file next to the markers.
+    {
+        std::memset(g.weights.mapped, 0, g.weights.size);
+        FILE* wf = std::fopen("/storage/emulated/0/Download/games/pass0_wb.raw", "rb");
+        if (wf) {
+            const size_t got = std::fread(g.weights.mapped, 1, static_cast<size_t>(g.weights.size), wf);
+            std::fclose(wf);
+            CYP_LOGI(kTag, "pass-0 weights: %zu of %llu bytes loaded", got,
+                     static_cast<unsigned long long>(g.weights.size));
+        } else {
+            CYP_LOGW(kTag, "pass-0 weights missing (pass0_wb.raw): the feature pass writes zeros");
+        }
+    }
     std::memset(g.hist.mapped, 0, g.hist.size);
     std::memset(g.rpj.mapped, 0, g.rpj.size);
     std::memset(g.mulr.mapped, 0, g.mulr.size);
@@ -503,9 +518,9 @@ bool init(const Init& cfg) {
 
     const std::vector<VkDescriptorType> st = {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER};
     std::vector<VkDescriptorType> feature_types = {st[0], st[0], st[0], st[0], st[0], st[0], st[0],
-                                                   VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER};
+                                                   VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, st[0]};
     std::vector<VkDescriptorType> post_types = {st[0], st[0], st[0], st[0], st[0], st[0], st[0],
-                                                VK_DESCRIPTOR_TYPE_STORAGE_IMAGE};
+                                                VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, st[0]};
     std::vector<VkDescriptorType> rcas_types = {st[0], st[0], st[0]};
     if (!create_pipeline(kFsr4FeaturesSpv, sizeof(kFsr4FeaturesSpv), feature_types, sizeof(FeaturePush),
                          g.feature) ||
@@ -515,12 +530,13 @@ bool init(const Init& cfg) {
         return false;
     }
 
-    VkDescriptorPoolSize sizes[3] = {{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 24},
-                                     {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 2},
-                                     {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 2}};
+    VkDescriptorPoolSize sizes[4] = {{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 32},
+                                     {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 4},
+                                     {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 4},
+                                     {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 4}};
     VkDescriptorPoolCreateInfo pci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
     pci.maxSets = 4;
-    pci.poolSizeCount = 3;
+    pci.poolSizeCount = 4;
     pci.pPoolSizes = sizes;
     if (vkCreateDescriptorPool(g.device, &pci, nullptr, &g.pool) != VK_SUCCESS) return false;
     VkDescriptorSetAllocateInfo ai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
@@ -617,6 +633,8 @@ bool init(const Init& cfg) {
         w.pImageInfo = &info;
         vkUpdateDescriptorSets(g.device, 1, &w, 0, nullptr);
     }
+    bind_storage(g.feature.set, 8, g.mulr);
+    bind_storage(g.post.set, 8, g.post_params);
     // RCAS: hist in, out8, outf.
     bind_storage(g.rcas.set, 0, g.hist);
     bind_storage(g.rcas.set, 1, g.out8);
@@ -649,6 +667,7 @@ void shutdown() {
     destroy_buffer(g.rpj);
     destroy_buffer(g.outf);
     destroy_buffer(g.out8);
+    destroy_buffer(g.post_params);
     if (g.rec_view) vkDestroyImageView(g.device, g.rec_view, nullptr);
     if (g.rec_image) vkDestroyImage(g.device, g.rec_image, nullptr);
     if (g.rec_memory) vkFreeMemory(g.device, g.rec_memory, nullptr);
@@ -700,7 +719,17 @@ bool run_selftest() {
     }
     vkFreeCommandBuffers(g.device, pool, 1, &cmd);
 
-    // 2. The NPU.
+    // 2. What the feature pass produced (the NPU input tensor and the mu-law LR the post pass upsamples).
+    {
+        const auto* in_bytes = static_cast<const uint8_t*>(g.npu_in.mapped);
+        const auto* mulr_words = static_cast<const uint32_t*>(g.mulr.mapped);
+        uint32_t in_nz = 0, mulr_nz = 0;
+        for (size_t i = 0; i < g.npu_in.size; i += 4096) in_nz += in_bytes[i] != 0;
+        for (size_t i = 0; i < g.mulr.size / 4; i += 997) mulr_nz += mulr_words[i] != 0;
+        CYP_LOGI(kTag, "selftest feature: npu_in %u/%zu nonzero, mulr %u/%zu", in_nz, g.npu_in.size / 4096, mulr_nz,
+                 g.mulr.size / 4 / 997);
+    }
+    // 3. The NPU.
     uint64_t npu_us = 0;
     if (!bridge_send(g.npu_in.mapped, g.npu_out.mapped, &npu_us)) {
         CYP_LOGW(kTag, "selftest: the daemon is not reachable (start npu_daemon --tcp 47555 ...)");
@@ -713,12 +742,27 @@ bool run_selftest() {
     g.npu_us_sum += static_cast<int64_t>(npu_us);
     g.st.avg_npu_us = static_cast<double>(g.npu_us_sum) / static_cast<double>(g.st.frames);
 
-    // 3. Post pass + RCAS.
+    // 3. Post pass + RCAS. The output tensor was just written by the host (the TCP receive), so a host->device
+    // barrier publishes it to the compute stage before the post pass reads it.
     if (!begin_cmd(pool, &cmd)) return false;
+    {
+        VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+        mb.srcAccessMask = VK_ACCESS_HOST_WRITE_BIT;
+        mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_HOST_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0,
+                             nullptr, 0, nullptr);
+    }
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g.post.pipeline);
     vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g.post.layout, 0, 1, &g.post.set, 0, nullptr);
     PostPush pp{1.0f, 0.0f, 0.0f, 0.0f, g.dims.out_w, g.dims.out_h, g.dims.lr_w, g.dims.lr_h, 1.0f, 0.0f, 0.0f, 0.0f};
-    vkCmdPushConstants(cmd, g.post.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pp), &pp);
+    std::memcpy(g.post_params.mapped, &pp, sizeof(pp));
+    {
+        VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+        mb.srcAccessMask = VK_ACCESS_HOST_WRITE_BIT;
+        mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_HOST_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0,
+                             nullptr, 0, nullptr);
+    }
     vkCmdDispatch(cmd, (g.dims.out_w + 7) / 8, (g.dims.out_h + 7) / 8, 1);
     {
         VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
@@ -731,7 +775,7 @@ bool run_selftest() {
     vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g.rcas.layout, 0, 1, &g.rcas.set, 0, nullptr);
     RcasPush rp{1.0f, 0.35f, 0.0f, g.dims.out_w, g.dims.out_h};
     vkCmdPushConstants(cmd, g.rcas.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(rp), &rp);
-    vkCmdDispatch(cmd, ((g.dims.out_w / 2) + 7) / 8, ((g.dims.out_h / 2) + 7) / 8, 1);
+    vkCmdDispatch(cmd, (g.dims.out_w + 7) / 8, (g.dims.out_h + 7) / 8, 1);
     const bool ok = submit_and_wait(cmd);
     vkFreeCommandBuffers(g.device, pool, 1, &cmd);
     vkDestroyCommandPool(g.device, pool, nullptr);
@@ -740,6 +784,32 @@ bool run_selftest() {
         return false;
     }
 
+    // 4. Summarise what arrived from the NPU and what the GPU produced.
+    {
+        const auto* npu_bytes = static_cast<const uint8_t*>(g.npu_out.mapped);
+        uint32_t npu_nonzero = 0;
+        uint64_t npu_sum = 0;
+        for (size_t i = 0; i < g.npu_out.size; i += 4096) {
+            if (npu_bytes[i]) ++npu_nonzero;
+            npu_sum += npu_bytes[i];
+        }
+        CYP_LOGI(kTag, "selftest npu output: %zu bytes, %u/%zu sampled nonzero, sum %llu", g.npu_out.size,
+                 npu_nonzero, g.npu_out.size / 4096, static_cast<unsigned long long>(npu_sum));
+    }
+    // 4. Summarise the intermediate buffers: hist is written by the post pass before its RCAS early-out, outf only
+    // when the post pass converts (rcas <= 0.5), out8 by RCAS.
+    {
+        const auto* hist = static_cast<const uint32_t*>(g.hist.mapped);
+        const auto* outf = static_cast<const uint32_t*>(g.outf.mapped);
+        const auto* out8 = static_cast<const uint32_t*>(g.out8.mapped);
+        uint32_t hist_nz = 0, outf_nz = 0, out8_nz = 0;
+        for (size_t i = 0; i < g.hist.size / 4; i += 997) hist_nz += hist[i] != 0;
+        for (size_t i = 0; i < g.outf.size / 4; i += 997) outf_nz += outf[i] != 0;
+        for (size_t i = 0; i < g.out8.size / 4; i += 997) out8_nz += out8[i] != 0;
+        CYP_LOGI(kTag, "selftest buffers: hist %u/%zu nonzero, outf %u/%zu, out8 %u/%zu", hist_nz, g.hist.size / 4 / 997,
+                 outf_nz, g.outf.size / 4 / 997, out8_nz, g.out8.size / 4 / 997);
+        CYP_LOGI(kTag, "selftest markers: hist[0..4] = %u %u %u %u %u", hist[0], hist[1], hist[2], hist[3], hist[4]);
+    }
     // 4. Summarise the readbacks.
     const auto* out8 = static_cast<const uint32_t*>(g.out8.mapped);
     uint32_t nonzero = 0, distinct = 0, last = 0;

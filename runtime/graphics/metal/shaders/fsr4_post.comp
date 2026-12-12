@@ -23,13 +23,23 @@ layout(binding = 5) writeonly buffer Out8 { uint out8w[]; };  // RGBA8 mirror of
 layout(binding = 6) readonly buffer Mulr { uint mlr[]; };     // mu-law'd LR, fp16 RGBA
 layout(binding = 7, rgba8) writeonly uniform image2D u_recimg;  // recurrent state (8-bit, as the SDK's resource)
 
-layout(push_constant) uniform Push {
+// Parameters come through a storage buffer: a push-constant block (and a uniform block) silently read as zero on
+// this driver for this pipeline, while storage buffers demonstrably work. Words: [0..3] params (float bits),
+// [4..7] dims (uint), [8] rcas, [9] bftau.
+layout(binding = 8) readonly buffer Params { uint par[]; };
+struct Push {
     vec4 params;  // x = exposure, y = jitter.x, z = jitter.y, w = blend floor
     vec4 dims;    // x = OS_W, y = OS_H, z = LR_W, w = LR_H
     float rcas;   // > 0.5: RCAS follows, so write mu-law history and skip the linear convert
     float bftau;  // chroma-distance scale for the floor decay (0 = flat floor)
-    vec2 pad;
 } pc;
+void load_params() {
+    pc.params = vec4(uintBitsToFloat(par[0]), uintBitsToFloat(par[1]), uintBitsToFloat(par[2]),
+                     uintBitsToFloat(par[3]));
+    pc.dims = vec4(par[4], par[5], par[6], par[7]);
+    pc.rcas = uintBitsToFloat(par[8]);
+    pc.bftau = uintBitsToFloat(par[9]);
+}
 
 const float S_OUT = 0.303211569786;
 
@@ -60,6 +70,7 @@ vec3 loadMulr(ivec2 p) {
 
 void main() {
     const uvec2 tid = gl_GlobalInvocationID.xy;
+    load_params();
     if (tid.x >= uint(pc.dims.x) || tid.y >= uint(pc.dims.y)) return;
 
     const float exposure = pc.params.x;
@@ -102,6 +113,9 @@ void main() {
     float blend = 1.0 / (1.0 + exp2(-p3 * 1.4426950409));
     // Blend floor: black-guard on invalid-MV disocclusion, then decay by the chroma distance the net itself uses.
     const vec3 rp = loadRepj(tid);
+    // No valid history yet (the first frame after a reset, before the reprojection pass has run): trust the current
+    // frame completely instead of blending towards black.
+    if (max(max(rp.r, rp.g), rp.b) <= 0.0) blend = 0.0;
     float bfloor = pc.params.w;
     if (max(max(rp.r, rp.g), rp.b) <= 0.0) {
         bfloor = 0.0;

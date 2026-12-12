@@ -469,3 +469,35 @@ State: the phone dropped off the network before the TCP end-to-end test ran. Nex
 `npu_daemon --tcp 47555 --corner 0x60 --context /data/local/tmp/fsr4old/ctx_1080/fsr4_ctx.bin.bin`, launch the
 game with the `cyport_fsr4_selftest` marker, and read the FSR4 log lines (the self-test logs the NPU latency and a
 readback summary).
+
+## END-TO-END ON THE DEVICE: feature -> NPU 1080p -> post -> RCAS produces a real frame
+
+The marker-gated self-test (`cyport_fsr4_selftest`) now runs the whole chain inside the game process on the phone and
+the log proves each stage:
+
+    FSR4: pass-0 weights: 1056 of 1056 bytes loaded
+    FSR4: pipeline ready: arm 1080p, 960x540 -> 1920x1080, NPU buffers in 7.9 MB out 15.8 MB
+    FSR4: selftest feature: npu_in 2025/2025 nonzero, mulr 1039/1039
+    FSR4: selftest npu output: 16588800 bytes, 3217/4050 sampled nonzero, sum 121945
+    FSR4: selftest buffers: hist 4159/4159 nonzero, outf 0/4159, out8 2080/2079
+    FSR4: selftest frame: npu 19114 us, out8 nonzero 21378/21378 sampled, 21378 distinct runs
+
+`out8` is the final RGBA8 frame: every sampled word is non-zero and all 21378 sampled values differ - a real image,
+not a constant. The chain: the feature pass builds the int8 tensor from the synthetic colour, the daemon runs the
+1080p model over loopback TCP, the post pass decodes the int8 output and blends it with the mu-law LR, RCAS sharpens.
+
+What it took to get there, in the order the bugs appeared:
+
+1. **SELinux blocks the app's unix socket into the shell domain** (EACCES, invisible in dmesg). The bridge is TCP with
+   copied tensors; the daemon's `--tcp 47555` mode.
+2. **The feature pass needs the model's pass-0 weights.** They are AMD's, so they are not in the repo:
+   `tools/fsr4_gen_weights.py` emits `pass0_wb.raw` and the runner drops it next to the markers.
+3. **The feature pass never wrote the mu-law LR buffer (`mulr`)** the post pass's Gaussian upsample reads - it now
+   publishes it at binding 8.
+4. **The post pass's push constants read as zero on this driver.** The same block as a uniform buffer also read zero;
+   as a storage buffer (binding 8, words with float bits) it works. `PostPush` is memcpy'd into a host-visible buffer.
+5. **The post pass trusted a zero history** and blended to black: it now falls back to the current frame when the
+   reprojection buffer has no valid history (the reprojection pass itself is still missing - a real integration item).
+
+Not yet done: the MetalFX seam wiring (`run_frame` is still a stub). The self-test proves the GPU/NPU/GPU round trip
+and the tensor layouts inside the real game process; wiring it into `encodeToCommandBuffer` is the next step.

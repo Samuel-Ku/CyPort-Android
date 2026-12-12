@@ -70,6 +70,7 @@ layout(binding = 5) uniform sampler2D u_color;    // the game's low-resolution c
 layout(binding = 6) buffer DistO { uint disto[]; };// compact dist (postA's bftau read)
 
 layout(binding = 7) uniform sampler2D u_rec;
+layout(binding = 8) writeonly buffer MulrOut { uint mulr_out[]; }; // the mu-law'd LR frame, 2 words/texel
 layout(push_constant) uniform Push {
     vec2 jitter;
     float reset;   /* 1 resets history for this frame */
@@ -215,6 +216,14 @@ int quant1(float acc, float bias) {
 void main() {
  uvec2 p = gl_GlobalInvocationID.xy;
  if (p.x >= pc.lr_w || p.y >= pc.lr_h) return;
+
+ // Publish this LR texel in mu-law: the post pass's Gaussian reconstruction reads exactly this.
+ {
+   const vec3 lr_mu = muled(texture(u_color, (vec2(p) + vec2(0.5)) / vec2(pc.lr_w, pc.lr_h)).rgb);
+   const uint mbase = (p.y * pc.lr_w + p.x) * 2u;
+   mulr_out[mbase] = packHalf2x16(lr_mu.xy);
+   mulr_out[mbase + 1u] = packHalf2x16(vec2(lr_mu.z, 1.0));
+ }
 
  uint x0 = 2u * p.x, x1 = 2u * p.x + 1u;
  uint y0 = 2u * p.y, y1 = 2u * p.y + 1u;
