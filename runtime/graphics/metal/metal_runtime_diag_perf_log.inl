@@ -913,9 +913,26 @@ void log_frame_pacing(uint64_t frames_now, uint64_t draws_now) {
         MtlfxUpscaleState ups{};
         get_mtlfx_upscale_state(ups);
         const auto& di = device::info();
-        CYP_LOGI(kTag, "Run identity: device %s %s (%s), GPU %s, backend chosen=%s impl=%s active=%d, scale %ux%u->%ux%u",
+        // Preset fingerprint: tier boundary mirrors the mobile-profile tables (RAM < 7 GiB =
+        // low; flagship needs sustained proof unavailable here). LL/FG states live in later
+        // includes of this TU and are recorded in their own lines, not hashed here.
+        const bool low_tier = di.ram_bytes != 0 && di.ram_bytes < (7ULL << 30);
+        uint64_t fp = 1469598103934665603ULL;
+        auto fnv = [&fp](uint64_t v) {
+            for (int i = 0; i < 8; ++i) {
+                fp ^= (v >> (8 * i)) & 0xffu;
+                fp *= 1099511628211ULL;
+            }
+        };
+        fnv(low_tier ? 1 : 2);
+        fnv(ups.chosen);
+        fnv(ups.impl);
+        fnv(ups.in_w | (static_cast<uint64_t>(ups.in_h) << 16) | (static_cast<uint64_t>(ups.out_w) << 32) |
+            (static_cast<uint64_t>(ups.out_h) << 48));
+        CYP_LOGI(kTag, "Run identity: device %s %s (%s), GPU %s, backend chosen=%s impl=%s active=%d, scale %ux%u->%ux%u, preset tier=%s fp=0x%016llx",
                  di.manufacturer.c_str(), di.model.c_str(), di.soc_model.c_str(), device::gpu_label().c_str(),
-                 impl_name(ups.chosen), impl_name(ups.impl), ups.active ? 1 : 0, ups.in_w, ups.in_h, ups.out_w, ups.out_h);
+                 impl_name(ups.chosen), impl_name(ups.impl), ups.active ? 1 : 0, ups.in_w, ups.in_h, ups.out_w, ups.out_h,
+                 low_tier ? "low" : "mid", static_cast<unsigned long long>(fp));
     }
     CYP_LOGI(kTag,
              "Frame pacing %.1fs: frames=%llu (%.2f fps, %.0f ms/frame) draws/frame=%.1f | frame ms p50 %.1f p95 %.1f "
