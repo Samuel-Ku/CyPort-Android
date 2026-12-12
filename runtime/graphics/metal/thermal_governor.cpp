@@ -78,10 +78,30 @@ const char* impl_name(uint32_t impl) {
     return "?";
 }
 
-// The "quality" the governor gives back on cool-down: the player's own baseline when that baseline was FSR4
-// (otherwise the first thermal cycle silently and permanently displaced the player's choice), ours otherwise.
-uint32_t upgrade_target(const State& s) {
-    return s.baseline_impl.load(std::memory_order_relaxed) == kImplFsr4 ? kImplFsr4 : kModeQuality;
+// Cost ladder over the governable implementations (0 = the player's baseline anchor down to the cheapest):
+// FSR4/NPU -> TAAU -> SGSR2. The governor walks ONE step per decision (subject to the same samples+cooldown),
+// so an FSR4 player loses the NPU upscaler last (after TAAU has already proven insufficient) instead of
+// jumping straight to the cheapest path on the first hot streak - and regains in the same order.
+int impl_rank(uint32_t impl) {
+    switch (impl) {
+        case kImplFsr4: return 0;
+        case kModeQuality: return 1;
+        case kModeLight: return 2;
+        default: return 1;
+    }
+}
+uint32_t impl_at_rank(int rank) {
+    return rank <= 0 ? kImplFsr4 : (rank == 1 ? kModeQuality : kModeLight);
+}
+uint32_t step_down(uint32_t from) {
+    const int r = impl_rank(from);
+    return r >= 2 ? from : impl_at_rank(r + 1);
+}
+uint32_t step_up(uint32_t from, uint32_t baseline) {
+    const int r_base = impl_rank(baseline);
+    const int r_from = impl_rank(from);
+    const int r = r_from > r_base ? r_from - 1 : r_base;
+    return r == r_from ? from : impl_at_rank(r);
 }
 
 // One sampling step (once a second; the API rejects faster calls). Pure decision, no renderer calls.
@@ -109,24 +129,28 @@ void sample_once(int64_t now) {
     if (hot || slow) {
         const int streak = s.hot_streak.fetch_add(1, std::memory_order_relaxed) + 1;
         s.cool_streak.store(0, std::memory_order_relaxed);
-        if (streak >= cfg.downgrade_samples && s.desired.load(std::memory_order_relaxed) != kModeLight) {
+        const uint32_t cur = s.desired.load(std::memory_order_relaxed);
+        const uint32_t target = step_down(cur);  // one ladder step (FSR4 -> TAAU -> SGSR2), never a jump
+        if (streak >= cfg.downgrade_samples && target != cur) {
             const int64_t since = now - s.last_switch_ns.load(std::memory_order_relaxed);
             if (since >= int64_t(cfg.cooldown_sec) * 1'000'000'000) {
-                s.desired.store(kModeLight, std::memory_order_relaxed);
+                s.desired.store(target, std::memory_order_relaxed);
                 CYP_LOGI(kTag,
-                         "decision: %s (headroom %.2f, frame %.1f ms, %u/%u over %.0f ms, %d samples) -> light mode "
-                         "pending",
+                         "decision: %s (headroom %.2f, frame %.1f ms, %u/%u over %.0f ms, %d samples) -> %s "
+                         "pending (one step down)",
                          slow ? (hot ? "hot and slow" : (stutter ? "stuttering" : "slow")) : "hot", headroom, frame_ms,
-                         over_budget, frames, cfg.stutter_ms, streak);
+                         over_budget, frames, cfg.stutter_ms, streak, impl_name(target));
             }
         }
     } else if ((std::isnan(headroom) || headroom < cfg.upgrade_below) &&
                (std::isnan(frame_ms) || frame_ms < cfg.fast_below_ms)) {
         const int streak = s.cool_streak.fetch_add(1, std::memory_order_relaxed) + 1;
         s.hot_streak.store(0, std::memory_order_relaxed);
-        // The upgrade target is the player's baseline (016): with FSR4 as the baseline the cool-down returns to
-        // FSR4, not to ours - otherwise the first thermal cycle silently and permanently displaced the choice.
-        const uint32_t target = upgrade_target(s);
+        // The upgrade target is one ladder step toward the player's baseline (016): with FSR4 as the baseline the
+        // cool-down walks SGSR2 -> TAAU -> FSR4 - otherwise the first thermal cycle silently and permanently
+        // displaced the choice.
+        const uint32_t target =
+            step_up(s.desired.load(std::memory_order_relaxed), s.baseline_impl.load(std::memory_order_relaxed));
         if (streak >= cfg.upgrade_samples && s.desired.load(std::memory_order_relaxed) != target) {
             const int64_t since = now - s.last_switch_ns.load(std::memory_order_relaxed);
             if (since >= int64_t(cfg.cooldown_sec) * 1'000'000'000) {
@@ -240,7 +264,8 @@ void poll_apply(uint64_t frame) {
     s.last_switch_ns.store(now_ns(), std::memory_order_relaxed);
     s.switches.fetch_add(1, std::memory_order_relaxed);
     const float headroom = s.last_headroom.load(std::memory_order_relaxed);
-    const int streak = (desired == kModeLight ? s.hot_streak.load() : s.cool_streak.load());
+    const int streak =
+        impl_rank(desired) > impl_rank(applied) ? s.hot_streak.load() : s.cool_streak.load();
     CYP_LOGI(kTag, "switch: %s -> %s | headroom=%.2f | streak=%ds | frame=%llu", impl_name(applied),
              impl_name(desired), headroom, streak, static_cast<unsigned long long>(frame));
 }

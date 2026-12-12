@@ -77,8 +77,8 @@ int main() {
     }
     expect(s.desired.load() == 1, "9x16 ms + 1x80 ms per window on a cool device: stutter downgrades");
 
-    // 7. FSR4/NPU baseline (016): the player's own implementation is the upgrade target. Heat downgrades
-    // FSR4 -> SGSR2; cooling must return to FSR4 (4), not to TAAU (0).
+    // 7. FSR4/NPU baseline (016): the player's own implementation is the upgrade anchor. Heat walks the ladder
+    // FSR4 -> TAAU (one step), sustained heat past the cooldown -> SGSR2; cooling walks back up to FSR4 (4).
     {
         constexpr uint32_t kFsr4 = 4;
         cyport::gfx::metal::g_test_chosen = kFsr4;
@@ -96,15 +96,26 @@ int main() {
                "FSR4 baseline: applied/desired/baseline all anchor at FSR4");
 
         for (int i = 200; i < 203; ++i) { feed(0.95f, 16.0f); sample_once(T0 + i * 1'000'000'000LL); }
-        expect(s.desired.load() == 1, "FSR4 baseline: heat downgrades to SGSR2");
+        expect(s.desired.load() == 0, "FSR4 baseline: first heat step downgrades to TAAU (not straight to SGSR2)");
         poll_apply(1003);
-        expect(s.switches.load() == 1 && s.applied.load() == 1 &&
-                   cyport::gfx::metal::g_test_chosen == 1,
-               "FSR4 baseline: downgrade is applied through the upscaler hook");
+        expect(s.switches.load() == 1 && s.applied.load() == 0 &&
+                   cyport::gfx::metal::g_test_chosen == 0,
+               "FSR4 baseline: first step is applied through the upscaler hook");
 
+        // Sustained heat past the cooldown: second ladder step to SGSR2.
         s.last_switch_ns.store(T0 + 203'000'000'000LL);
-        for (int i = 220; i < 240; ++i) { feed(0.30f, 16.0f); sample_once(T0 + i * 1'000'000'000LL); }
-        expect(s.desired.load() == kFsr4, "FSR4 baseline: cooling upgrades back to FSR4, not TAAU");
+        for (int i = 224; i < 227; ++i) { feed(0.95f, 16.0f); sample_once(T0 + i * 1'000'000'000LL); }
+        expect(s.desired.load() == 1, "FSR4 baseline: sustained heat takes the second step to SGSR2");
+
+        // Cooling walks back up one step at a time toward the baseline. The upgrade streak (10 samples) fires
+        // the first step; the second step needs another full cooldown measured from that apply (poll_apply owns
+        // last_switch_ns in production; here we place it on the simulated timeline by hand).
+        s.last_switch_ns.store(T0 + 227'000'000'000LL);
+        for (int i = 248; i <= 257; ++i) { feed(0.30f, 16.0f); sample_once(T0 + i * 1'000'000'000LL); }
+        expect(s.desired.load() == 0, "FSR4 baseline: cooling first upgrades to TAAU");
+        s.last_switch_ns.store(T0 + 258'000'000'000LL);  // the apply lands here
+        for (int i = 258; i <= 278; ++i) { feed(0.30f, 16.0f); sample_once(T0 + i * 1'000'000'000LL); }
+        expect(s.desired.load() == kFsr4, "FSR4 baseline: continued cooling restores FSR4, not TAAU");
     }
 
     // 8. Parked baselines (016): implementations that set_mtlfx_upscaler cannot safely restore must disarm the
