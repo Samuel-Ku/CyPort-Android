@@ -28,6 +28,7 @@
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
+#include <sched.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <unistd.h>
@@ -762,6 +763,15 @@ int run(int argc, char** argv);
 
 int main(int argc, char** argv) {
     setvbuf(stdout, nullptr, _IONBF, 0);
+    // Stay off the cores the game renders on (the reference daemon pins its threads to little cores for the same
+    // reason): two quiet cores are plenty for the socket loop and FastRPC bookkeeping; the DSP does the compute.
+    {
+        cpu_set_t set;
+        CPU_ZERO(&set);
+        CPU_SET(0, &set);
+        CPU_SET(1, &set);
+        ::sched_setaffinity(0, sizeof(set), &set);
+    }
     // QNN's teardown faults in the prepare library when the process exits after a graph was prepared; the daemon
     // never needs an orderly stdlib teardown, so exit paths leave through _exit instead of returning.
     const int rc = run(argc, argv);

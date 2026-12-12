@@ -16,6 +16,7 @@
 #include <cstring>
 #include <deque>
 #include <mutex>
+#include <sched.h>
 #include <thread>
 #include <vector>
 
@@ -486,6 +487,14 @@ bool bridge_send(const void* input, VkDeviceSize input_size, void* output, VkDev
 // tensor to the daemon and marks the slot ready for a later frame's post pass. Nothing here touches the graphics
 // queue, and the render thread never waits.
 void worker_run() {
+    // Keep off the cores the game renders on: the reference daemon pins its socket/NPU threads to little cores for
+    // the same reason (measured there as a large fence-wait win). One quiet core is plenty for a 25 MB copy loop.
+    {
+        cpu_set_t set;
+        CPU_ZERO(&set);
+        CPU_SET(0, &set);
+        ::sched_setaffinity(0, sizeof(set), &set);
+    }
     const auto* flags = g.stamp_buf.mapped ? static_cast<const volatile uint32_t*>(g.stamp_buf.mapped) : nullptr;
     while (!g.worker_stop.load(std::memory_order_relaxed)) {
         State::Job job;
@@ -506,7 +515,7 @@ void worker_run() {
                     break;
                 }
                 if (g.worker_stop.load(std::memory_order_relaxed)) break;
-                std::this_thread::sleep_for(std::chrono::microseconds(100));
+                std::this_thread::sleep_for(std::chrono::microseconds(500));
             }
         }
         if (g.worker_stop.load(std::memory_order_relaxed)) break;
