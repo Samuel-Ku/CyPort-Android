@@ -6,6 +6,8 @@
 #include <netinet/tcp.h>
 #include <sys/socket.h>
 #include <sys/un.h>
+#include <poll.h>
+#include <sys/mman.h>
 #include <unistd.h>
 
 #include <atomic>
@@ -1131,6 +1133,75 @@ bool init(const Init& cfg) {
         fs_addr.sun_family = AF_UNIX;
         std::strcpy(fs_addr.sun_path, "/data/local/tmp/cyp_zc_probe.sock");
         try_connect("fs-path", fs_addr, static_cast<socklen_t>(sizeof(sa_family_t) + std::strlen(fs_addr.sun_path)));
+        // Reverse direction (026 follow-up): bind abstract listener here, accept a shell-domain
+        // connect, receive greeting + one SCM_RIGHTS fd, mmap it and ack. Decides whether
+        // daemon-allocated slots can reach the game at all.
+        const int lfd = ::socket(AF_UNIX, SOCK_STREAM, 0);
+        if (lfd < 0) {
+            CYP_LOGW(kTag, "zc-probe listen: socket errno=%d", errno);
+        } else {
+            sockaddr_un laddr{};
+            laddr.sun_family = AF_UNIX;
+            laddr.sun_path[0] = '\0';
+            std::strcpy(laddr.sun_path + 1, "cyp_zc_probe2");
+            const socklen_t llen = static_cast<socklen_t>(sizeof(sa_family_t) + 1 + std::strlen("cyp_zc_probe2"));
+            if (::bind(lfd, reinterpret_cast<sockaddr*>(&laddr), llen) != 0 || ::listen(lfd, 1) != 0) {
+                CYP_LOGW(kTag, "zc-probe listen: bind/listen errno=%d (%s)", errno, std::strerror(errno));
+                ::close(lfd);
+            } else {
+                CYP_LOGI(kTag, "zc-probe listen: bound abstract cyp_zc_probe2, accepting (20 s window)");
+                pollfd pfd{lfd, POLLIN, 0};
+                if (::poll(&pfd, 1, 20000) <= 0) {
+                    CYP_LOGW(kTag, "zc-probe listen: accept timeout errno=%d", errno);
+                } else {
+                    const int cfd = ::accept(lfd, nullptr, nullptr);
+                    if (cfd < 0) {
+                        CYP_LOGW(kTag, "zc-probe listen: accept errno=%d (%s)", errno, std::strerror(errno));
+                    } else {
+                        char gbuf[128] = {};
+                        const ssize_t gn = ::recv(cfd, gbuf, sizeof(gbuf) - 1, 0);
+                        CYP_LOGI(kTag, "zc-probe listen: accepted, greeting %zd bytes: %s", gn, gn > 0 ? gbuf : "(none)");
+                        // SCM_RIGHTS fd (stream unix: fd arrives with the next byte)
+                        char byte = 0;
+                        char ctl[CMSG_SPACE(sizeof(int))];
+                        iovec iov{&byte, 1};
+                        msghdr msg{};
+                        msg.msg_iov = &iov;
+                        msg.msg_iovlen = 1;
+                        msg.msg_control = ctl;
+                        msg.msg_controllen = sizeof(ctl);
+                        pollfd cfd_poll{cfd, POLLIN, 0};
+                        if (::poll(&cfd_poll, 1, 10000) <= 0) {
+                            CYP_LOGW(kTag, "zc-probe listen: fd timeout errno=%d", errno);
+                        } else if (::recvmsg(cfd, &msg, 0) != 1) {
+                            CYP_LOGW(kTag, "zc-probe listen: recvmsg errno=%d (%s)", errno, std::strerror(errno));
+                        } else {
+                            cmsghdr* c = CMSG_FIRSTHDR(&msg);
+                            if (c && c->cmsg_level == SOL_SOCKET && c->cmsg_type == SCM_RIGHTS) {
+                                int rfd = -1;
+                                std::memcpy(&rfd, CMSG_DATA(c), sizeof(int));
+                                void* mp = ::mmap(nullptr, 65536, PROT_READ | PROT_WRITE, MAP_SHARED, rfd, 0);
+                                if (mp == MAP_FAILED) {
+                                    CYP_LOGW(kTag, "zc-probe listen: received fd %d but mmap errno=%d (%s)", rfd,
+                                             errno, std::strerror(errno));
+                                } else {
+                                    CYP_LOGI(kTag, "zc-probe listen: fd received+mapped, contents: %.19s",
+                                             static_cast<const char*>(mp));
+                                    ::munmap(mp, 65536);
+                                }
+                                const char ack = 42;
+                                ::send(cfd, &ack, 1, 0);
+                                ::close(rfd);
+                            } else {
+                                CYP_LOGW(kTag, "zc-probe listen: no SCM_RIGHTS in message");
+                            }
+                        }
+                        ::close(cfd);
+                    }
+                }
+                ::close(lfd);
+            }
+        }
     }
     start_worker();
     g.is_ready = true;
