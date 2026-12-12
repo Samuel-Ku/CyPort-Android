@@ -717,6 +717,17 @@ void log_gpu_allocator(double secs) {
     const uint64_t tex = g_stat_tex_gpu_zeroed.load(std::memory_order_relaxed);
     const uint64_t tex_bytes = g_stat_tex_gpu_zeroed_bytes.load(std::memory_order_relaxed);
     auto mib = [](uint64_t b) { return static_cast<double>(b) / (1024.0 * 1024.0); };
+    // logd truncates messages at ~1024 bytes payload regardless of our buffer size (024/029): split the
+    // per-pool tail into a second line so the img-pool segment survives at all.
+    std::string pools_head = s.per_pool;
+    std::string pools_tail;
+    if (pools_head.size() > 520) {
+        const size_t cut = pools_head.rfind("; ", 520);
+        if (cut != std::string::npos) {
+            pools_tail = pools_head.substr(cut + 2);
+            pools_head.resize(cut);
+        }
+    }
     CYP_LOGI(kTag,
              "GPU allocator %.1fs (M1): %u pools, %llu blocks %.0f MiB (%.0f MiB mapped) | used %.1f MiB in %llu ranges, "
              "free %.1f MiB (largest %.1f MiB) | window: %llu allocs, %llu frees, blocks made ahead %llu, on a game "
@@ -736,7 +747,10 @@ void log_gpu_allocator(double secs) {
              static_cast<unsigned long long>(s.unpooled), static_cast<unsigned long long>(pref),
              static_cast<unsigned long long>(s.queued_frees), mib(s.queued_free_bytes),
              static_cast<double>(s.queued_free_ns) * 1e-6, static_cast<unsigned long long>(tex - s_prev_tex),
-             mib(tex_bytes - s_prev_tex_bytes), s.per_pool.c_str());
+             mib(tex_bytes - s_prev_tex_bytes), pools_head.c_str());
+    if (!pools_tail.empty()) {
+        CYP_LOGI(kTag, "GPU allocator (M1) pools cont: %s", pools_tail.c_str());
+    }
     s_prev_tex = tex;
     s_prev_tex_bytes = tex_bytes;
 }
