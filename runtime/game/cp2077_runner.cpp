@@ -2148,6 +2148,7 @@ bool init_vulkan(const RunnerConfig& cfg, const MarkerSettings& m, const gfx::vk
     // docs/runtime-audit.md M1/M3: buffers and images in the GPU allocator's blocks (A/B bit: own allocations + P10).
     vk_ctx.set_suballocation((cfg.ab_flags & RunnerConfig::kAbLegacyAllocation) == 0);
     vk_ctx.set_reserve_burst_requested(m.reserve_burst);
+    vk_ctx.set_reserve_burst_buffers_requested(m.reserve_burst_buffers);
     vk_ctx.set_dp4a_probe_requested(m.dp4a_probe);
     // DXVK / vkd3d-proton review item 1: pipelines named by module identifier (A/B bit: always from SPIR-V).
     vk_ctx.set_module_identifiers_requested((cfg.ab_flags & RunnerConfig::kAbLegacyModuleIds) == 0);

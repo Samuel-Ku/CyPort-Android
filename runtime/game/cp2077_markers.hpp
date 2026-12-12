@@ -85,6 +85,7 @@ struct MarkerSettings {
     // cyport_fsr4_selftest: run the FSR4/NPU pipeline self-test once at start-up.
     bool fsr4_selftest = false;
     bool reserve_burst = false;     // cyport_reserve_burst: optional image-pool refill A/B on Turnip
+    bool reserve_burst_buffers = false;  // cyport_reserve_burst_buffers: also burst-refill buffer (kLinear) pools
     uint32_t split_indexed_threshold = 0;
     bool mali_rt = false;           // cyport_mali_rt: ray query on ARM Mali too (off there by default, unverified)
     bool mali_draw_records = true;  // false = cyport_no_mali_draw_records (Mali forensic runs: no CPU draw records)

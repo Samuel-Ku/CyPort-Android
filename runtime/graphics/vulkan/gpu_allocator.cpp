@@ -37,14 +37,14 @@ constexpr int64_t kTickNs = 500'000'000LL;          // the reserve thread looks 
 // it can add one 32 MiB block while this pool has less than one block of free space. Do not apply to buffers.
 constexpr int64_t kBurstNs = 2'000'000'000LL;
 constexpr uint64_t kBurstMinAvailKiB = (1152 + 32) * 1024;  // leave at least 1152 MiB at the sampled pressure level
-constexpr bool burst_pending(int64_t now, int64_t last_grow, int64_t attempted_for, VkDeviceSize free) {
+constexpr bool burst_pending(int64_t now, int64_t last_grow, int64_t attempted_for, VkDeviceSize free, VkDeviceSize block) {
     return last_grow > attempted_for && now >= last_grow && now - last_grow < kBurstNs &&
-           free < kLimits[GpuAllocator::kOptimal].block;
+           free < block;
 }
-static_assert(burst_pending(2, 1, 0, 0));
-static_assert(!burst_pending(2, 1, 1, 0));
-static_assert(!burst_pending(kBurstNs + 1, 1, 0, 0));
-static_assert(!burst_pending(2, 1, 0, kLimits[GpuAllocator::kOptimal].block));
+static_assert(burst_pending(2, 1, 0, 0, kLimits[GpuAllocator::kOptimal].block));
+static_assert(!burst_pending(2, 1, 1, 0, kLimits[GpuAllocator::kOptimal].block));
+static_assert(!burst_pending(kBurstNs + 1, 1, 0, 0, kLimits[GpuAllocator::kOptimal].block));
+static_assert(!burst_pending(2, 1, 0, kLimits[GpuAllocator::kOptimal].block, kLimits[GpuAllocator::kOptimal].block));
 
 bool burst_memory_headroom() {
     FILE* f = std::fopen("/proc/meminfo", "re");
@@ -306,10 +306,12 @@ GpuAllocator::GpuAllocator(VkContext& ctx) : ctx_(ctx) {}
 
 GpuAllocator::~GpuAllocator() { shutdown(); }
 
-void GpuAllocator::start(bool reserve_burst) {
+void GpuAllocator::start(bool reserve_burst, bool burst_buffers) {
     if (running_.exchange(true)) return;
     reserve_burst_ = reserve_burst;
+    burst_buffers_ = burst_buffers;
     if (reserve_burst_) CYP_LOGI(kTag, "GPU allocator burst refill: on (optimal type 0, bounded by MemAvailable)");
+    if (burst_buffers_) CYP_LOGI(kTag, "GPU allocator burst refill: buffer pools on (kLinear, bounded by MemAvailable)");
     {
         std::lock_guard lk(thread_mtx_);
         stop_ = false;
@@ -544,7 +546,8 @@ bool GpuAllocator::allocate(Kind kind, uint32_t mem_type, bool mapped, const VkM
             }
             ++p.w_game_blocks;
             p.w_game_block_ns += static_cast<uint64_t>(make_ns);
-            if (reserve_burst_ && p.kind == kOptimal && p.type == 0) p.last_game_grow_ns = make_start + make_ns;
+            if ((reserve_burst_ && p.kind == kOptimal && p.type == 0) ||
+                (burst_buffers_ && p.kind == kLinear)) p.last_game_grow_ns = make_start + make_ns;
             add_block_locked(p, std::move(b));
             Node* n = p.take(size, align);
             if (!n) {
@@ -695,8 +698,8 @@ void GpuAllocator::tick(bool trim_all) {
                     const bool active = p.last_alloc_ns != 0 && now - p.last_alloc_ns < kActiveNs;
                     grow = !trim_all && active && !p.disabled && p.free_bytes < p.lim.low_water;
                     if (trim_all) p.burst_attempted_for_ns = p.last_game_grow_ns;
-                    burst = !grow && !trim_all && reserve_burst_ && p.kind == kOptimal && p.type == 0 &&
-                            !p.disabled && burst_pending(now, p.last_game_grow_ns, p.burst_attempted_for_ns, p.free_bytes);
+                    burst = !grow && !trim_all && !p.disabled && burst_pending(now, p.last_game_grow_ns, p.burst_attempted_for_ns, p.free_bytes, p.lim.block) &&
+                            ((reserve_burst_ && p.kind == kOptimal && p.type == 0) || (burst_buffers_ && p.kind == kLinear));
                 }
                 if (burst) burst = burst_memory_headroom();
                 if (grow || burst) {
@@ -709,7 +712,7 @@ void GpuAllocator::tick(bool trim_all) {
                             std::lock_guard lk(p.mtx);  // a game thread may have grown it meanwhile
                             grow = !p.disabled && p.free_bytes < p.lim.low_water;
                             burst = burst && !grow && !p.disabled &&
-                                    burst_pending(now_ns(), p.last_game_grow_ns, p.burst_attempted_for_ns, p.free_bytes);
+                                    burst_pending(now_ns(), p.last_game_grow_ns, p.burst_attempted_for_ns, p.free_bytes, p.lim.block);
                             if (burst) p.burst_attempted_for_ns = p.last_game_grow_ns;
                         }
                         std::unique_ptr<Block> b = (grow || burst) ? make_block(p) : nullptr;
@@ -720,7 +723,8 @@ void GpuAllocator::tick(bool trim_all) {
                             add_block_locked(p, std::move(b));
                         }
                         g.unlock();
-                        if (primed) CYP_LOGI(kTag, "GPU allocator burst refill: added one 32 MiB image block");
+                        if (primed) CYP_LOGI(kTag, "GPU allocator burst refill: added one %llu MiB block (kind %d)",
+                                             static_cast<unsigned long long>(p.lim.block >> 20), static_cast<int>(p.kind));
                     }
                 }
                 std::vector<std::unique_ptr<Block>> gone;

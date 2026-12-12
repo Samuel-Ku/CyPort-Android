@@ -313,6 +313,10 @@ MarkerSettings read_marker_settings(const std::string& game_root, const std::str
         m.reserve_burst = true;
         CYP_LOGI(kTag, "%s exists: request experimental image-pool burst refill", p.c_str());
     }
+    if (const std::string p = marker("cyport_reserve_burst_buffers"); file_exists(p)) {
+        m.reserve_burst_buffers = true;
+        CYP_LOGI(kTag, "%s exists: request experimental buffer-pool burst refill (scene-entry waits are mostly buffers)", p.c_str());
+    }
     if (const std::string p = marker("cyport_fsr4_selftest"); file_exists(p)) {
         m.fsr4_selftest = true;
         CYP_LOGW(kTag, "%s exists: the FSR4/NPU self-test runs at start-up", p.c_str());
