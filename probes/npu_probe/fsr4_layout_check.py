@@ -22,7 +22,9 @@ SB = "VK_DESCRIPTOR_TYPE_STORAGE_BUFFER"
 CIS = "VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER"
 SI = "VK_DESCRIPTOR_TYPE_STORAGE_IMAGE"
 
-# shader file -> C++ pipeline slot name used below
+# shader file -> C++ pipeline slot name used below. The last three are
+# integrated only when their create_pipeline calls exist in the C++ (optional
+# slots, so this checker stays green on a tree without them).
 PIPELINES = {
     "fsr4_features_tex.comp": "feature",
     "fsr4_post.comp": "post",
@@ -30,7 +32,11 @@ PIPELINES = {
     "fsr4_present.comp": "present",
     "fsr4_present16.comp": "present16",
     "fsr4_stamp.comp": "stamp",
+    "fsr4_post_lite.comp": "post_lite",
+    "fsr4_rcas_direct.comp": "rcas_direct",
+    "fsr4_rcas_direct16.comp": "rcas_direct16",
 }
+OPTIONAL_SLOTS = {"post_lite", "rcas_direct", "rcas_direct16"}
 
 
 def shader_types(path):
@@ -62,7 +68,8 @@ def cpp_inline_types(text, macro):
     m = re.search(r"create_pipeline\(" + macro + r"[^}]*?\{([^}]*)\}", text, re.S)
     if not m:
         raise SystemExit(f"cannot find inline types for {macro}")
-    return re.findall(r"VK_DESCRIPTOR_TYPE_[A-Z_]+", m.group(1))
+    toks = re.findall(r"st\[0\]|VK_DESCRIPTOR_TYPE_[A-Z_]+", m.group(1))
+    return [SB if t == "st[0]" else t for t in toks]
 
 
 def pool_demand(cpp):
@@ -79,7 +86,11 @@ def pool_demand(cpp):
         "present": kpresent,
         "present16": kpresent,
         "stamp": 1,
+        "post_lite": kslots,
+        "rcas_direct": kpresent,
+        "rcas_direct16": kpresent,
     }
+    mult = {s: n for s, n in mult.items() if s in cpp}
     demand = {}
     for slot, types in cpp.items():
         for t in types:
@@ -109,8 +120,12 @@ def slot_of(set_expr):
     e = set_expr or ""
     if "feature_set" in e:
         return ["feature"]
+    if "post_lite_set" in e:
+        return ["post_lite"]
     if "post_set" in e:
         return ["post"]
+    if "rcas_direct" in e:
+        return ["rcas_direct", "rcas_direct16"]
     if "present" in e:
         return ["present", "present16"]
     if "stamp" in e:
@@ -267,14 +282,24 @@ def main():
         "present16": cpp_inline_types(text, "kFsr4Present16Spv"),
         "stamp": cpp_inline_types(text, "kFsr4StampSpv"),
     }
+    if "kFsr4PostLiteSpv" in text:
+        cpp["post_lite"] = cpp["post"]  # created with post_types by construction
+    for macro, slot in [("kFsr4RcasDirectSpv", "rcas_direct"), ("kFsr4RcasDirect16Spv", "rcas_direct16")]:
+        if macro in text:
+            cpp[slot] = cpp_inline_types(text, macro)
     failures = []
     for fname, slot in PIPELINES.items():
+        if slot not in cpp:
+            print(f"{slot:>9}: not integrated in C++ yet (skipped)")
+            continue
         want = shader_types(SHADERS / fname)
         got = cpp[slot]
         failures += compare(slot, want, got)
         print(f"{slot:>9}: shader bindings={len(want)} cpp types={len(got)}")
     obs = observed_writes(text)
     for fname, slot in PIPELINES.items():
+        if slot not in cpp:
+            continue
         want = shader_types(SHADERS / fname)
         failures += check_writes(slot, want, obs.get(slot, {}))
     demand, pool, sets, max_sets = pool_demand(cpp)
@@ -287,6 +312,10 @@ def main():
     failures += compare_pairs("present", glsl_push(SHADERS / "fsr4_present.comp"), cpp_inline(text, "present_push"), names=False)
     failures += compare_pairs("present16", glsl_push(SHADERS / "fsr4_present16.comp"), cpp_inline(text, "present_push"), names=False)
     failures += compare_pairs("stamp", glsl_push(SHADERS / "fsr4_stamp.comp"), cpp_inline(text, "stamp"))
+    if "rcas_direct" in cpp:
+        failures += compare_pairs("rcas_direct", glsl_push(SHADERS / "fsr4_rcas_direct.comp"), cpp_struct(text, "RcasPush"))
+    if "rcas_direct16" in cpp:
+        failures += compare_pairs("rcas_direct16", glsl_push(SHADERS / "fsr4_rcas_direct16.comp"), cpp_struct(text, "RcasPush"))
     post_want = post_param_kinds((SHADERS / "fsr4_post.comp").read_text())
     post_got = [k for _, k in cpp_struct(text, "PostPush")][: len(post_want)]
     if post_want != post_got:
