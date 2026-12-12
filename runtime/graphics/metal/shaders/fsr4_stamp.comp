@@ -1,0 +1,20 @@
+// FSR4 frame stamp: marks a ring slot's input tensor as fully written by the feature pass.
+//
+// The feature dispatch and this stamp are recorded back to back in the game's command buffer with a pipeline barrier
+// between them, so the stamp executes only after every feature texel is written. A worker thread polls the slot's word
+// (host-visible, coherent) and only then copies the tensor to the NPU daemon - no fence, no queue submit and no wait
+// on the render thread, which is what deadlocked the first synchronous version.
+#version 450
+
+layout(local_size_x = 1, local_size_y = 1) in;
+
+layout(binding = 0) writeonly buffer Flags { uint flags[]; };
+
+layout(push_constant) uniform Push {
+    uint value;
+    uint slot;
+} pc;
+
+void main() {
+    flags[pc.slot] = pc.value;
+}

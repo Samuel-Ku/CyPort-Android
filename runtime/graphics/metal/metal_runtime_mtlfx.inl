@@ -1062,10 +1062,16 @@ void encode(CypMTLFXScaler* s, CypMTLCommandBuffer* cb) {
                 fsr4::Frame f;
                 f.lr_color_image = s->color->vk_img.image;
                 f.lr_color_format = s->color->vk_img.format;
+                f.lr_color_layout = tex_home_layout(s->color);
                 if (motion && motion->vk_img.image != VK_NULL_HANDLE) {
                     f.motion_image = motion->vk_img.image;
                     f.motion_format = motion->vk_img.format;
+                    f.motion_layout = tex_home_layout(motion);
                 }
+                // The feature shader displaces in output pixels by vel * out_size, so it wants the velocity as a UV
+                // fraction: the seam's pixel-space scale divided by the content size.
+                f.mv_scale_x = cw > 0.0f ? s->mv_scale_x / cw : 0.0f;
+                f.mv_scale_y = chh > 0.0f ? s->mv_scale_y / chh : 0.0f;
                 f.jitter_x = s->jitter_x;
                 f.jitter_y = s->jitter_y;
                 f.reset = s->reset;

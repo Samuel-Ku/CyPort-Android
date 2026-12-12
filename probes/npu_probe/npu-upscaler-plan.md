@@ -501,3 +501,27 @@ What it took to get there, in the order the bugs appeared:
 
 Not yet done: the MetalFX seam wiring (`run_frame` is still a stub). The self-test proves the GPU/NPU/GPU round trip
 and the tensor layouts inside the real game process; wiring it into `encodeToCommandBuffer` is the next step.
+
+## Live in the game (2026-12-12): the asynchronous bridge works
+
+`MTLFX FSR4/NPU ran (encode 8, 1280x720 -> 1920x1080)` in the game log, sustained: 1800+ worker round trips without
+a stall, the screen shows gameplay. The synchronous first version deadlocked (`vkQueueSubmit` + fence wait inside the
+game's frame recording); the shipped design records everything into the caller's command buffer:
+
+- **Ring of 4 slots**, each with its own feature/post descriptor sets (binding 0 = the slot tensor). A slot is
+  claimed for post (Ready -> InUse) before a free one is acquired for feature - the reverse order deadlocks the ring
+  when the worker is slower than the frame rate, which was the first live bug.
+- **Stamp dispatch** (`fsr4_stamp.comp`) after the feature dispatch in the same command buffer; the worker polls the
+  slot's word in a host-visible coherent buffer. No fence, no submit, no wait on the render thread.
+- **Worker thread** owns the TCP round trip (mutex-serialised with the self-test). Measured steady state on the
+  device: ~40 ms per round trip end to end (stamp latency across 1-2 frames + ~25 MB loopback transfer + 11-13 ms
+  daemon execute) - the pipeline latency the whitepaper budgets at ~4 frames. When the worker is behind, a frame
+  presents the claimed ready result without recording a new feature pass instead of stalling.
+- **TCP_NODELAY + 4 MB socket buffers** on both ends: without them Nagle/delayed-ACK made a round trip ~300 ms.
+- Seam textures are sampled in their home layouts (no transitions by this module), velocity scale converted from the
+  seam's pixel space to UV by dividing by the content size.
+
+Known quality gaps (next steps, in order): the reprojection pass is still missing, so history feedback is the post
+pass's own write sampled by the next feature pass with the game's MVs - visible as grain in motion; feature skipping
+when the worker is behind reuses stale mulr for a few frames; two requests in flight (whitepaper) would double the
+bridge throughput. The 720p arm (4.7 ms execute) would also fit the current frame budget far better than 1080p.

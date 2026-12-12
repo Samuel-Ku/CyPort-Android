@@ -12,9 +12,12 @@
 // reference implementation (runtime/graphics/metal/shaders/fsr4_*.comp); the tensor layouts are the ones
 // libfsr4_model*.so declares (NHWC int8).
 //
-// The cross-engine tensors live in AHardwareBuffers: the port writes them through imported VkBuffers, and the same
-// dmabuf file descriptors are handed to the daemon over the abstract socket (SCM_RIGHTS), which registers them with
-// QNN as DMA_BUF memory. No copies at either end.
+// The cross-engine tensors are host-visible storage buffers in a small ring. SELinux forbids the app a unix socket
+// into the shell domain (threads/polling in the reference implementation use the same fallback), so the tensors are
+// copied over loopback TCP to the daemon that owns the DSP. The caller records the feature pass into its own command
+// buffer; a worker thread stamps, sends and marks slots ready, and the post pass of a later frame consumes them -
+// one frame of added latency, no submit or wait on the caller's thread (the synchronous version deadlocked against
+// the runtime's queue synchronisation on the device).
 namespace cyport::gfx::metal::fsr4 {
 
 // The two models that exist: 540p -> 1080p and 360p -> 720p (the network is fully convolutional, each is its own
@@ -48,11 +51,18 @@ bool run_selftest();
 struct Frame {
     VkImageView lr_color = VK_NULL_HANDLE;   // sampled, lr resolution
     VkImageView motion = VK_NULL_HANDLE;     // sampled, lr resolution, velocity as fp16 pairs
-    // The seam's textures carry 2D-array views; the module makes cached plain 2D views of these images.
+    // The seam's textures carry 2D-array views; the module makes cached plain 2D views of these images. The layouts
+    // are the textures' home layouts (the seam's tex_home_layout): descriptors must name the layout the image rests
+    // in, and this module never transitions the seam's textures.
     VkImage lr_color_image = VK_NULL_HANDLE;
     VkFormat lr_color_format = VK_FORMAT_UNDEFINED;
+    VkImageLayout lr_color_layout = VK_IMAGE_LAYOUT_GENERAL;
     VkImage motion_image = VK_NULL_HANDLE;
     VkFormat motion_format = VK_FORMAT_UNDEFINED;
+    VkImageLayout motion_layout = VK_IMAGE_LAYOUT_GENERAL;
+    // Velocity scale in the feature shader's units: texture value * scale = UV displacement (the seam converts its
+    // pixel-space motionVectorScale by dividing by the content size).
+    float mv_scale_x = 0.0f, mv_scale_y = 0.0f;
     VkImage out_image = VK_NULL_HANDLE;      // storage image, output resolution, rgba8
     VkImageView out_view = VK_NULL_HANDLE;   // the seam's MetalFX output storage view (written by the present pass)
     float jitter_x = 0.0f, jitter_y = 0.0f;
@@ -64,7 +74,8 @@ bool run_frame(VkCommandBuffer cmd, const Frame& frame);
 
 // Diagnostics from the last frame (the in-game panel reads them).
 struct Stats {
-    uint64_t frames = 0;
+    uint64_t frames = 0;      // NPU round trips completed by the worker
+    uint64_t presented = 0;   // frames whose post pass was recorded from a ready slot
     double last_npu_us = 0.0;
     double avg_npu_us = 0.0;
     uint32_t bridge_failures = 0;

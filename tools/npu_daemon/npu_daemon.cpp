@@ -27,6 +27,7 @@
 #include <cstddef>
 #include <arpa/inet.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <unistd.h>
@@ -658,6 +659,11 @@ int serve_tcp(int port) {
     for (;;) {
         const int client_fd = ::accept(server, nullptr, nullptr);
         if (client_fd < 0) continue;
+        // 25 MB per round trip: Nagle + delayed ACK stalls measured ~300 ms on the device; disable Nagle and widen.
+        ::setsockopt(client_fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+        const int buf = 4 * 1024 * 1024;
+        ::setsockopt(client_fd, SOL_SOCKET, SO_SNDBUF, &buf, sizeof(buf));
+        ::setsockopt(client_fd, SOL_SOCKET, SO_RCVBUF, &buf, sizeof(buf));
         int frames = 0;
         double total = 0, worst = 0;
         for (;;) {
