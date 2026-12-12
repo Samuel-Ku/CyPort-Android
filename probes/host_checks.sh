@@ -45,5 +45,8 @@ python3 probes/npu_probe/m1_pool_parse.py --self-test
 echo "== compile-budget scheduler policy (049, spec pipeline budgeting) =="
 c++ -std=c++20 -Wall -Wextra -I probes/npu_probe -o /tmp/compile_budget_hostcheck \
     probes/npu_probe/compile_budget_test.cpp && /tmp/compile_budget_hostcheck
+echo "== texture-pool guard policy (050, spec pool discipline) =="
+c++ -std=c++20 -Wall -Wextra -I probes/npu_probe -o /tmp/pool_guard_hostcheck \
+    probes/npu_probe/pool_guard_test.cpp && /tmp/pool_guard_hostcheck
 
 echo "HOST CHECKS: PASS"
