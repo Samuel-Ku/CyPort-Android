@@ -797,16 +797,24 @@ GpuAllocator::Stats GpuAllocator::take_window() {
                             ++sparse;
                         }
                     }
-                    char t[200];
+                    char t[320];
                     std::snprintf(t, sizeof(t),
                                   "%s%s t%u%s: %zu x %llu MiB (%u sparse, %u empty), used %.1f, free %.1f "
-                                  "(largest %.1f)",
+                                  "(largest %.1f), growth ahead %llu, game %llu/%.1fms, retry %llu, lock %llu/"
+                                  "%.1fms(max %.1f)",
                                   s.per_pool.empty() ? "" : "; ", p->kind == kLinear ? "buf" : "img", p->type,
                                   p->mapped ? " map" : "", p->blocks.size(),
                                   static_cast<unsigned long long>(p->lim.block >> 20), sparse, empty,
                                   static_cast<double>(p->used_bytes) / (1024.0 * 1024.0),
                                   static_cast<double>(p->free_bytes) / (1024.0 * 1024.0),
-                                  static_cast<double>(p->largest_free()) / (1024.0 * 1024.0));
+                                  static_cast<double>(p->largest_free()) / (1024.0 * 1024.0),
+                                  static_cast<unsigned long long>(p->w_reserve_blocks),
+                                  static_cast<unsigned long long>(p->w_game_blocks),
+                                  static_cast<double>(p->w_game_block_ns) * 1e-6,
+                                  static_cast<unsigned long long>(p->w_waited_grow),
+                                  static_cast<unsigned long long>(p->w_growth_waits),
+                                  static_cast<double>(p->w_growth_wait_ns) * 1e-6,
+                                  static_cast<double>(p->w_growth_wait_max_ns) * 1e-6);
                     s.per_pool += t;
                 }
                 p->w_allocs = p->w_frees = p->w_reserve_blocks = p->w_game_blocks = p->w_game_block_ns = 0;
