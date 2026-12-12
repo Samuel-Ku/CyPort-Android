@@ -1276,10 +1276,57 @@ bool run_selftest() {
     vkCmdDispatch(cmd, (g.dims.out_w + 7) / 8, (g.dims.out_h + 7) / 8, 1);
     const bool ok = submit_and_wait(cmd);
     vkFreeCommandBuffers(g.device, pool, 1, &cmd);
-    vkDestroyCommandPool(g.device, pool, nullptr);
     if (!ok) {
+        vkDestroyCommandPool(g.device, pool, nullptr);
         CYP_LOGW(kTag, "selftest: post/rcas submission failed");
         return false;
+    }
+
+    // 3b. Post-lite equivalence (Machlator-style one-time GPU self-check): rerun the chain through post_lite
+    // on the same synthetic tensors/params and compare hist/outf/out8 word-for-word (FNV hash). The lite shader
+    // differs only by the recurrent store the forced-reset path never reads, so the outputs must match exactly;
+    // a mismatch means the lite pipeline/descriptor wiring, not the math, is wrong on this driver.
+    {
+        auto fnv = [](const void* p, size_t bytes) {
+            const auto* b = static_cast<const uint8_t*>(p);
+            uint64_t h = 1469598103934665603ULL;
+            for (size_t i = 0; i < bytes; ++i) {
+                h ^= b[i];
+                h *= 1099511628211ULL;
+            }
+            return h;
+        };
+        const uint64_t h1[3] = {fnv(g.hist.mapped, g.hist.size), fnv(g.outf.mapped, g.outf.size),
+                                fnv(g.out8.mapped, g.out8.size)};
+        bool lite_ok = false;
+        if (begin_cmd(pool, &cmd)) {
+            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g.post_lite.pipeline);
+            vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g.post_lite.layout, 0, 1,
+                                    &g.slots[0].post_lite_set, 0, nullptr);
+            vkCmdDispatch(cmd, (g.dims.out_w + 7) / 8, (g.dims.out_h + 7) / 8, 1);
+            VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+            mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+            mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+            vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1,
+                                 &mb, 0, nullptr, 0, nullptr);
+            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g.rcas.pipeline);
+            vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g.rcas.layout, 0, 1, &g.rcas.set, 0, nullptr);
+            vkCmdPushConstants(cmd, g.rcas.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(rp), &rp);
+            vkCmdDispatch(cmd, (g.dims.out_w + 7) / 8, (g.dims.out_h + 7) / 8, 1);
+            lite_ok = submit_and_wait(cmd);
+            vkFreeCommandBuffers(g.device, pool, 1, &cmd);
+        }
+        vkDestroyCommandPool(g.device, pool, nullptr);
+        const uint64_t h2[3] = {fnv(g.hist.mapped, g.hist.size), fnv(g.outf.mapped, g.outf.size),
+                                fnv(g.out8.mapped, g.out8.size)};
+        const bool same = lite_ok && h1[0] == h2[0] && h1[1] == h2[1] && h1[2] == h2[2];
+        CYP_LOGI(kTag, "selftest post-lite equivalence: %s (hist %016llx/%016llx, outf %016llx/%016llx, out8 "
+                       "%016llx/%016llx)",
+                 same ? "PASS" : "FAIL", static_cast<unsigned long long>(h1[0]),
+                 static_cast<unsigned long long>(h2[0]), static_cast<unsigned long long>(h1[1]),
+                 static_cast<unsigned long long>(h2[1]), static_cast<unsigned long long>(h1[2]),
+                 static_cast<unsigned long long>(h2[2]));
+        if (!same) return false;
     }
 
     // 4. Summarise what arrived from the NPU and what the GPU produced.
