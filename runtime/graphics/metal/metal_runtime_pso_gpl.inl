@@ -58,23 +58,45 @@ bool bg_thermally_throttled() {
         return s_throttled.load(std::memory_order_relaxed);
     }
     s_last_check_ns.store(now, std::memory_order_relaxed);
-    int hottest = 0;
-    DIR* d = opendir("/sys/class/thermal");
-    if (d) {
+    // Sensor list built once, skipping trip-point zones: cpu-hw-trip-* report their constant trip
+    // temperature (95000 even on a cold idle device - verified 2026-12-13), which would throttle forever.
+    static const std::vector<std::string> sensor_paths = [] {
+        std::vector<std::string> paths;
+        DIR* d = opendir("/sys/class/thermal");
+        if (!d) return paths;
         while (const dirent* e = readdir(d)) {
             if (std::strncmp(e->d_name, "thermal_zone", 12) != 0) continue;
+            char type_path[256];
+            std::snprintf(type_path, sizeof(type_path), "/sys/class/thermal/%s/type", e->d_name);
+            bool trip = false;
+            if (FILE* tf = std::fopen(type_path, "r")) {
+                char tbuf[64] = {};
+                if (std::fgets(tbuf, sizeof(tbuf), tf) && std::strstr(tbuf, "trip")) trip = true;
+                std::fclose(tf);
+            }
+            if (trip) continue;
             char path[256];
             std::snprintf(path, sizeof(path), "/sys/class/thermal/%s/temp", e->d_name);
-            if (FILE* f = std::fopen(path, "r")) {
-                int v = 0;
-                if (std::fscanf(f, "%d", &v) == 1 && v > hottest) hottest = v;
-                std::fclose(f);
-            }
+            paths.emplace_back(path);
         }
         closedir(d);
+        return paths;
+    }();
+    int hottest = 0;
+    for (const std::string& path : sensor_paths) {
+        if (FILE* f = std::fopen(path.c_str(), "r")) {
+            int v = 0;
+            if (std::fscanf(f, "%d", &v) == 1 && v > hottest) hottest = v;
+            std::fclose(f);
+        }
     }
     const bool throttled = hottest >= 92000;  // millidegrees: 92 C, just under the 95 C trip seen in sessions
-    s_throttled.store(throttled, std::memory_order_relaxed);
+    const bool was = s_throttled.exchange(throttled, std::memory_order_relaxed);
+    if (throttled && !was) {
+        CYP_LOGI(kTag, "background compiles thermally gated (hottest zone %d mC >= 92000; low jobs wait)", hottest);
+    } else if (!throttled && was) {
+        CYP_LOGI(kTag, "background compiles resumed (hottest zone %d mC)", hottest);
+    }
     return throttled;
 }
 
