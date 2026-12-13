@@ -41,6 +41,13 @@ struct Config {
     // oscillate around the floor.
     float slow_above_ms = 34.0f;   // ~29 fps: below this the floor is broken
     float fast_below_ms = 27.0f;   // ~37 fps: enough margin to give quality back
+    // Upgrade-by-frame-time (040 addendum 2): the headroom-gated upgrade proved unreachable on device - after a
+    // heat soak the ADPF headroom stays >= 0.75 through minutes of title/pause rendering, so quality was never
+    // given back. The upgrade now keys on sustained fast frames alone (this many consecutive 1 s samples below
+    // fast_below_ms, no stutter): if the floor holds comfortably for a minute the step up is safe by
+    // construction, and a hot device simply downgrades again after the cooldown. Oscillation is bounded by
+    // the 60 s streak + cooldown; the old headroom path (upgrade_below) is kept only as a logging reference.
+    int upgrade_fast_samples = 60;
     // Stutter: the average hides the frames the player actually notices. A window in which more than this fraction of
     // frames took longer than stutter_ms counts as slow even when the average is comfortable.
     float stutter_ms = 50.0f;      // ~20 fps: a hitch, not a dip

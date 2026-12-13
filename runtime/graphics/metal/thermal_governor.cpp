@@ -39,6 +39,7 @@ struct State {
     std::atomic<uint32_t> frame_over_budget{0};
     std::atomic<int> hot_streak{0};
     std::atomic<int> cool_streak{0};
+    std::atomic<int> fast_streak{0};  // consecutive samples with frame_ms < fast_below and no stutter
     std::atomic<bool> manual_override{false};
     std::atomic<bool> baseline_taken{false};
     std::atomic<int64_t> last_switch_ns{0};
@@ -126,6 +127,14 @@ void sample_once(int64_t now) {
     const bool hot = !std::isnan(headroom) && headroom > cfg.downgrade_above;
     const bool stutter = frames > 0 && stutter_ratio > cfg.stutter_ratio;
     const bool slow = (!std::isnan(frame_ms) && frame_ms > cfg.slow_above_ms) || stutter;
+    // Frame-time-only upgrade signal (040): sustained comfortably-fast frames, regardless of headroom.
+    const bool fast_ok = !std::isnan(frame_ms) && frame_ms < cfg.fast_below_ms && !stutter;
+    if (fast_ok) {
+        s.fast_streak.fetch_add(1, std::memory_order_relaxed);
+    } else {
+        s.fast_streak.store(0, std::memory_order_relaxed);
+    }
+    bool downgraded = false;
     if (hot || slow) {
         const int streak = s.hot_streak.fetch_add(1, std::memory_order_relaxed) + 1;
         s.cool_streak.store(0, std::memory_order_relaxed);
@@ -135,6 +144,7 @@ void sample_once(int64_t now) {
             const int64_t since = now - s.last_switch_ns.load(std::memory_order_relaxed);
             if (since >= int64_t(cfg.cooldown_sec) * 1'000'000'000) {
                 s.desired.store(target, std::memory_order_relaxed);
+                downgraded = true;
                 CYP_LOGI(kTag,
                          "decision: %s (headroom %.2f, frame %.1f ms, %u/%u over %.0f ms, %d samples) -> %s "
                          "pending (one step down)",
@@ -142,27 +152,29 @@ void sample_once(int64_t now) {
                          over_budget, frames, cfg.stutter_ms, streak, impl_name(target));
             }
         }
-    } else if ((std::isnan(headroom) || headroom < cfg.upgrade_below) &&
-               (std::isnan(frame_ms) || frame_ms < cfg.fast_below_ms)) {
-        const int streak = s.cool_streak.fetch_add(1, std::memory_order_relaxed) + 1;
-        s.hot_streak.store(0, std::memory_order_relaxed);
-        // The upgrade target is one ladder step toward the player's baseline (016): with FSR4 as the baseline the
-        // cool-down walks SGSR2 -> TAAU -> FSR4 - otherwise the first thermal cycle silently and permanently
-        // displaced the choice.
+    }
+    // Frame-time-only upgrade (040): evaluated independently of the hot branch - a hot device whose frames are
+    // comfortably fast for a full minute at light load (title/pause) earns one step back even while the headroom
+    // is still pegged; a genuinely loaded scene re-triggers the downgrade after the cooldown. Never on a sample
+    // that just downgraded, and never while slow (fast_streak would be 0 then anyway).
+    if (!slow && !downgraded && s.fast_streak.load(std::memory_order_relaxed) >= cfg.upgrade_fast_samples) {
         const uint32_t target =
             step_up(s.desired.load(std::memory_order_relaxed), s.baseline_impl.load(std::memory_order_relaxed));
-        if (streak >= cfg.upgrade_samples && s.desired.load(std::memory_order_relaxed) != target) {
+        if (s.desired.load(std::memory_order_relaxed) != target) {
             const int64_t since = now - s.last_switch_ns.load(std::memory_order_relaxed);
             if (since >= int64_t(cfg.cooldown_sec) * 1'000'000'000) {
                 s.desired.store(target, std::memory_order_relaxed);
+                s.hot_streak.store(0, std::memory_order_relaxed);
                 CYP_LOGI(kTag,
-                         "decision: cool and fast (headroom %.2f < %.2f, frame %.1f ms < %.1f, %d samples) -> %s "
-                         "pending",
-                         headroom, cfg.upgrade_below, frame_ms, cfg.fast_below_ms, streak, impl_name(target));
+                         "decision: sustained fast frames (frame %.1f ms < %.1f for %d samples, headroom %.2f) -> %s "
+                         "pending (one step up)",
+                         frame_ms, cfg.fast_below_ms, s.fast_streak.load(std::memory_order_relaxed), headroom,
+                         impl_name(target));
             }
         }
-    } else {
-        // In the band between the thresholds nothing happens; that is the hysteresis.
+    }
+    if (!hot && !slow && s.fast_streak.load(std::memory_order_relaxed) < cfg.upgrade_fast_samples) {
+        // Neither downgrade nor upgrade conditions: the hysteresis band.
         s.hot_streak.store(0, std::memory_order_relaxed);
         s.cool_streak.store(0, std::memory_order_relaxed);
     }
@@ -203,8 +215,8 @@ void configure(const Config& cfg) {
     s.stop.store(false);
     sampler() = std::thread(run);
     sampler().detach();
-    CYP_LOGI(kTag, "thermal governor: on (downgrade > %.2f for %ds, upgrade < %.2f for %ds, cooldown %ds)",
-             cfg.downgrade_above, cfg.downgrade_samples, cfg.upgrade_below, cfg.upgrade_samples, cfg.cooldown_sec);
+    CYP_LOGI(kTag, "thermal governor: on (downgrade > %.2f for %ds, upgrade after %ds of frames < %.1f ms, cooldown %ds)",
+             cfg.downgrade_above, cfg.downgrade_samples, cfg.upgrade_fast_samples, cfg.fast_below_ms, cfg.cooldown_sec);
 }
 
 void shutdown() {
@@ -265,7 +277,7 @@ void poll_apply(uint64_t frame) {
     s.switches.fetch_add(1, std::memory_order_relaxed);
     const float headroom = s.last_headroom.load(std::memory_order_relaxed);
     const int streak =
-        impl_rank(desired) > impl_rank(applied) ? s.hot_streak.load() : s.cool_streak.load();
+        impl_rank(desired) > impl_rank(applied) ? s.hot_streak.load() : s.fast_streak.load();
     CYP_LOGI(kTag, "switch: %s -> %s | headroom=%.2f | streak=%ds | frame=%llu", impl_name(applied),
              impl_name(desired), headroom, streak, static_cast<unsigned long long>(frame));
 }
@@ -277,10 +289,10 @@ std::string status_text() {
     const float headroom = s.last_headroom.load(std::memory_order_relaxed);
     const float frame_ms = s.last_frame_ms.load(std::memory_order_relaxed);
     std::snprintf(buffer, sizeof(buffer),
-                  "%s, headroom %.2f, frame %.1f ms, hot %d/%d cool %d/%d, switches %u%s",
+                  "%s, headroom %.2f, frame %.1f ms, hot %d/%d fast %d/%d, switches %u%s",
                   impl_name(static_cast<uint32_t>(s.applied.load(std::memory_order_relaxed))), headroom, frame_ms,
                   s.hot_streak.load(std::memory_order_relaxed), s.cfg.downgrade_samples,
-                  s.cool_streak.load(std::memory_order_relaxed), s.cfg.upgrade_samples,
+                  s.fast_streak.load(std::memory_order_relaxed), s.cfg.upgrade_fast_samples,
                   s.switches.load(std::memory_order_relaxed),
                   s.manual_override.load(std::memory_order_relaxed) ? ", manual override" : "");
     return buffer;
