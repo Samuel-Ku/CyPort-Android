@@ -191,6 +191,21 @@ def main():
         print(f"pacing (n={len(pacing)}, heavy={len(heavy)}): fps med {med('fps'):.2f} | frame ms p50 {med('f_p50'):.0f} "
               f"p95 {med('f_p95'):.0f} p99 {med('f_p99'):.0f} | done-cadence p95 {med('d_p95'):.0f} p99 {med('d_p99'):.0f} | "
               f"GPU busy med {med('gpu_busy'):.0f}% | compile total {sum(p['compile_ms'] for p in pacing):.0f} ms ({sum(p['compile_new'] for p in pacing)} new)")
+        # 055 contract bars (percentile proxies where the pacing line carries no max):
+        # heavy fps floor 30, median frame-p95 <= 33.3 ms, compile total < 2 s/scene,
+        # median cadence-p99 <= 100 ms (pause proxy; true >100 ms pauses need bucket counts).
+        fails = []
+        min_fps = min(p["fps"] for p in heavy)
+        if min_fps < 30.0:
+            fails.append(f"heavy min fps {min_fps:.1f} < 30")
+        if med("f_p95") > 33.3:
+            fails.append(f"median frame p95 {med('f_p95'):.1f} > 33.3 ms")
+        compile_total = sum(p["compile_ms"] for p in pacing)
+        if compile_total >= 2000.0:
+            fails.append(f"compile total {compile_total:.0f} ms >= 2000")
+        if med("d_p99") > 100.0:
+            fails.append(f"median cadence p99 {med('d_p99'):.0f} > 100 ms (pause proxy)")
+        print(f"055 contract: {'PASS' if not fails else 'FAIL: ' + '; '.join(fails)}")
     devs = DEVSTATE_RE.findall(text)
     if devs:
         statuses = sorted({d[0] for d in devs})
