@@ -651,8 +651,21 @@ void worker_run() {
             // scene entry, where measured frames run 100-300 ms and the stamp legitimately lands late. Waiting
             // longer is always safe - the stamp IS the completion proof; the danger was the rush, not the wait.
             const int64_t period = g.frame_period_ns.load(std::memory_order_relaxed);
-            const auto deadline =
-                t_dequeue + std::chrono::milliseconds(250) + std::chrono::nanoseconds(3 * period);
+            // Diagnostic override (039): marker file cyport_fsr4_stamp_scale holds a float multiplier for the
+            // deadline, re-read per job so a test can shrink it mid-session to force quarantines, then restore
+            // 1.0 (or delete the file) and watch trial-job recovery. Absent file = the production deadline.
+            float deadline_scale = 1.0f;
+            if (FILE* df = std::fopen("/storage/emulated/0/Download/games/cyport_fsr4_stamp_scale", "r")) {
+                float v = 1.0f;
+                if (std::fscanf(df, "%f", &v) == 1 && v > 0.0f) {
+                    deadline_scale = std::min(4.0f, std::max(0.01f, v));
+                }
+                std::fclose(df);
+            }
+            const auto base_span =
+                std::chrono::milliseconds(250) + std::chrono::nanoseconds(3 * period);
+            const auto deadline = t_dequeue + std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                                  base_span * static_cast<double>(deadline_scale));
             while (std::chrono::steady_clock::now() < deadline) {
                 if (flags[job.slot] == job.counter) {
                     stamped = true;
