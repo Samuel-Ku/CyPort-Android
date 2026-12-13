@@ -37,6 +37,7 @@
 #include <unistd.h>
 
 #include <chrono>
+#include <mutex>
 #include <thread>
 #include <cstdio>
 #include <cstring>
@@ -768,115 +769,147 @@ int serve_tcp(int port) {
         std::printf("tcp bind failed: errno=%d (%s)\n", errno, std::strerror(errno));
         return 3;
     }
-    if (::listen(server, 1) != 0) return 4;
+    // Backlog 16 (was 1): with a single slot, a burst of half-open SYNs from a retrying client wedges the
+    // accept queue permanently - new connects park in EINPROGRESS while the daemon sits in accept()
+    // draining zombies one by one (observed live three times, 062). The accept loop below also never
+    // blocks on a client: each connection gets a detached handler thread.
+    if (::listen(server, 16) != 0) return 4;
     std::printf("serving on 127.0.0.1:%d (FSR4 %ux%u int8 -> %ux%u int8)\n", port, kInW, kInH, kOutW, kOutH);
-    // Per-minute HTP tail histogram (018-9): session-end avg/worst cannot attribute a spike to scene entry vs
-    // sustained stress, and averages hide the p99 the player feels. Pure counters on the existing dt; the print
-    // costs one line per minute.
-    double win_start_us = now_us();
-    uint64_t win_frames = 0, win_over50 = 0, win_over100 = 0;
-    uint64_t win_hist[4] = {};  // <20ms, 20-50ms, 50-100ms, >100ms
-    double win_total_us = 0, win_worst_us = 0;
-    std::vector<uint8_t> in(static_cast<size_t>(kInW) * kInH * kInC);
-    std::vector<uint8_t> out(static_cast<size_t>(kOutW) * kOutH * kOutC);
-    std::vector<uint8_t> packed(out.size() / 2);  // compact-reply scratch (013)
+    std::mutex exec_mtx;  // graphExecute stays serial (one HTP session); accept/handlers never block on it
+    // Watchdog (062): a wedged graphExecute (HTP session stall after a process freeze / thermal event) holds
+    // exec_mtx forever - every handler then queues behind it, connects succeed, no reply ever comes, and the
+    // module cycles slots against a deaf daemon. The session cannot be unwedged from outside, so if no execute
+    // has succeeded for 30 s while clients are being served, exit(3) and let the launch wrapper restart us;
+    // the module reconnects and recovers on its own (proven). Before the first client completes a frame the
+    // watchdog stays disarmed (last_ok anchor starts at process start + grace).
+    std::atomic<double> s_last_execute_ok_us{0};
+    std::atomic<uint64_t> s_frames_done{0};
+    s_last_execute_ok_us.store(now_us());
+    std::thread([&s_last_execute_ok_us, &s_frames_done] {
+        for (;;) {
+            std::this_thread::sleep_for(std::chrono::seconds(5));
+            if (s_frames_done.load(std::memory_order_relaxed) == 0) continue;
+            const double idle_s = (now_us() - s_last_execute_ok_us.load(std::memory_order_relaxed)) / 1e6;
+            if (idle_s > 30.0) {
+                std::printf("tcp watchdog: no successful execute for %.0f s - exiting for wrapper restart\n", idle_s);
+                std::fflush(stdout);
+                _exit(3);
+            }
+        }
+    }).detach();
     for (;;) {
         const int client_fd = ::accept(server, nullptr, nullptr);
         if (client_fd < 0) continue;
-        // 25 MB per round trip: Nagle + delayed ACK stalls measured ~300 ms on the device; disable Nagle and widen.
-        ::setsockopt(client_fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
-        const int buf = 4 * 1024 * 1024;
-        ::setsockopt(client_fd, SOL_SOCKET, SO_SNDBUF, &buf, sizeof(buf));
-        ::setsockopt(client_fd, SOL_SOCKET, SO_RCVBUF, &buf, sizeof(buf));
-        // A mismatched client (the other arm) would otherwise park both sides in recv forever; bound every wait.
-        timeval io_timeout{};
-        io_timeout.tv_sec = 2;
-        ::setsockopt(client_fd, SOL_SOCKET, SO_RCVTIMEO, &io_timeout, sizeof(io_timeout));
-        ::setsockopt(client_fd, SOL_SOCKET, SO_SNDTIMEO, &io_timeout, sizeof(io_timeout));
-        int frames = 0;
-        double total = 0, worst = 0;
-        for (;;) {
-            Request req{};
-            if (!recv_all(client_fd, &req, sizeof(req))) break;
-            if (req.magic != kMagic && req.magic != kMagicCompact) break;
-            const bool compact = req.magic == kMagicCompact;
-            if (req.width != kInW || req.height != kInH) {
-                // The client is running the other arm (its tensor is a different size): fail loudly and drop the
-                // connection instead of reading the wrong number of bytes and deadlocking with the client.
-                std::printf("tcp: size mismatch: client sent %ux%u, this daemon expects %ux%u (start it with the "
-                            "matching --arm); closing connection\n",
-                            req.width, req.height, kInW, kInH);
+        std::thread([&npu, &exec_mtx, &s_last_execute_ok_us, &s_frames_done, client_fd, one] {
+            // 25 MB per round trip: Nagle + delayed ACK stalls measured ~300 ms on the device; disable Nagle and widen.
+            ::setsockopt(client_fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+            const int buf = 4 * 1024 * 1024;
+            ::setsockopt(client_fd, SOL_SOCKET, SO_SNDBUF, &buf, sizeof(buf));
+            ::setsockopt(client_fd, SOL_SOCKET, SO_RCVBUF, &buf, sizeof(buf));
+            // A mismatched client (the other arm) would otherwise park both sides in recv forever; bound every wait.
+            timeval io_timeout{};
+            io_timeout.tv_sec = 2;
+            ::setsockopt(client_fd, SOL_SOCKET, SO_RCVTIMEO, &io_timeout, sizeof(io_timeout));
+            ::setsockopt(client_fd, SOL_SOCKET, SO_SNDTIMEO, &io_timeout, sizeof(io_timeout));
+            std::vector<uint8_t> in(static_cast<size_t>(kInW) * kInH * kInC);
+            std::vector<uint8_t> out(static_cast<size_t>(kOutW) * kOutH * kOutC);
+            std::vector<uint8_t> packed(out.size() / 2);  // compact-reply scratch (013)
+            // Per-minute HTP tail histogram (018-9) for this connection.
+            double win_start_us = now_us();
+            uint64_t win_frames = 0, win_over50 = 0, win_over100 = 0;
+            uint64_t win_hist[4] = {};
+            double win_total_us = 0, win_worst_us = 0;
+            int frames = 0;
+            double total = 0, worst = 0;
+            for (;;) {
+                Request req{};
+                if (!recv_all(client_fd, &req, sizeof(req))) break;
+                if (req.magic != kMagic && req.magic != kMagicCompact) break;
+                const bool compact = req.magic == kMagicCompact;
+                if (req.width != kInW || req.height != kInH) {
+                    std::printf("tcp: size mismatch: client sent %ux%u, this daemon expects %ux%u (start it with the "
+                                "matching --arm); closing connection\n",
+                                req.width, req.height, kInW, kInH);
+                    Reply reply{};
+                    reply.magic = req.magic;
+                    reply.frame_id = req.frame_id;
+                    reply.status = 12;  // size mismatch: wrong --arm on one side
+                    send_all(client_fd, &reply, sizeof(reply));
+                    break;
+                }
+                if (!recv_all(client_fd, in.data(), in.size())) break;
+                Qnn_Tensor_t tin = npu.input_tensor;
+                tin.v1.memType = QNN_TENSORMEMTYPE_RAW;
+                tin.v1.clientBuf.data = in.data();
+                tin.v1.clientBuf.dataSize = static_cast<uint32_t>(in.size());
+                Qnn_Tensor_t tout = npu.main_out;
+                tout.v1.memType = QNN_TENSORMEMTYPE_RAW;
+                tout.v1.clientBuf.data = out.data();
+                tout.v1.clientBuf.dataSize = static_cast<uint32_t>(out.size());
+                Qnn_Tensor_t tdm = npu.dummy_out;
+                tdm.v1.memType = QNN_TENSORMEMTYPE_RAW;
+                tdm.v1.clientBuf.data = npu.dummy_buffer.data();
+                tdm.v1.clientBuf.dataSize = static_cast<uint32_t>(npu.dummy_buffer.size());
+                Qnn_Tensor_t outs[2] = {tout, tdm};
                 Reply reply{};
                 reply.magic = req.magic;
                 reply.frame_id = req.frame_id;
-                reply.status = 12;  // size mismatch: wrong --arm on one side
-                send_all(client_fd, &reply, sizeof(reply));
-                break;
+                double dt = 0;
+                uint64_t rc = 0;
+                {
+                    std::lock_guard<std::mutex> lock(exec_mtx);
+                    const double t0 = now_us();
+                    rc = npu.api.graphExecute(npu.graph, &tin, 1, outs, 2, nullptr, nullptr);
+                    dt = now_us() - t0;
+                    if (rc == 0) {
+                        s_last_execute_ok_us.store(now_us(), std::memory_order_relaxed);
+                        s_frames_done.fetch_add(1, std::memory_order_relaxed);
+                    }
+                }
+                reply.status = rc == 0 ? 0 : 11;
+                reply.latency_us = static_cast<uint64_t>(dt);
+                if (!send_all(client_fd, &reply, sizeof(reply))) break;
+                if (reply.status != 0) break;
+                if (compact) {
+                    const auto* words = reinterpret_cast<const uint32_t*>(out.data());
+                    auto* packed_words = reinterpret_cast<uint32_t*>(packed.data());
+                    const size_t npix = out.size() / 8;
+                    for (size_t i = 0; i < npix; ++i) packed_words[i] = words[2 * i];
+                    if (!send_all(client_fd, packed.data(), packed.size())) break;
+                } else {
+                    if (!send_all(client_fd, out.data(), out.size())) break;
+                }
+                ++frames;
+                total += dt;
+                if (dt > worst) worst = dt;
+                ++win_frames;
+                win_total_us += dt;
+                if (dt > win_worst_us) win_worst_us = dt;
+                ++win_hist[dt >= 100000.0 ? 3 : dt >= 50000.0 ? 2 : dt >= 20000.0 ? 1 : 0];
+                if (dt >= 50000.0) ++win_over50;
+                if (dt >= 100000.0) ++win_over100;
+                if (now_us() - win_start_us >= 60'000'000.0) {
+                    std::printf("tcp htp minute: %llu frames, avg %.0f us, worst %.0f us, >50ms %llu, >100ms %llu, "
+                                "buckets <20ms:%llu 20-50:%llu 50-100:%llu >100:%llu\n",
+                                static_cast<unsigned long long>(win_frames),
+                                win_total_us / static_cast<double>(win_frames), win_worst_us,
+                                static_cast<unsigned long long>(win_over50),
+                                static_cast<unsigned long long>(win_over100),
+                                static_cast<unsigned long long>(win_hist[0]),
+                                static_cast<unsigned long long>(win_hist[1]),
+                                static_cast<unsigned long long>(win_hist[2]),
+                                static_cast<unsigned long long>(win_hist[3]));
+                    std::fflush(stdout);
+                    win_start_us = now_us();
+                    win_frames = win_over50 = win_over100 = 0;
+                    win_hist[0] = win_hist[1] = win_hist[2] = win_hist[3] = 0;
+                    win_total_us = win_worst_us = 0;
+                }
             }
-            if (!recv_all(client_fd, in.data(), in.size())) break;
-            Qnn_Tensor_t tin = npu.input_tensor;
-            tin.v1.memType = QNN_TENSORMEMTYPE_RAW;
-            tin.v1.clientBuf.data = in.data();
-            tin.v1.clientBuf.dataSize = static_cast<uint32_t>(in.size());
-            Qnn_Tensor_t tout = npu.main_out;
-            tout.v1.memType = QNN_TENSORMEMTYPE_RAW;
-            tout.v1.clientBuf.data = out.data();
-            tout.v1.clientBuf.dataSize = static_cast<uint32_t>(out.size());
-            Qnn_Tensor_t tdm = npu.dummy_out;
-            tdm.v1.memType = QNN_TENSORMEMTYPE_RAW;
-            tdm.v1.clientBuf.data = npu.dummy_buffer.data();
-            tdm.v1.clientBuf.dataSize = static_cast<uint32_t>(npu.dummy_buffer.size());
-            Qnn_Tensor_t outs[2] = {tout, tdm};
-            Reply reply{};
-            reply.magic = req.magic;
-            reply.frame_id = req.frame_id;
-            const double t0 = now_us();
-            const uint64_t rc = npu.api.graphExecute(npu.graph, &tin, 1, outs, 2, nullptr, nullptr);
-            const double dt = now_us() - t0;
-            reply.status = rc == 0 ? 0 : 11;
-            reply.latency_us = static_cast<uint64_t>(dt);
-            if (!send_all(client_fd, &reply, sizeof(reply))) break;
-            if (reply.status != 0) break;
-            if (compact) {
-                // Pack channels 0-3 (the first word of each pixel pair) into the front half of a scratch
-                // buffer and send that (013): the graph still writes the full tensor, only the wire shrinks.
-                const auto* words = reinterpret_cast<const uint32_t*>(out.data());
-                auto* packed_words = reinterpret_cast<uint32_t*>(packed.data());
-                const size_t npix = out.size() / 8;
-                for (size_t i = 0; i < npix; ++i) packed_words[i] = words[2 * i];
-                if (!send_all(client_fd, packed.data(), packed.size())) break;
-            } else {
-                if (!send_all(client_fd, out.data(), out.size())) break;
-            }
-            ++frames;
-            total += dt;
-            if (dt > worst) worst = dt;
-            ++win_frames;
-            win_total_us += dt;
-            if (dt > win_worst_us) win_worst_us = dt;
-            ++win_hist[dt >= 100000.0 ? 3 : dt >= 50000.0 ? 2 : dt >= 20000.0 ? 1 : 0];
-            if (dt >= 50000.0) ++win_over50;
-            if (dt >= 100000.0) ++win_over100;
-            if (now_us() - win_start_us >= 60'000'000.0) {
-                std::printf("tcp htp minute: %llu frames, avg %.0f us, worst %.0f us, >50ms %llu, >100ms %llu, "
-                            "buckets <20ms:%llu 20-50:%llu 50-100:%llu >100:%llu\n",
-                            static_cast<unsigned long long>(win_frames),
-                            win_total_us / static_cast<double>(win_frames), win_worst_us,
-                            static_cast<unsigned long long>(win_over50),
-                            static_cast<unsigned long long>(win_over100),
-                            static_cast<unsigned long long>(win_hist[0]),
-                            static_cast<unsigned long long>(win_hist[1]),
-                            static_cast<unsigned long long>(win_hist[2]),
-                            static_cast<unsigned long long>(win_hist[3]));
-                win_start_us = now_us();
-                win_frames = win_over50 = win_over100 = 0;
-                win_hist[0] = win_hist[1] = win_hist[2] = win_hist[3] = 0;
-                win_total_us = win_worst_us = 0;
-            }
-        }
-        if (frames > 0) std::printf("tcp client done: %d frames, npu avg %.0f us, worst %.0f us\n", frames,
-                                    total / frames, worst);
-        ::close(client_fd);
+            if (frames > 0) std::printf("tcp client done: %d frames, npu avg %.0f us, worst %.0f us\n", frames,
+                                        total / frames, worst);
+            ::close(client_fd);
+        }).detach();
     }
 }
 
