@@ -251,3 +251,28 @@ Full records in `work/astra-ember/024-result.md` to `039-result.md`. Headlines:
   "pools cont" second line because logd caps payloads at ~1024 B regardless (`b436806`).
 - **Daemon ops lesson**: restart the daemon between sessions (sleep >= 3 s after pkill; immediate
   restart fails dlopen/fights HTP teardown, and a wedged accept backlog spins connects at EINPROGRESS).
+
+## Rounds 40-41: governor upgrade made reachable; temporal table closed
+
+Full records in `work/astra-ember/036-result.md` (addenda), `038-result.md`, `040-result.md`,
+`041-result.md`. Headlines:
+
+- **Governor upgrade leg was dead code in every rendering state** (`040`): after a heat soak the ADPF
+  headroom stays >= 0.75 through minutes of title/pause rendering, so the headroom-gated upgrade
+  never fired on device (tested three ways). Fixed by keying the upgrade on frame time alone:
+  60 consecutive fast, non-stuttering samples earn one ladder step, evaluated independently of the
+  hot branch (never on a sample that just downgraded). A 180 s downgrade-quiet period bounds the
+  resulting limit cycle at light load while soaked (observed ~200 s period on device, vs ~40 s
+  unbounded). Host test 16/16 with the new semantics; downgrade ladder device-verified three times.
+- **Temporal stability, sparse health-gated protocol (`041`, supersedes `038` dense numbers)**:
+  idle MAD - reset 9.55, gather 9.08, rpj 7.16; slow-pan residual - gather 6.79 < rpj 9.22 (median)
+  < reset 14.87. The 015 gather catastrophe does not reproduce at slow pans with a healthy worker;
+  rpj shows no resolved advantage over plain gather (within inter-run noise) at ~5-8% new/s cost,
+  so it stays opt-in. Dense-capture measurements are confounded (screencap stalls quarantine the
+  ring on a hot device - itself a finding).
+- **Thermal gate for background compiles (`036` addenda)**: trip-point zones (`cpu-hw-trip-*`)
+  report a constant 95000 even cold - the gate now skips them (first version would have throttled
+  forever). Positive engagement still unobserved: it needs low-priority jobs flowing while real
+  zones are >= 92 C, which a warm pipeline cache + steady play never produces (bench loop peaks at
+  79 C; UI preset-cycling cools below the gate before a toggle lands). Armed and logged for the
+  natural occurrence.
