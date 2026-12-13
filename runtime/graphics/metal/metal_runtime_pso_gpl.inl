@@ -152,6 +152,10 @@ void bg_worker(uint32_t index) {
 
 // Queues `run`; false = the queue is stopped (the caller does without).
 bool bg_submit(const void* owner, bool high, std::function<void()> run) {
+    // Evaluate the thermal gate at submit time too (log edge only; the wait itself stays at dequeue):
+    // with a warm cache almost no low jobs flow during steady play, so dequeue-side checks alone
+    // can stay silent for an entire hot session (036 addendum 2).
+    if (!high) (void)bg_thermally_throttled();
     size_t depth = 0;
     {
         std::lock_guard lock(g_bg_mtx);
