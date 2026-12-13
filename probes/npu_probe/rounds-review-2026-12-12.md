@@ -210,3 +210,44 @@ Full records in `work/astra-ember/015-result.md` to `023-result.md`. Headlines:
   1080p; bench avg nominally higher again (37.41 -> 38.68) but inside the ±20% thermal/order swing
   established in 016. Eco remains unproven on both arms; fixed stays default. Device restored to
   1080p render + fixed-profile 1080p daemon after the pair.
+
+## Rounds 26-39: zero-copy shapes closed, session forensics, recovery verified
+
+Full records in `work/astra-ember/024-result.md` to `039-result.md`. Headlines:
+
+- **Zero-copy gate chain closed with evidence**: shell-domain IPC mechanics PASS (`025`: socketpair +
+  SCM_RIGHTS + AHB slots + eventfd, kick->done 198 us avg); app->shell abstract unix denied errno 13
+  (`026`); shell->app abstract connect never succeeds in a full 60 s window (`028`); app-domain QNN
+  fails at deviceCreate rc=0x36b1 despite dlopen/providers/backend succeeding (`032`); qnnMemRegister
+  rejects memfd and regular files rc=0x1f43, accepts only true dma-buf (`033`).
+- **File-mediated doorbell measured at parity (`035`)**: daemon `--file-serve` + module file transport
+  works end-to-end (cross-domain mmap coherency proven in `034`) but RTT 33-35 ms matches TCP -
+  FUSE staging costs eat the socket savings. TCP bridge remains production; all three zero-copy
+  shapes are now closed (`030` plan records the decision tree).
+- **Player session forensics (`029` + addenda)**: a live evening session captured passively showed
+  three stall classes - backgrounding transitions (SmartPower-stamped), thermal feed starvation in
+  5000-7000-draw scenes (zones pinned at the 95 C trip), and shader-compile bursts (29 s compile +
+  27 s AIR->SPIR-V over ~44 min; worst single window 9876 ms). Heavy-window fps decayed 42.3 -> 40.1
+  -> ~27-30 across the evening; 19/51 heavy windows below 30 fps in the first snapshot.
+- **Latent mvstats bind bug**: since round 22 the mvstats diagnostics block stole the pipeline bind
+  before the feature dispatch under gather, so slot.in was never written (black frames). Fixed with
+  an explicit rebind; gather-only renders speckled-but-visible again. Found during rpj bring-up (`037`).
+- **rpj reprojection wired (`037`)**: MV ring + per-slot history snapshot + backward-warp reproject
+  feeding the feature gather with identity MV, marker-gated. Live on device: renders correctly,
+  grain comparable to plain gather in stills, ~5-8% new/s cost. Temporal-diff measurement was
+  confounded by screencap-induced quarantine in one run (`038`) and showed no clear rpj advantage
+  in the clean retry; rpj stays opt-in pending a proper temporal-diff protocol.
+- **Slot quarantine recovery verified (`039`, closes `029`)**: a marker-gated stamp-deadline scale
+  (`cyport_fsr4_stamp_scale`, re-read per job) reproduces the 029 ring death on demand (all slots
+  Dead, new/s 0, age 36-46 s); restoring the scale recovers slots in-process via trial jobs
+  ("slot N recovered from quarantine", new/s back to 23-26) with no game restart.
+- **Thermal gate for background compiles (`036`)**: low-priority PSO compiles wait while the hottest
+  thermal zone is >= 92 C (1 s cached check); high jobs always run. Cool-device sanity verified;
+  hot-trigger verification owed in a long session.
+- **Governor ladder (`a881276`)**: thermal governor now walks FSR4 -> TAAU -> SGSR2 one step per
+  decision (same samples/cooldown discipline) instead of jumping straight to the cheapest path;
+  host test 16/16 PASS. Device verification under heat with `CYPORT_THERMAL_GOV=1` still owed.
+- **Logger/M1**: line buffer raised 2048->4096 (`844d25b`), then the M1 line split into a
+  "pools cont" second line because logd caps payloads at ~1024 B regardless (`b436806`).
+- **Daemon ops lesson**: restart the daemon between sessions (sleep >= 3 s after pkill; immediate
+  restart fails dlopen/fights HTP teardown, and a wedged accept backlog spins connects at EINPROGRESS).
