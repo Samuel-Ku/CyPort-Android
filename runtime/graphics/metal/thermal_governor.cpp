@@ -43,6 +43,7 @@ struct State {
     std::atomic<bool> manual_override{false};
     std::atomic<bool> baseline_taken{false};
     std::atomic<int64_t> last_switch_ns{0};
+    std::atomic<int64_t> last_downgrade_ns{0};  // upgrade quiet period anchor (040 oscillation bound)
     std::atomic<uint32_t> switches{0};
 };
 
@@ -145,6 +146,7 @@ void sample_once(int64_t now) {
             if (since >= int64_t(cfg.cooldown_sec) * 1'000'000'000) {
                 s.desired.store(target, std::memory_order_relaxed);
                 downgraded = true;
+                s.last_downgrade_ns.store(now, std::memory_order_relaxed);
                 CYP_LOGI(kTag,
                          "decision: %s (headroom %.2f, frame %.1f ms, %u/%u over %.0f ms, %d samples) -> %s "
                          "pending (one step down)",
@@ -157,7 +159,13 @@ void sample_once(int64_t now) {
     // comfortably fast for a full minute at light load (title/pause) earns one step back even while the headroom
     // is still pegged; a genuinely loaded scene re-triggers the downgrade after the cooldown. Never on a sample
     // that just downgraded, and never while slow (fast_streak would be 0 then anyway).
-    if (!slow && !downgraded && s.fast_streak.load(std::memory_order_relaxed) >= cfg.upgrade_fast_samples) {
+    // Downgrade-quiet period: after a downgrade decision, no upgrade for 180 s. Without it a hot device at
+    // light load (pause/title, headroom pegged >=0.85, frames fast) limit-cycles SGSR2<->TAAU every cooldown
+    // (observed on device, 040): the upgrade would fire, the still-hot downgrade would answer 3 s later, ad
+    // infinitum. 180 s of quiet lets the soak actually decay before quality is handed back.
+    const int64_t downgrade_age = now - s.last_downgrade_ns.load(std::memory_order_relaxed);
+    if (!slow && !downgraded && downgrade_age >= 180'000'000'000LL &&
+        s.fast_streak.load(std::memory_order_relaxed) >= cfg.upgrade_fast_samples) {
         const uint32_t target =
             step_up(s.desired.load(std::memory_order_relaxed), s.baseline_impl.load(std::memory_order_relaxed));
         if (s.desired.load(std::memory_order_relaxed) != target) {

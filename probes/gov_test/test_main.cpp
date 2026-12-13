@@ -52,7 +52,7 @@ int main() {
     expect(s.switches.load() == 1, "no second switch inside the cooldown");
 
     // 4. Cool and fast again, past the cooldown and the 60-sample fast-frame streak: quality returns.
-    for (int i = 40; i < 105; ++i) { feed(0.30f, 16.0f); sample_once(T0 + i * 1'000'000'000LL); poll_apply(i); }
+    for (int i = 40; i < 260; ++i) { feed(0.30f, 16.0f); sample_once(T0 + i * 1'000'000'000LL); poll_apply(i); }
     // The decision is what this harness drives with simulated time; poll_apply's cooldown reads the real clock (it is
     // the same clock on a device), so the apply step is covered by the cooldown check above, not here.
     expect(s.desired.load() == 0, "60 s of fast frames: upgrade decision back to quality (frame-time only)");
@@ -115,6 +115,7 @@ int main() {
         // the first step; the second step needs another full cooldown measured from that apply (poll_apply owns
         // last_switch_ns in production; here we place it on the simulated timeline by hand).
         s.last_switch_ns.store(T0 + 227'000'000'000LL);
+        s.last_downgrade_ns.store(T0 + 47'000'000'000LL);  // downgrade-quiet long past
         int leg1_at = -1;
         for (int i = 248; i <= 400 && leg1_at < 0; ++i) {
             feed(0.30f, 16.0f);
@@ -123,7 +124,8 @@ int main() {
         }
         expect(leg1_at > 0, "FSR4 baseline: sustained fast frames first upgrade to TAAU");
         s.last_switch_ns.store(T0 + (leg1_at + 1) * 1'000'000'000LL);  // the apply lands here
-        for (int i = leg1_at + 1; i <= leg1_at + 120; ++i) { feed(0.30f, 16.0f); sample_once(T0 + i * 1'000'000'000LL); }
+        s.last_downgrade_ns.store(T0 + 47'000'000'000LL);
+        for (int i = leg1_at + 1; i <= leg1_at + 300; ++i) { feed(0.30f, 16.0f); sample_once(T0 + i * 1'000'000'000LL); }
         expect(s.desired.load() == kFsr4, "FSR4 baseline: continued cooling restores FSR4, not TAAU");
     }
 
