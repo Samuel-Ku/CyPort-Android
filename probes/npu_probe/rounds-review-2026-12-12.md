@@ -276,3 +276,21 @@ Full records in `work/astra-ember/036-result.md` (addenda), `038-result.md`, `04
   zones are >= 92 C, which a warm pipeline cache + steady play never produces (bench loop peaks at
   79 C; UI preset-cycling cools below the gate before a toggle lands). Armed and logged for the
   natural occurrence.
+
+## Rounds 62-64: daemon wedge hardened; sustained pair complete
+
+Full records in `work/astra-ember/062-result.md` to `064-result.md`. Headlines:
+
+- **Daemon wedge (`062`)**: the 30-min sustained run died at ~12 min - one graphExecute stall queued every
+  handler behind the serial accept/execute path (connects succeed at kernel level, zero round trips
+  complete, silently stale Held imagery at healthy fps). Hardened: thread-per-client handlers, listen
+  backlog 1 -> 16, execute serialized by mutex, and a watchdog that exits after 30 s without a successful
+  execute (wrapper restarts it in 2 s; the module reconnects automatically). Verified by hot-swapping the
+  daemon under a live game and by a freeze elicitation.
+- **Sustained pair (`063`, `064`)**: 34-min wander at 94-96 C zones, both legs flat (no thermal decay,
+  zero heavy windows < 30 fps of 395): FSR4-720 mean ~37.9 heavy fps, TAAU control ~43.3 (+14%),
+  same direction as the 018 ABBA. The watchdog fired once during the FSR4 leg and self-healed
+  transparently - the 062 failure mode is contained. FSR4 cost is a steady tax, not a thermal cliff.
+- **Astra queue disposition (`061`)**: notes 042-060 fully mapped - implemented+verified (039/040/041
+  line), measured-closed (zero-copy chain, eco, burst), or assessed-deferred with reasons (057 axes 2+
+  blocked on hooks, 059 JNI gap, 055 remaining scenes belong to live player sessions).
