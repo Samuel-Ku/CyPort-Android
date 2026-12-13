@@ -2145,27 +2145,6 @@ bool run_frame(VkCommandBuffer cmd, const Frame& frame) {
                                  VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
         }
     }
-    if (use_rpj) {
-        // rpj diagnostic (037 bring-up): throttled host readback of a few rectified words (lag is fine).
-        static uint32_t s_rpj_tick = 0;
-        if (++s_rpj_tick >= 600) {
-            s_rpj_tick = 0;
-            auto nonzero = [](const void* p, size_t words) {
-                const auto* w = static_cast<const volatile uint32_t*>(p);
-                size_t n = 0;
-                for (size_t i = 0; i < words; ++i)
-                    if (w[i] != 0) ++n;
-                return n;
-            };
-            const size_t scan = 8192;
-            CYP_LOGI(kTag,
-                     "rpj-diag: seq %llu <- hist %llu | nonzero/%zu: rect %zu snap %zu hist %zu slot_in %zu",
-                     static_cast<unsigned long long>(slot.source_seq),
-                     static_cast<unsigned long long>(g.hist_source_seq), scan,
-                     nonzero(slot.rect.mapped, scan), nonzero(slot.hist_snap.mapped, scan),
-                     nonzero(g.hist.mapped, scan), nonzero(slot.in.mapped, scan));
-        }
-    }
     if (g.rpj) {
         // Feature binding 3 follows the mode: rectified buffer under rpj, the global history otherwise
         // (it may still point at a rect from an earlier rpj frame).
