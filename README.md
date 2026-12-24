@@ -43,6 +43,11 @@ caveats.
 Other Snapdragon / Adreno phones may work. Other GPUs (Mali, Xclipse, PowerVR) have not been tried. Expect bugs,
 long first starts while shaders compile, and heat.
 
+Native mod bring-up is also researched in the lab on the same GOG 2.5.0 build: RED4ext 1.29.1,
+GOG-patched TweakXL/ArchiveXL/Codeware and a GOG-ported CET 1.38.0 load through a libc++/Mach shim;
+CET boots, its hooks chain and Lua mods run `onInit`. This is lab-only research, not part of the stock
+APK; see [Native mods (research)](#native-mods-research).
+
 ## Adreno 840 / Snapdragon 8 Elite Gen 5
 
 Tested on a **POCO F8 Ultra** (model 25102PCBEG, SM8850, Adreno 840, 12 GB RAM, Android 17 / HyperOS 4). The
@@ -134,15 +139,46 @@ check lands.
 
 ## Native mods (research)
 
-Prebuilt macOS arm64 mods for *Cyberpunk 2077* can be loaded in the lab with the GOG 2.5.0 build. On the
-POCO F8 Ultra, RED4ext 1.29.1 and GOG-patched TweakXL, ArchiveXL and Codeware load through a small
-libc++/Mach shim bundle plus two Darwin compatibility fixes (`dlsym` C++ mangled-symbol fallback and
-`dladdr`). TweakXL imports YAML tweaks, ArchiveXL loads `.xl` extensions, and a GOG-ported CET 1.38.0
-build was validated on the POCO at boot/Lua level: its hooks install and chain into ArchiveXL/Codeware,
-the Lua VM loads mods, and `onTweak` / `onInit` fire on the GOG 2.5.0 executable. Some upstream
-ArchiveXL/Codeware hooks are still unported, and CET overlay rendering plus in-world spawner/item tests
-remain to be checked. This is research, not part of the stock runtime. See
-[modding/README.md](modding/README.md) for the stack, patches, CET port method and test notes.
+Prebuilt macOS arm64 mods for *Cyberpunk 2077* can be loaded in the lab on the GOG 2.5.0 arm64 build
+on the POCO F8 Ultra. Notes, patches, address tables and the build helper live in
+[`modding/`](modding/README.md); no game files, mod archives or third-party binaries are stored here.
+
+**Verified on POCO (GOG 2.5.0 executable `aadfdbdf…22b3f9ce`):**
+
+- **Runtime compatibility:** two small Darwin fixes (`dlsym` C++ mangled-symbol fallback and `dladdr`)
+  plus a lab bundle with Apple libc++/libc++abi/libunwind and Mach/ObjC shims let the prebuilt macOS
+  dylibs load.
+- **RED4ext 1.29.1 + plugins:** RED4ext initializes (2/2 core hooks, 5/5 SDK self-checks), and
+  GOG-patched TweakXL 1.11.4, ArchiveXL 1.27.4 and Codeware 1.21.2 load. TweakXL imports YAML tweaks
+  in memory (213k+ records) without changing on-disk TweakDB files; ArchiveXL loads `.xl` extensions
+  (After Dark Lingerie loaded its 22 archives and ran 15 s to rendered frames).
+- **CET 1.38.0 (GOG port):** built from pinned source with all 90 SDK/Codeware/CET address rows remapped,
+  pool tables regenerated, shared hook chains wired and a CyPort `Info.plist` version fallback. On device
+  it reports bundle 2.5.0, installs 15/15 CET hooks (13 direct, 2 chained at tick 1 into
+  ArchiveXL/Codeware), starts the Lua VM through `ScriptBinderLoad`, runs a test mod's `onInit`, fires
+  `onTweak` / `onInit`, and stays alive 35 s to the title screen. `hookstats.json` recorded 128/128
+  installed hooks.
+- **Mod files staged:** After Dark Lingerie, Panam/Judy/NPCs Hyst body archives and Nola Romantic
+  Lingerie `.archive` / `.xl` / YAML were installed on the device with `cymod verify` 24/24 OK; saves and
+  `UserSettings.json` were unchanged.
+
+**Known limits / not yet done:**
+
+- Some upstream ArchiveXL/Codeware/TweakXL hooks are unported on GOG (9 hooks still fail `Detour -2`:
+  TweakXL 1, Codeware 2, ArchiveXL 6); features depending on them (Equipment-EX, Virtual Atelier,
+  `WidgetSpawningService`, some voice/appearance hooks) do not work yet.
+- CET TweakDB name metadata is unavailable because the macOS executable does not export
+  `OodleLZ_Decompress` (non-fatal). `exEntitySpawner` is driven without a FunctionalTests system object
+  (non-fatal warning); in-world spawner/item behavior is untested.
+- CET was validated at boot/Lua level: overlay rendering was not opened visually over ADB, no save was
+  loaded, and in-world visual placement of adult mods is pending.
+- Everything here is lab-only: the owner APK and original `red4ext/` are restored after tests, saves are
+  compared by hash only and never copied off the device. The stock launcher build does not include the
+  runtime fixes or the libc++ bundle yet.
+
+Details: [modding README](modding/README.md) · [runtime stack](modding/runtime-stack.md) ·
+[CET GOG port](modding/cet-gog-2.5.0-port.md) · [mod install notes](modding/mod-install-notes.md) ·
+[patches](modding/patches) · [address table](modding/data) · [build helper](modding/tools).
 
 ## Features
 
