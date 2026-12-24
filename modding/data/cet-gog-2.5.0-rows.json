@@ -1,0 +1,367 @@
+{
+ "binary_sha256": "aadfdbdf145d6b7bc67f0898b4718d00816d84f0e6f1b7bf1057e04522b3f9ce",
+ "game_version": "2.5.0 GOG arm64",
+ "rows": {
+  "240386859": {
+   "rva": "0xf7b728",
+   "name": "Main"
+  },
+  "1247874916": {
+   "rva": "0x41b2858",
+   "name": "CRTTISystem_Get"
+  },
+  "3062572522": {
+   "rva": "0x1e37c3c",
+   "name": "TweakDB_Init"
+  },
+  "3602585178": {
+   "rva": "0x3418744",
+   "name": "TweakDB_Load"
+  },
+  "3512345737": {
+   "rva": "0x3420770",
+   "name": "TweakDB_TryLoad"
+  },
+  "838931066": {
+   "rva": "0x2f5439c",
+   "name": "TweakDB_CreateRecord"
+  },
+  "914361828": {
+   "rva": "0x3416fe8",
+   "name": "TweakDB_Get"
+  },
+  "3357477547": {
+   "rva": "0x2cc8c",
+   "name": "CString_ctor_str"
+  },
+  "2065762423": {
+   "rva": "0x2931c",
+   "name": "CString_ctor_span"
+  },
+  "3904113489": {
+   "rva": "0x2aa54",
+   "name": "CString_copy. R25: the copy ASSIGN (Windows twin 0x2503FC), was the copy constructor 0x2B110"
+  },
+  "1409615660": {
+   "rva": "0x2912c",
+   "name": "CString_dtor"
+  },
+  "2057311186": {
+   "rva": "0x28654",
+   "name": "DynArray_Realloc"
+  },
+  "1759447004": {
+   "rva": "0xf81af4",
+   "name": "CNamePool_Get"
+  },
+  "10488987": {
+   "rva": "0xf81b84",
+   "name": "CNamePool_AddCstr"
+  },
+  "3649309656": {
+   "rva": "0xf81b2c",
+   "name": "CNamePool_AddPair"
+  },
+  "859509764": {
+   "rva": "0x4128d70",
+   "name": ""
+  },
+  "1704595399": {
+   "rva": "0x934f518",
+   "name": ""
+  },
+  "1518341917": {
+   "rva": "0x41c1984",
+   "name": "CClass_CreateInstance (rtti::ClassType::CreateObject)"
+  },
+  "404169501": {
+   "rva": "0x4199490",
+   "name": "CBaseFunction_InternalExecute"
+  },
+  "882511585": {
+   "rva": "0x7bfb050",
+   "name": "CStack_vtbl (data: vptr value, slot 0)"
+  },
+  "3689484881": {
+   "rva": "0x41af868",
+   "name": "ISerializable_sub_C0: the 2.5 hash of the same function (upstream 0f5eba42a renamed it)"
+  },
+  "3791200470": {
+   "rva": "0x4198494",
+   "name": "CBaseFunction_ExecuteScripted (Gate 5 path)"
+  },
+  "3121353053": {
+   "rva": "0x4128c34",
+   "name": "Handle_ctor (Gate 5 path)"
+  },
+  "961751128": {
+   "rva": "0x9aaef30",
+   "name": "OpcodeHandlers (data: handler table; Gate 5 path)"
+  },
+  "2920426135": {
+   "rva": "0x419ae48",
+   "name": "CClassStaticFunction_ctor"
+  },
+  "1613572595": {
+   "rva": "0x419ad78",
+   "name": "CClassFunction_ctor (Mac pointer-to-member ABI)"
+  },
+  "4201325776": {
+   "rva": "0x419af7c",
+   "name": "CGlobalFunction_ctor"
+  },
+  "2502822355": {
+   "rva": "0x42a4e58",
+   "name": "CStackFrame_dtor (new in 2.5): frees the call map at +0x68 through the allocator at +0x90"
+  },
+  "1610876887": {
+   "rva": "0x7cddb78",
+   "name": "Memory_PoolScript_vtbl (new in 2.5): data, the vptr the frame constructor stores at +0x90 (helper 0x4E33920)"
+  },
+  "2549221846": {
+   "rva": "0x9d0e288",
+   "name": ""
+  },
+  "1482886888": {
+   "rva": "0x41c1eac",
+   "name": "TTypedClass_IsEqual. bool(CClass*, lhs, rhs, uint32). Behind 8241 one-instruction vtable thunks (0x93FCAC): hook the body. Windows 0x33A208."
+  },
+  "3778157291": {
+   "rva": "0x419a640",
+   "name": "CBaseFunction_ExecuteNative. bool(CBaseFunction*, CStack*): builds its own frame. Windows 0x20668A0."
+  },
+  "2399343890": {
+   "rva": "0x41c2ef8",
+   "name": "CClass_GetProperty. CProperty*(CClass*, CName). Windows rtti::ClassType::FindProperty 0x148388. NCC value 0x219929C is mid-function, wrong."
+  },
+  "1652956141": {
+   "rva": "0x41c1810",
+   "name": "CClass_GetProperties. void(CClass*, DynArray<CProperty*>&): returns nothing. Windows 0x2519E4."
+  },
+  "55710513": {
+   "rva": "0x42db400",
+   "name": "IScriptable_DestructValueHolder. void(IScriptable*). Replaces the TweakXL stand-in. Windows 0x14934C."
+  },
+  "2257327441": {
+   "rva": "0x41c1abc",
+   "name": "CClass_InitializeProperties. void(CClass*, ScriptInstance). Windows InitializeScriptedProperties 0x147CB8."
+  },
+  "2547979664": {
+   "rva": "0x41c1c18",
+   "name": "CClass_AssignDefaultValuesToProperties. void(CClass*, ScriptInstance). Windows InitializeScriptDefaultValues 0x147384."
+  },
+  "2627471740": {
+   "rva": "0x409a0d0",
+   "name": "JobHandle_Join. void(JobHandle*, const JobHandle&). Windows 0x142838."
+  },
+  "2655521326": {
+   "rva": "0x409a090",
+   "name": "JobHandle_dtor (ReleaseInternalHandle). Mac returns this. The caller-less twins are 0x9D498C and 0x9D49C4. Windows 0x1419A4."
+  },
+  "1862212562": {
+   "rva": "0x409d5e4",
+   "name": "JobInternalHandle_Acquire. Mac JobInternalHandle*(ignored, const char* name, uintptr_t unk): one more argument than the SDK. Windows 0x142B20."
+  },
+  "242552139": {
+   "rva": "0x4099a2c",
+   "name": "JobQueue_ctor_FromGroup (job::Builder::Builder). JobQueue*(JobQueue*, const JobGroup&). Windows 0x142634."
+  },
+  "2193429752": {
+   "rva": "0x40997cc",
+   "name": "JobQueue_ctor_FromParams. JobQueue*(JobQueue*, uint8_t, uint8_t, uint64_t). Windows 0x218B54."
+  },
+  "69014212": {
+   "rva": "0x4099c2c",
+   "name": "JobQueue_Capture. Mac JobHandle(JobQueue*): the handle comes back through x8, no out pointer. Windows 0x218C38."
+  },
+  "1525942140": {
+   "rva": "0x4099cf0",
+   "name": "JobQueue_dtor. Body. The game calls it through the thunk 0x9D46EC. Windows 0x142F88."
+  },
+  "3651996672": {
+   "rva": "0x4099bbc",
+   "name": "JobQueue_SyncWait. void(JobQueue*). Windows 0x141B10."
+  },
+  "2621709954": {
+   "rva": "0x409d8f0",
+   "name": "JobDispatcher_DispatchJob. uint32_t(dispatcher, const JobInstance&, uint8_t, JobInternalHandle*, JobInternalHandle*). Not its tail target 0x9D8720. Windows 0x14299C."
+  },
+  "1508445968": {
+   "rva": "0x9a2e340",
+   "name": "JobDispatcher. Data: the cell that holds the dispatcher pointer. Windows .data 0x3438980."
+  },
+  "1087575974": {
+   "rva": "0x41cc974",
+   "name": "CEnum_Unserialize. bool(CEnum*, BaseStream*, instance, int64). Windows 0x1487A4."
+  },
+  "68817558": {
+   "rva": "0x41ccb78",
+   "name": "CEnum_ToString. bool(CEnum*, instance, CString&). Windows 0x599BFC."
+  },
+  "566894273": {
+   "rva": "0x41cccd0",
+   "name": "CEnum_FromString. bool(CEnum*, instance, const char* text and a size): the string comes as a StringView in x2/x3. Windows 0x59B204 (the address table says 0x75DF94, which is wrong)."
+  },
+  "2794985748": {
+   "rva": "0x41bfbe0",
+   "name": "CBitfield_Unserialize. Windows 0x33B6C0."
+  },
+  "1411585028": {
+   "rva": "0x41c0258",
+   "name": "CBitfield_ToString. Windows 0x2076F18."
+  },
+  "2694518184": {
+   "rva": "0x41c0360",
+   "name": "CBitfield_FromString. Same StringView shape as the enum one. Windows 0x2076E00."
+  },
+  "2318998714": {
+   "rva": "0x41761e8",
+   "name": "ObjectPackageExtractor_Initialize. void(this, params). Windows 0x46A1E8."
+  },
+  "114701897": {
+   "rva": "0x41af6c8",
+   "name": "ISerializable_sub_30. bool(this): true when there is no owning CResource. Shared by about 6700 vtables, never hook. Windows 0x2052B84."
+  },
+  "2293436409": {
+   "rva": "0x41af584",
+   "name": "ISerializable_sub_40. bool(this, BaseStream*). Windows 0x148940."
+  },
+  "2715367827": {
+   "rva": "0x41af92c",
+   "name": "ISerializable_sub_78. Mac: Handle(this, a1, a2 byte, a3, a4) with the Handle through x8 (the SDK signature models a hidden first argument). Windows 0x711A14."
+  },
+  "3978435378": {
+   "rva": "0x41af890",
+   "name": "ISerializable_sub_A0. The base default (GetType()->GetDefaultObject). The address table's Windows 0xB9A864 is a CResource override; the twin is 0x1247898."
+  },
+  "2149588021": {
+   "rva": "0x41af868",
+   "name": "ISerializable_sub_C0. The base default: the owning CResource's +0x30, returned in x0. The address table's Windows 0x81DA2C is unrelated; the twin is 0x4B0D9C."
+  },
+  "4175699423": {
+   "rva": "0x42db83c",
+   "name": "IScriptable_sub_D8. void(this, unused, visitor). Windows 0x205FE10."
+  },
+  "2017202228": {
+   "rva": "0x9a2ec80",
+   "name": "ResourceLoader. Data: the cell holding the ResourceLoader pointer. Windows .data 0x3426E58."
+  },
+  "1250309504": {
+   "rva": "0x41e3abc",
+   "name": "ResourceLoader_IssueLoadingRequestByPath. SharedPtr<Token>(loader, path), result through x8. Windows 0x2253C8."
+  },
+  "2365013187": {
+   "rva": "0x41e3b68",
+   "name": "ResourceLoader_IssueLoadingRequest. SharedPtr<Token>(loader, const ResourceRequest&), result through x8. Windows 0x1DE50C."
+  },
+  "3362732471": {
+   "rva": "0x41e49c8",
+   "name": "ResourceLoader_FindTokenFast. SharedPtr<Token>(loader, path), result through x8, no lock inside. Windows 0x1DD5D8."
+  },
+  "2349406410": {
+   "rva": "0x10ef26c",
+   "name": "ResourceToken_Fetch. Handle<T>&(token): returns token+0x28. Windows 0x261F24."
+  },
+  "3947570603": {
+   "rva": "0x41eb3e0",
+   "name": "ResourceToken_OnLoaded. JobHandle(token, LoadedCallback*), result through x8. Windows 0x9B44DC."
+  },
+  "4142009574": {
+   "rva": "0x4115a40",
+   "name": "ResourceToken_CancelUnk38. void(Unk38*) (IO::IOContext::RequestCancel). Windows 0xBC7E34."
+  },
+  "4254156293": {
+   "rva": "0x3c443ec",
+   "name": "UpdateRegistrar_RegisterGroupUpdate. void(registrar, group, CClass*, name, callback&&, w5 = 0xA): the last argument is live on Mac (all 128 game call sites pass 0xA). Windows 0x624D54."
+  },
+  "4259268103": {
+   "rva": "0x3c443ec",
+   "name": "UpdateRegistrar_RegisterGroupUpdate: the 2.5 hash of the same function (upstream 0f5eba42a renamed it)"
+  },
+  "422530722": {
+   "rva": "0x3c4455c",
+   "name": "UpdateRegistrar_RegisterBucketUpdate. void(registrar, mask, stage, CClass*, name, callback&&, w6 = 0xD): live on Mac (all 64 game call sites pass 0xD). Windows 0x62575C."
+  },
+  "427642532": {
+   "rva": "0x3c4455c",
+   "name": "UpdateRegistrar_RegisterBucketUpdate: the 2.5 hash of the same function (upstream 0f5eba42a renamed it)"
+  },
+  "4125893577": {
+   "rva": "0x430a584",
+   "name": "DeferredDataBuffer_LoadAsync. LoadResult(DeferredDataBuffer*, int64 a3): a 16 byte result through x8 whose JobHandle is at result+8 (the game never writes result+0); Windows: JobHandle* out in rdx. R22 body twin of Windows 0xB0762C: lock byte at this+0x55 (xchg / swpalb), counter at this+0x50, a JobQueue, the load job; callers include the ArchiveXL resource patch (compiledData.LoadAsync)."
+  },
+  "3592689218": {
+   "rva": "0x3c3c5e8",
+   "name": "CRunningState_OnTick (red::GameAppRunningState::OnTick; vtable 0x726F160 slot +0x28)"
+  },
+  "2447710505": {
+   "rva": "0x3c3c458",
+   "name": "CInitializationState_OnTick (vtable 0x726F118 slot +0x28)"
+  },
+  "4233370276": {
+   "rva": "0x3c3ad9c",
+   "name": "CBaseInitializationState_OnTick (vtable 0x726F0C0 slot +0x28)"
+  },
+  "4069332669": {
+   "rva": "0x3c3c77c",
+   "name": "CShutdownState_OnTick (vtable 0x726F1A8 slot +0x28)"
+  },
+  "2050111212": {
+   "rva": "0x12b02f0",
+   "name": "PlayerSystem_OnPlayerSpawned (the body; Codeware hooks it too, CET chains)"
+  },
+  "326438016": {
+   "rva": "0xf82844",
+   "name": "CScript_TDBIDConstructorDerive: macOS ABI uint64_t(const TDBID* base, const char* name)"
+  },
+  "63182599": {
+   "rva": "0x3418744",
+   "name": "CScript_TweakDBLoad (game::data::TweakDB::LoadOptimized; CET 1.38 hash, the SDK row 3602585178 is the same function)"
+  },
+  "3515162577": {
+   "rva": "0x341d044",
+   "name": "CScript_ToStringDEBUG (native handler of TweakDBID.ToStringDEBUG)"
+  },
+  "3455393801": {
+   "rva": "0x42b47bc",
+   "name": "CScript_Log (native handler)"
+  },
+  "2135235617": {
+   "rva": "0x42b489c",
+   "name": "CScript_LogError (native handler)"
+  },
+  "3222609133": {
+   "rva": "0x42b497c",
+   "name": "CScript_LogWarning (native handler)"
+  },
+  "1663049434": {
+   "rva": "0x42b4cfc",
+   "name": "CScript_LogChannel (native handler)"
+  },
+  "2841780134": {
+   "rva": "0x42b4f2c",
+   "name": "CScript_LogChannelWarning (native handler)"
+  },
+  "385618721": {
+   "rva": "0x2b05d7c",
+   "name": "gameIGameSystem_Initialize (spawn::Set::Initialize; void(spawner, GameInstance*); Win 0xAC7ED4)"
+  },
+  "3313306514": {
+   "rva": "0x2b05fc0",
+   "name": "gameIGameSystem_UnInitialize (void(spawner); Win 0x204D490)"
+  },
+  "2509382878": {
+   "rva": "0x2b0657c",
+   "name": "gameIGameSystem_Spawn (Mac ABI: x0 spawner, x1 settings, x2 CName, result smart pointer via x8; Win 0x661538)"
+  },
+  "3168866665": {
+   "rva": "0x2b076f4",
+   "name": "gameIGameSystem_Despawn (void(spawner, IScriptable*); Win 0x65CEFC)"
+  },
+  "2840271332": {
+   "rva": "0x2d5e7b0",
+   "name": "gameIGameSystem_SpawnCallback (RuntimeEntityRegistry::RegisterEntity, bool(registry, Entity*); Win 0x8B57F4)"
+  }
+ },
+ "count": 90
+}

@@ -1,0 +1,22 @@
+diff -ruN a/runtime/loader/dyld_compat.cpp b/runtime/loader/dyld_compat.cpp
+--- a/runtime/loader/dyld_compat.cpp	2026-12-24 16:00:14
++++ b/runtime/loader/dyld_compat.cpp	2026-12-24 16:00:14
+@@ -208,12 +208,14 @@
+     if (image) {
+         uint64_t vm_off = 0;
+         bool is_weak = false;
+-        // Mach-O C symbols are prefixed with '_'
+-        std::string mangled = (!name.empty() && name[0] == '_') ? name : ("_" + name);
+-        if (image->parsed.find_export(mangled, vm_off, is_weak)) {
++        // Mach-O prefixes every C/C++ symbol with '_'. dlsym callers pass either
++        // the C name ("malloc") or the Itanium C++ mangled name ("_ZN...").
++        // Try the exact spelling and the one-underscore-prefixed nlist spelling.
++        const std::string prefixed = "_" + name;
++        if (image->parsed.find_export(name, vm_off, is_weak)) {
+             return reinterpret_cast<void*>(image->base + vm_off);
+         }
+-        if (image->parsed.find_export(name, vm_off, is_weak)) {
++        if (image->parsed.find_export(prefixed, vm_off, is_weak)) {
+             return reinterpret_cast<void*>(image->base + vm_off);
+         }
+     }

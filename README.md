@@ -132,6 +132,16 @@ check lands.
 6. **Logging.** Print the raw Vulkan `deviceID` and the A840 v2/v3 variant in the device banner, so Turnip and
    system-driver reports are unambiguous.
 
+## Native mods (research)
+
+Prebuilt macOS arm64 mods for *Cyberpunk 2077* can be loaded in the lab with the GOG 2.5.0 build. On the
+POCO F8 Ultra, RED4ext 1.29.1 and GOG-patched TweakXL, ArchiveXL and Codeware load through a small
+libc++/Mach shim bundle plus two Darwin compatibility fixes (`dlsym` C++ mangled-symbol fallback and
+`dladdr`). TweakXL imports YAML tweaks, ArchiveXL loads `.xl` extensions, and a GOG-ported CET build was
+compiled; some upstream ArchiveXL/Codeware hooks are still unported and CET device validation was pending
+when the notes were written. This is research, not part of the stock runtime. See
+[modding/README.md](modding/README.md) for the stack, patches, CET port method and test notes.
+
 ## Features
 
 - Mach-O loader and Darwin / Objective-C runtime for the game binary (no `dyld`, no Darwin kernel).
@@ -273,6 +283,7 @@ Gradle files exist under `android-app/` for IDE indexing only. They are not used
 | `android-app/` | The launcher, in-game overlay and gamepad (Kotlin), and the JNI bridge |
 | `tools/` | Build scripts and Python analysis tools (Mach-O inspection, export labels, cvar scan, ...) |
 | `tests/`, `probes/` | Test programs built with the NDK and run on the phone over `adb` (Darwin ABI, loader, Objective-C, shader translator), and the device probe |
+| `modding/` | Research notes, patches, address tables and helper scripts for native macOS mods (RED4ext / TweakXL / ArchiveXL / Codeware / CET); not part of the stock build |
 | `runtime/third_party/` | The only third-party code: the LSFG engine (GPL-3.0) and DXVK's DXBC translator (zlib) |
 
 ## Licence

@@ -1,0 +1,30 @@
+diff -ruN a/runtime/darwin/darwin_sysctl_env.cpp b/runtime/darwin/darwin_sysctl_env.cpp
+--- a/runtime/darwin/darwin_sysctl_env.cpp	2026-12-24 16:13:55
++++ b/runtime/darwin/darwin_sysctl_env.cpp	2026-12-24 16:13:56
+@@ -617,8 +617,24 @@
+     return t_dl_error_out.c_str();
+ }
+
+-extern "C" int darwin_dladdr(const void* /*addr*/, void* /*info*/) {
+-    return 0;
++struct DarwinDlInfo {
++    const char* dli_fname;
++    void* dli_fbase;
++    const char* dli_sname;
++    void* dli_saddr;
++};
++
++extern "C" int darwin_dladdr(const void* addr, void* info) {
++    if (!g_dyld || !addr || !info) return 0;
++    uintptr_t base = 0;
++    const char* name = nullptr;
++    if (!g_dyld->find_image_for_address(reinterpret_cast<uintptr_t>(addr), base, name)) return 0;
++    auto* out = static_cast<DarwinDlInfo*>(info);
++    out->dli_fname = name;
++    out->dli_fbase = reinterpret_cast<void*>(base);
++    out->dli_sname = nullptr;
++    out->dli_saddr = nullptr;
++    return 1;
+ }
+
+ namespace {
