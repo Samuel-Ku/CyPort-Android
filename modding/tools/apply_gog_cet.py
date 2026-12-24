@@ -154,6 +154,42 @@ def generate_pools(path):
     print(f'wrote MacPools.inc: {len(lines)} pools')
 
 
+def patch_image_version(path):
+    text = path.read_text()
+    if 'if (shortVersion.empty())' in text:
+        print('Image.cpp version fallback already present')
+        return
+    if '#include <fstream>' not in text:
+        text = text.replace('#include <stdafx.h>\n\n#include <string>\n',
+                            '#include <stdafx.h>\n\n#include <fstream>\n#include <iterator>\n#include <string>\n')
+    anchor = '\n    unsigned major = 0, minor = 0, patch = 0;\n'
+    if anchor not in text:
+        raise SystemExit('Image.cpp: version parsing anchor not found')
+    fallback = (
+        '    if (shortVersion.empty())\n'
+        '    {\n'
+        '        // CyPort does not implement CFBundleGetValueForInfoDictionaryKey (it is resolved to a null stub).\n'
+        '        // Fall back to the bundle\'s Info.plist next to the executable path obtained through dladdr.\n'
+        '        const auto plistPath = CetMac::ExePath().parent_path().parent_path() / "Info.plist";\n'
+        '        std::ifstream plist(plistPath, std::ios::binary);\n'
+        '        if (plist)\n'
+        '        {\n'
+        '            const std::string text((std::istreambuf_iterator<char>(plist)), std::istreambuf_iterator<char>());\n'
+        '            const auto key = text.find("<key>CFBundleShortVersionString</key>");\n'
+        '            if (key != std::string::npos)\n'
+        '            {\n'
+        '                const auto start = text.find("<string>", key);\n'
+        '                const auto end = start == std::string::npos ? std::string::npos : text.find("</string>", start + 8);\n'
+        '                if (start != std::string::npos && end != std::string::npos)\n'
+        '                    shortVersion = text.substr(start + 8, end - (start + 8));\n'
+        '            }\n'
+        '        }\n'
+        '    }\n'
+    )
+    text = text.replace(anchor, fallback + anchor, 1)
+    path.write_text(text)
+    print('patched Image.cpp Info.plist version fallback')
+
 def patch_cmake(path):
     text = path.read_text()
     if 'CET_GIT_TAG MATCHES' not in text:
@@ -187,5 +223,6 @@ if __name__ == '__main__':
     patch_vault(CET / 'macos/MacVault.cpp')
     patch_addresses(CET / 'macos/MacAddresses.hpp')
     patch_shims(CET / 'macos/MacShims.cpp')
+    patch_image_version(CET / 'src/Image.cpp')
     patch_cmake(CET / 'macos/CMakeLists.txt')
     generate_pools(CET / 'macos/MacPools.inc')

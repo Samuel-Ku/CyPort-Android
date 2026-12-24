@@ -53,6 +53,14 @@ The archive manager verified 24 managed files after those installs. `UserSetting
 126-file save aggregate were unchanged across the install (the game was not launched by the install
 step). In-game visual checks for the body/romantic mods remain pending.
 
+## CET status for optional files
+
+CET 1.38.0 was validated on the POCO at boot/Lua level: the Lua VM loads mods and fires `onInit`,
+`TweakDBLoad` fires `onTweak`, and the GOG hooks chain through ArchiveXL/Codeware. The optional CET
+Lua appearance/menu files skipped in the archive-only installs can therefore be tried next, but
+overlay rendering and in-world item/spawner behavior were not yet verified when these notes were
+written. Keep them separate from archive-only installs while testing.
+
 ## Practical gotchas
 
 - **One variable at a time.** Add one mod group (archive-only, then YAML, then `.xl`) and check the

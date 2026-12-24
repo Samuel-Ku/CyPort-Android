@@ -137,9 +137,11 @@ check lands.
 Prebuilt macOS arm64 mods for *Cyberpunk 2077* can be loaded in the lab with the GOG 2.5.0 build. On the
 POCO F8 Ultra, RED4ext 1.29.1 and GOG-patched TweakXL, ArchiveXL and Codeware load through a small
 libc++/Mach shim bundle plus two Darwin compatibility fixes (`dlsym` C++ mangled-symbol fallback and
-`dladdr`). TweakXL imports YAML tweaks, ArchiveXL loads `.xl` extensions, and a GOG-ported CET build was
-compiled; some upstream ArchiveXL/Codeware hooks are still unported and CET device validation was pending
-when the notes were written. This is research, not part of the stock runtime. See
+`dladdr`). TweakXL imports YAML tweaks, ArchiveXL loads `.xl` extensions, and a GOG-ported CET 1.38.0
+build was validated on the POCO at boot/Lua level: its hooks install and chain into ArchiveXL/Codeware,
+the Lua VM loads mods, and `onTweak` / `onInit` fire on the GOG 2.5.0 executable. Some upstream
+ArchiveXL/Codeware hooks are still unported, and CET overlay rendering plus in-world spawner/item tests
+remain to be checked. This is research, not part of the stock runtime. See
 [modding/README.md](modding/README.md) for the stack, patches, CET port method and test notes.
 
 ## Features

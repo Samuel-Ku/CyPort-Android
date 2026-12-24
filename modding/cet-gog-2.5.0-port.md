@@ -1,9 +1,14 @@
 # Porting Cyber Engine Tweaks (CET) to GOG 2.5.0 on macOS arm64
 
-Status at the time of writing: the GOG-patched CET dylib is **built**, but on-device validation of
-this build was still pending. The earlier attempt with the prebuilt Steam CET dylib loaded through
-CyPort, installed hooks at Steam RVAs and crashed during boot; that is why all address rows had to be
-ported and verified against the GOG executable first.
+Status: **validated on POCO at boot/Lua level (2026-12-24).** GOG-patched CET 1.38.0 reports bundle
+version 2.5.0, installs all 15 CET hooks (13 direct, `CScript_TweakDBLoad` and
+`PlayerSystem_OnPlayerSpawned` deferred and chained at tick 1 into ArchiveXL/Codeware), loads the Lua
+VM through `ScriptBinderLoad`, runs a test mod's `onInit`, and receives `onTweak` / `onInit` from the
+game. The game reached `Running` and stayed alive for a 35 s lab run to the title screen. Not yet
+verified: opening the overlay visually over ADB, loading a save, or using CET APIs that call the
+newly mapped spawner methods in-world. The earlier attempt with the prebuilt Steam CET dylib loaded
+through CyPort, installed hooks at Steam RVAs and crashed during boot; that is why all address rows
+had to be ported and verified against the GOG executable first.
 
 Target executable: Cyberpunk 2077 GOG 2.5.0, arm64, SHA-256
 `aadfdbdf145d6b7bc67f0898b4718d00816d84f0e6f1b7bf1057e04522b3f9ce`, LC_UUID
@@ -32,6 +37,20 @@ Pinned build inputs:
   hopscotch-map v2.3.1, stb `2c980bb59875b0d32144a71867fbdebb2f77cd20`, TiltedCore v0.2.7
 - spdlog v1.17.0 headers (header-only with Homebrew external fmt; the build host had no
   `libspdlog.a`), CMake 4.5+, AppleClang 21, deployment target 14.0.
+
+## CyPort-specific Info.plist fallback
+
+CyPort's CoreFoundation exports `CFBundleGetValueForInfoDictionaryKey` as a null stub. CET's
+`Image::Initialize()` therefore read an empty bundle version, logged
+`game bundle version '' (not supported by this build)` and exited initialization with
+`CET macOS initialization failed: Unknown version`, before any hook was installed.
+
+The fix in `src/Image.cpp` keeps the CFBundle lookup for real macOS but, if the version string is
+still empty, reads `Info.plist` from `CetMac::ExePath().parent_path().parent_path() / "Info.plist"`
+and extracts `<key>CFBundleShortVersionString</key>`'s following `<string>` value. This runs after
+`dladdr` provides the executable path. With that fallback the build logs
+`game bundle version '2.5.0' (supported, same build as the address table)` and initializes fully.
+`tools/apply_gog_cet.py` applies this patch as well.
 
 ## Address-row problem
 
@@ -176,7 +195,8 @@ in this folder automates the same changes:
    ```
    It rewrites the three address-row files from `data/cet-gog-2.5.0-rows.json`, updates
    `MacAddresses.hpp` (`ScriptBinderLoad = 0x420E77C`), `MacShims.cpp` shared owners,
-   `MacVault.cpp` core-pool RVAs and `MacPools.inc` (from the GOG executable's symbol table).
+   `MacVault.cpp` core-pool RVAs and `MacPools.inc` (from the GOG executable's symbol table), plus
+   the `Image.cpp` Info.plist version fallback for CyPort's null `CFBundleGetValueForInfoDictionaryKey`.
    It also applies the small CMake adaptations needed on a host without `libspdlog.a`: version-tag
    fallback, GOG row anchor for inserting Codeware/CET rows, and a header-only spdlog include path.
 3. Configure and build:
@@ -189,8 +209,8 @@ in this folder automates the same changes:
    /tmp/cet-venv/bin/cmake --build "$CET_BUILD_ROOT/cet/macos/build" -j10
    ```
 
-Output: `cyber_engine_tweaks.dylib`, 10,958,464 bytes, SHA-256
-`435fd5b2d24f1f05dc8a866ef23ddca2cb69a45090e414fb0eae6b41b6e1dd83`. Its undefined-import symbol
+Output after the Info.plist fallback: `cyber_engine_tweaks.dylib`, 10,958,608 bytes, SHA-256
+`92d465a75c774155a5c6c6a3b0e9f198260e3a5cadcca8954510306771a7a643`. Its undefined-import symbol
 set (542 symbols) is identical to the prebuilt macOS CET dylib, so the same CyPort libc++/shim
 bundle covers it. The imports and `MacPools.inc` were generated from the GOG binary's `LC_SYMTAB` and
 the output was checked with the project's undefined-symbol script.
@@ -203,8 +223,14 @@ the output was checked with the project's undefined-symbol script.
 - **Mod features:** the upstream GOG plugin stack still has unported ArchiveXL/Codeware hooks. Don't
   expect every mod to render or every `.xl` feature to work; see the status table in the
   [modding README](README.md).
-- **Device validation:** the host build is ready and statically validated; the POCO run is the
-  remaining step before calling CET usable. Treat the status line at the top as authoritative.
+- **Device validation scope:** the POCO lab run proves boot, hook installation/chaining, ScriptBinder/
+  Lua VM startup, a test mod's `onInit`, `onTweak`, and a 35 s run to the title screen without a
+  crash. It did not load a save, verify the ImGui overlay visually (ADB `keyevent 68` did not open
+  it), or exercise spawner/item APIs. The lab run also kept the nine upstream plugin hooks that
+  still fail with `Detour error -2` (TweakXL 1, Codeware 2, ArchiveXL 6); `hookstats.json` recorded
+  128 installed hooks including CET's 13 direct hooks. RTTIExtender logged that the FunctionalTests
+  systems are not added to the macOS game instance, so `exEntitySpawner` is driven without a system
+  object; an in-world spawn test is still pending.
 
 ## Upstream references
 
